@@ -1,0 +1,10 @@
+[Unit]
+Description=MiLux PIN change helper
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/libexec/milux/milux-pinctl
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+PrivateTmp=yes

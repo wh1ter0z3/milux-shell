@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+GenericName=Settings
+Comment=Wallpaper, display, Wi-Fi, Bluetooth, sound, battery and system information
+Exec=milux-settings
+Icon=preferences-system
+Terminal=false
+Categories=Settings;System;
+Keywords=settings;preferences;wallpaper;wifi;bluetooth;sound;volume;brightness;battery;about;

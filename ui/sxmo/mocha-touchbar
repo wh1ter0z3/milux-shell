@@ -1,0 +1,35 @@
+#!/bin/sh
+# mocha-touchbar: a tappable bottom bar for Sxmo (swaybar status_command, i3bar protocol with click events).
+# Each block is a button; swaybar sends a JSON line with its "name" when tapped. The buttons share the output's
+# logical width and are re-laid out when the output changes (rotation). Costs two idle shells.
+N=7
+width() { swaymsg -r -t get_outputs | python3 -c 'import json,sys; o=[x for x in json.load(sys.stdin) if x.get("active")]; print(o[0]["rect"]["width"] if o else 768)'; }
+btn() { printf '{"name":"%s","full_text":"%s","min_width":%d,"align":"center","separator":false,"separator_block_width":2,"background":"#3b3b3b","border":"#5a5a5a"}' "$1" "$2" "$W"; }
+draw() {
+    W=$(( $(width) / N - 12 ))   # minus the block border, padding and gap
+    printf '[%s,%s,%s,%s,%s,%s,%s],\n' \
+        "$(btn menu 'Menu')" "$(btn apps 'Apps')" "$(btn kbd 'Keys')" \
+        "$(btn radio 'Radio')" "$(btn books 'Books')" "$(btn full 'Full')" "$(btn close 'Close')"
+}
+printf '{"version":1,"click_events":true}\n[\n'
+draw
+# redraw on rotation / output changes
+( swaymsg -m -t subscribe '["output"]' 2>/dev/null | while read -r _; do draw; done ) &
+run() { setsid -f "$@" >/dev/null 2>&1 </dev/null; }
+menu_open() { pgrep -x bemenu >/dev/null; }
+close_menu() { pkill -x bemenu; }   # Sxmo menus are bemenu: a second tap closes them
+# the keyboard runs hidden with --auto (shows itself on text fields); RTMIN toggles it, or start it if it is not running
+kbd_toggle() { "$HOME/.local/bin/milux-kbd" toggle || { pkill -RTMIN -x wvkbd-mobintl || sxmo_keyboard.sh open; }; }
+while read -r ev; do
+    case $ev in
+        *'"name":"menu"'*|*'"name": "menu"'*)     if menu_open; then close_menu; else run sxmo_appmenu.sh; fi ;;
+        *'"name":"apps"'*|*'"name": "apps"'*)     if menu_open; then close_menu; else run sxmo_appmenu.sh applications; fi ;;
+        *'"name":"kbd"'*|*'"name": "kbd"'*)       kbd_toggle ;;
+        *'"name":"vdown"'*|*'"name": "vdown"'*)   run sxmo_audio.sh vol down 5 ;;
+        *'"name":"vup"'*|*'"name": "vup"'*)       run sxmo_audio.sh vol up 5 ;;
+        *'"name":"radio"'*|*'"name": "radio"'*)   run mocha-radio ;;
+        *'"name":"books"'*|*'"name": "books"'*)   run koreader ;;
+        *'"name":"full"'*|*'"name": "full"'*)     run swaymsg fullscreen toggle ;;
+        *'"name":"close"'*|*'"name": "close"'*)   if menu_open; then close_menu; else run sxmo_killwindow.sh; fi ;;
+    esac
+done

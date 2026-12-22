@@ -1,0 +1,8 @@
+[Unit]
+Description=MiLux: Sxmo sound monitor that stays quiet while the quick panel is open
+
+[Service]
+Type=simple
+Restart=always
+ExecStart=/bin/sh -c 'exec "$HOME"/.local/bin/milux_soundmonitor.sh'
+RestartSec=1s

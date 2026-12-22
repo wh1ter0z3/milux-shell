@@ -1,0 +1,1 @@
+-H 300 -L 240 -R 12 --fn "Adwaita Sans 15" --bg 15161a --fg 2c2e36 --fg-sp 1f2027 --press 4f7cff --press-sp 4f7cff --swipe 3a5bd0 --swipe-sp 3a5bd0 --text f2f2f5 --text-sp b9bcc8 --text-press ffffff --text-press-sp ffffff -l full,special,emoji --landscape-layers landscape,landscapespecial,emoji

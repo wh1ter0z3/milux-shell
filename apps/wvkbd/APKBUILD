@@ -1,0 +1,75 @@
+# Contributor: Maarten van Gompel (upstream wvkbd author)
+# Contributor: Willow Barraco (Alpine wvkbd aport maintainer)
+# Maintainer: psigod <@psigod:tchncs.de>
+# mocha fork: wvkbd-movable.patch adds --movable (drag/resize a floating keyboard, remembered per orientation),
+# $XDG_RUNTIME_DIR/wvkbd.visible (1/0) and applies input-method (de)activate on done;
+# wvkbd-auto-rules.patch makes --auto follow the focused sway window (IPC): hides on focus changes, closed apps and
+# screen off, and does not open by itself for windows denied in /etc/milux/keyboard.conf + ~/.config/milux/keyboard.conf
+# wvkbd-show-reentry.patch: show()/hide() requests arriving while show() dispatches events are deferred (a nested
+# show() leaked a second, mapped layer surface: a stale copy of the keyboard left on screen)
+# wvkbd-hide-key.patch: a hide key (portrait layouts) and a hide button on the --movable handle bar; a hide by the
+# user is kept until the focus changes or the user taps the field again (text-input update with cause "other", which
+# GTK sends on a tap); WVKBD_IMDEBUG=1 logs the input-method events
+pkgname=wvkbd
+pkgver=0.21.1
+pkgrel=7
+pkgdesc="On-screen virtual keyboard for wayland compositors using wlroots"
+url="https://git.sr.ht/~proycon/wvkbd"
+arch="all"
+license="GPL-3.0-or-later"
+subpackages="
+	$pkgname-mobintl
+	$pkgname-deskintl
+	$pkgname-doc
+	"
+options="!check" # has no tests
+makedepends="fontconfig wayland-dev libxkbcommon-dev pango-dev scdoc wlr-protocols"
+source="
+	$pkgname-v$pkgver.tar.gz::https://git.sr.ht/~proycon/wvkbd/archive/v$pkgver.tar.gz
+	wvkbd-movable.patch
+	wvkbd-auto-rules.patch
+	wvkbd-show-reentry.patch
+	wvkbd-hide-key.patch
+	keyboard.conf
+	"
+builddir="$srcdir/$pkgname-v$pkgver"
+
+prepare() {
+	default_prepare
+	cp /usr/share/wlr-protocols/unstable/wlr-output-power-management-unstable-v1.xml proto/
+}
+
+build() {
+	make LAYOUT=mobintl all
+	make LAYOUT=deskintl all
+}
+
+package() {
+	depends="$pkgname-any"
+	make LAYOUT=mobintl PREFIX=/usr DESTDIR="$pkgdir" install
+	make LAYOUT=deskintl PREFIX=/usr DESTDIR="$pkgdir" install
+	install -Dm644 "$srcdir"/keyboard.conf "$pkgdir"/etc/milux/keyboard.conf
+}
+
+mobintl() {
+	pkgdesc="$pkgdesc - mobile international layout"
+	provides="$pkgname-any"
+	provider_priority="20"
+	amove "usr/bin/$subpkgname"
+}
+
+deskintl() {
+	pkgdesc="$pkgdesc - desktop international layout"
+	provides="$pkgname-any"
+	provider_priority="10"
+	amove "usr/bin/$subpkgname"
+}
+
+sha512sums="
+a10f7c0de8e51ff2a9a65f2cf902e80d8e000d24abccd04cdb55e2cba01de6c366e07e39f5f70cd1f8acd9b29ffab1390b99a7a1adfd3fb60457928523503271  wvkbd-v0.21.1.tar.gz
+4f120b3bb8c3164da4363cf860784a40dbafdf4e9e8ea5b716248c15072d23f14beb9acf36bf02f06c6a92dadc4a00d14314bfbdf00038a6e20e131920f9b309  wvkbd-movable.patch
+3e9f29f9eb4863b869e4d39a82525cc84d48185eb7f10fa67b914e4feb111db9777565fbaf5b0863c5bb6775c575ff04a4d3619cff4e00ff96576f85da8f2e1a  wvkbd-auto-rules.patch
+9b9c7b7f4fbd02d303d54e002e0b55db39644c192dc5da5c3e6c265b61916f82a5c535a914ac095d990b2b1af5c3f8a37df4656b01cee8e8996490c3f6ccb765  wvkbd-show-reentry.patch
+4933fbe705c27b0239cf97de78735cccfff25a95d37713f39dd4d6276523102a3e195697b741fccbe62e4af5056abf8efe6f17da8e32401ca684e242c38340ec  wvkbd-hide-key.patch
+267d1902bed52b35e7502b829bd0a443bf9af4a338073a67c3f01cf01b0e0d56f8ec6f823a15bd269a4f1179dd20ea93ce6a85a2697617f2baf6bb4003e52907  keyboard.conf
+"

@@ -1,0 +1,5 @@
+Unfinished YouTube/Online tab for milux-videos (WIP, 2026-12-13).
+Stopped in favour of Smedio. Kept for reference only; not built.
+
+- online-tab.patch: the change against milux-videos.c as of 2026-12-13
+- milux-videos-online-tab.c.txt: the full file with the change applied

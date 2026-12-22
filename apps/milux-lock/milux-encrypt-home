@@ -1,0 +1,294 @@
+#!/bin/sh
+# milux-encrypt-home: move a user's home into an fscrypt-encrypted directory unlocked by their PIN.
+#
+#   milux-encrypt-home --check   --user U            what would happen: sizes, free space, kernel/fs support, sessions
+#   milux-encrypt-home --stage   --user U  < pass     store the recovery passphrase for the next run (tmpfs, root only).
+#                                                     It is never printed or kept on the tablet after the run.
+#   milux-encrypt-home --yes     --user U --pin-file F --recovery-file R
+#                                                     do it (normally started by milux-pinctl when the user picks a
+#                                                     PIN in Settings > PIN & encryption; ends the user's session)
+#   milux-encrypt-home --rollback --user U            put the old plaintext home back (kept until --finish)
+#   milux-encrypt-home --finish  --user U             delete the old plaintext copy (asks first, unless --yes)
+#   --keep-dm: leave the display manager and the greeter alone (testing with a second user while another one is
+#              logged in); only that user's processes are stopped
+#
+# Steps of --yes (anything failing before the swap leaves the old home untouched and restarts the session):
+#   1. checks: kernel fscrypt support, fscrypt tool, rsync, free space for a full copy (+10 %), home on the root fs
+#   2. ext4 'encrypt' feature on the root fs (milux-ext4-encrypt: kernel ioctl, works mounted), fscrypt setup
+#      (policy from /etc/milux/fscrypt-policy: adiantum (default; AES-XTS via aes-neonbs crashed kernel r120) or aes)
+#   3. stop the display manager and every process of the user
+#   4. /home/.U.enc: fscrypt encrypt with a "milux-pin-U" passphrase protector (the PIN) + a "milux-recovery-U"
+#      protector (the recovery passphrase); both are proven by locking and unlocking the empty directory
+#   5. rsync -aHAX the home into it (~/.cache is skipped), verify with a second rsync dry run
+#   6. swap: /home/U -> /home/.U.plain-DATE (root only, kept), /home/.U.enc -> /home/U
+#   7. password = PIN, /etc/milux/fscrypt/U.conf, greetd PAM stack, greeter for U, PIN lock + Sxmo hooks for U
+#   8. greetd (the PIN login screen) replaces tinydm's autologin; start it
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LOG=/var/log/milux-encrypt-home.log
+STATE=/run/milux-pinctl
+CONFD=/etc/milux/fscrypt
+
+die() { echo "milux-encrypt-home: $*" >&2; log "ERROR: $*"; exit 1; }
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
+say() { echo "$*"; log "$*"; }
+
+MODE= U= PINF= RECF= YES=0 KEEPDM=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--check|--stage|--rollback|--finish) MODE=${1#--} ;;
+	--yes) YES=1; [ -z "$MODE" ] && MODE=run ;;
+	--user) U=$2; shift ;;
+	--pin-file) PINF=$2; shift ;;
+	--recovery-file) RECF=$2; shift ;;
+	--keep-dm) KEEPDM=1 ;;
+	-h|--help) sed -n '2,/^set -u/s/^# \{0,1\}//p' "$0" | sed '$d'; exit 0 ;;
+	*) die "unknown option $1" ;;
+	esac
+	shift
+done
+[ "$(id -u)" = 0 ] || die "run as root"
+[ -n "$MODE" ] || die "say what to do (--check, --stage, --yes, --rollback, --finish); --help"
+case "$U" in ''|*[!a-z0-9_.-]*) die "--user NAME is required" ;; esac
+getent passwd "$U" >/dev/null || die "no user $U"
+UID_=$(id -u "$U")
+H=$(getent passwd "$U" | cut -d: -f6)
+[ "$H" = "/home/$U" ] || die "$U's home is $H, expected /home/$U"
+CONF=$CONFD/$U.conf
+ENC=/home/.$U.enc
+ROOTDEV=$(awk '$2 == "/" { print $1 }' /proc/mounts | tail -n 1)
+POLICY=$(cat /etc/milux/fscrypt-policy 2>/dev/null || echo adiantum)
+
+kernel_ok() { [ -e /sys/fs/ext4/features/encryption ]; }
+fs_has_encrypt() { tune2fs -l "$ROOTDEV" 2>/dev/null | grep -q '^Filesystem features:.*encrypt'; }
+user_procs() { pgrep -u "$UID_" 2>/dev/null | wc -l; }
+need_kb() {
+	# size of what gets copied (no ~/.cache), +10 % and 100 MB slack for metadata
+	k=$(du -skx --exclude="$H/.cache" "$H" 2>/dev/null | cut -f1)
+	echo $(( k + k / 10 + 102400 ))
+}
+free_kb() { df -k / | awk 'NR == 2 { print $4 }'; }
+
+case "$MODE" in
+check)
+	echo "user:            $U (uid $UID_), home $H"
+	echo "home size:       $(du -shx "$H" 2>/dev/null | cut -f1) (copied without ~/.cache: $(du -shx --exclude="$H/.cache" "$H" 2>/dev/null | cut -f1))"
+	echo "free on /:       $(( $(free_kb) / 1024 )) MB, needed $(( $(need_kb) / 1024 )) MB"
+	echo "kernel fscrypt:  $(kernel_ok && echo yes || echo 'NO (CONFIG_FS_ENCRYPTION missing)')"
+	echo "ext4 encrypt:    $(fs_has_encrypt && echo yes || echo 'not yet (milux-ext4-encrypt at run time)') on $ROOTDEV"
+	echo "fscrypt tool:    $(command -v fscrypt || echo MISSING)"
+	echo "rsync:           $(command -v rsync || echo MISSING)"
+	echo "policy:          $POLICY (/etc/milux/fscrypt-policy)"
+	echo "already done:    $([ -e "$CONF" ] && echo "yes ($CONF)" || echo no)"
+	echo "recovery staged: $([ -s "$STATE/$U.recovery" ] && echo yes || echo no)"
+	echo "user processes:  $(user_procs) (all of them are stopped, ssh sessions as $U included)"
+	echo "ssh key outside home: $([ -s /etc/ssh/authorized_keys/$U ] && echo yes || echo 'NO - ssh would fail while the home is locked')"
+	echo "display manager: $(systemctl is-enabled tinydm.service 2>/dev/null) tinydm, $(systemctl is-enabled greetd.service 2>/dev/null) greetd"
+	exit 0
+	;;
+stage)
+	mkdir -p "$STATE" && chmod 700 "$STATE"
+	umask 077
+	head -c 512 | tr -d '\r\n' > "$STATE/$U.recovery.tmp"
+	n=$(wc -c < "$STATE/$U.recovery.tmp")
+	[ "$n" -ge 16 ] || { rm -f "$STATE/$U.recovery.tmp"; die "recovery passphrase too short (need >= 16 characters)"; }
+	mv "$STATE/$U.recovery.tmp" "$STATE/$U.recovery"
+	say "recovery passphrase staged for $U ($n characters, in RAM until reboot or the next run)"
+	exit 0
+	;;
+finish)
+	[ -r "$CONF" ] || die "$U's home is not encrypted by milux-encrypt-home"
+	OLD=$(sed -n 's/^OLD_COPY=//p' "$CONF")
+	[ -n "$OLD" ] && [ -d "$OLD" ] || { echo "no old copy left"; exit 0; }
+	if [ "$YES" != 1 ]; then
+		printf 'Permanently delete the unencrypted copy %s (%s)? [y/N] ' "$OLD" "$(du -shx "$OLD" | cut -f1)"
+		read -r a; [ "$a" = y ] || exit 1
+	fi
+	rm -rf "$OLD" && sed -i '/^OLD_COPY=/d' "$CONF"
+	fstrim -v / 2>/dev/null || true
+	say "deleted $OLD"
+	exit 0
+	;;
+rollback)
+	[ -r "$CONF" ] || die "$U's home is not encrypted by milux-encrypt-home"
+	OLD=$(sed -n 's/^OLD_COPY=//p' "$CONF")
+	[ -n "$OLD" ] && [ -d "$OLD" ] || die "the old plaintext copy is gone (--finish was run); nothing to roll back to"
+	OWN=$(sed -n 's/^OLD_OWNER=//p' "$CONF"); MODEB=$(sed -n 's/^OLD_MODE=//p' "$CONF")
+	say "rollback for $U: stopping the session"
+	[ "$KEEPDM" = 1 ] || systemctl stop display-manager.service 2>/dev/null
+	loginctl terminate-user "$U" 2>/dev/null
+	for i in 1 2 3 4 5 6 7 8 9 10; do [ "$(user_procs)" = 0 ] && break; sleep 1; done
+	pkill -KILL -u "$UID_" 2>/dev/null; sleep 1
+	FAILED=/home/.$U.enc-rolledback-$(date +%Y%m%d-%H%M%S)
+	mv "$H" "$FAILED" && mv "$OLD" "$H" || die "swap back failed: check $H, $OLD, $FAILED"
+	chown "${OWN:-$U:$U}" "$H"; chmod "${MODEB:-755}" "$H"
+	chmod 700 "$FAILED"
+	# forget the encrypted copy's key and fscrypt metadata (the directory itself stays until removed by hand)
+	POL=$(sed -n 's/^POLICY=//p' "$CONF"); PROT=$(sed -n 's/^PIN_PROTECTOR=//p' "$CONF"); RPROT=$(sed -n 's/^RECOVERY_PROTECTOR=//p' "$CONF")
+	fscrypt lock "$FAILED" --quiet 2>/dev/null
+	[ -n "$POL" ] && fscrypt metadata destroy --policy="/:$POL" --force --quiet 2>/dev/null
+	[ -n "$PROT" ] && fscrypt metadata destroy --protector="/:$PROT" --force --quiet 2>/dev/null
+	[ -n "$RPROT" ] && fscrypt metadata destroy --protector="/:$RPROT" --force --quiet 2>/dev/null
+	rm -f "$CONF"
+	if [ "$KEEPDM" != 1 ]; then
+		rm -f /etc/pam.d/greetd
+		systemctl disable greetd.service 2>/dev/null
+		systemctl enable tinydm.service 2>/dev/null
+		systemctl start tinydm.service
+	fi
+	say "rolled back: $H is the old plaintext home again; the encrypted one is $FAILED (delete it with rm -rf when sure)"
+	exit 0
+	;;
+esac
+
+# ---------------- --yes ----------------
+[ "$MODE" = run ] || die "internal: mode $MODE"
+[ -r "$PINF" ] || die "--pin-file missing"
+[ -r "$RECF" ] || die "--recovery-file missing (stage it with --stage)"
+PIN=$(head -n 1 "$PINF" | tr -d '\r\n')
+REC=$(head -c 512 "$RECF" | tr -d '\r\n')
+rm -f "$PINF"
+case "$PIN" in ????|?????|??????|???????|????????) ;; *) die "the PIN must have 4 to 8 digits" ;; esac
+case "$PIN" in *[!0-9]*) die "the PIN must be digits only" ;; esac
+[ ${#REC} -ge 16 ] || die "recovery passphrase too short"
+
+# tinydm autologs in one fixed user: encrypting someone else must not end that user's session
+if [ "$KEEPDM" != 1 ] && systemctl -q is-active tinydm.service 2>/dev/null; then
+	DMU=$(systemctl show -p User --value tinydm.service 2>/dev/null)
+	[ -n "$DMU" ] && [ "$DMU" != "$UID_" ] && [ "$DMU" != "$U" ] && KEEPDM=1
+fi
+log "=== encrypting $U's home (policy $POLICY, keep display manager: $KEEPDM)"
+[ -e "$CONF" ] && die "$U's home is already encrypted ($CONF)"
+kernel_ok || die "the kernel has no fscrypt support (CONFIG_FS_ENCRYPTION)"
+command -v fscrypt >/dev/null || die "fscrypt is not installed (apk add fscrypt)"
+command -v rsync >/dev/null || die "rsync is not installed (apk add rsync)"
+[ "$(stat -c %d "$H")" = "$(stat -c %d /)" ] || die "$H is not on the root filesystem"
+[ -s /etc/ssh/authorized_keys/$U ] || cp "$H/.ssh/authorized_keys" "/etc/ssh/authorized_keys/$U" 2>/dev/null || true
+NEED=$(need_kb); FREE=$(free_kb)
+[ "$FREE" -gt "$NEED" ] || die "not enough space: $((FREE / 1024)) MB free, $((NEED / 1024)) MB needed"
+[ -e "$ENC" ] && die "$ENC exists (left over from an earlier attempt?); remove it first"
+
+SWAPPED=0 PROT= RPROT= POL=
+cleanup() {
+	[ "$SWAPPED" = 1 ] && return
+	log "cleaning up after a failure (old home untouched)"
+	[ -d "$ENC" ] && rm -rf "$ENC"
+	[ -n "$POL" ] && fscrypt metadata destroy --policy="/:$POL" --force --quiet 2>/dev/null
+	[ -n "$PROT" ] && fscrypt metadata destroy --protector="/:$PROT" --force --quiet 2>/dev/null
+	[ -n "$RPROT" ] && fscrypt metadata destroy --protector="/:$RPROT" --force --quiet 2>/dev/null
+	[ "$KEEPDM" = 1 ] || systemctl start display-manager.service 2>/dev/null
+}
+trap cleanup EXIT
+
+# 2. filesystem + fscrypt setup
+if ! fs_has_encrypt; then
+	# not tune2fs: on the mounted root fs the kernel overwrites its superblock change; the kernel sets it itself
+	say "enabling the ext4 encrypt feature on $ROOTDEV"
+	milux-ext4-encrypt / >> "$LOG" 2>&1 || die "milux-ext4-encrypt / failed"
+fi
+if [ ! -e /etc/fscrypt.conf ]; then
+	say "fscrypt setup"
+	fscrypt setup --quiet --force >> "$LOG" 2>&1 || die "fscrypt setup failed"
+fi
+case "$POLICY" in
+adiantum) sed -i 's/"contents": *"[A-Z0-9_]*"/"contents": "Adiantum"/; s/"filenames": *"[A-Z0-9_]*"/"filenames": "Adiantum"/' /etc/fscrypt.conf ;;
+aes) sed -i 's/"contents": *"[A-Za-z0-9_]*"/"contents": "AES_256_XTS"/; s/"filenames": *"[A-Za-z0-9_]*"/"filenames": "AES_256_CTS"/' /etc/fscrypt.conf ;;
+esac
+# passphrase hashing: argon2id 64 MiB, t=8 (~1 s on the Tegra K1; fscrypt's own tuning picked only 61 KiB).
+# A 4-8 digit PIN is weak against offline guessing however it is hashed; this makes each guess cost ~1 s.
+sed -i 's/"time": *"[0-9]*"/"time":  "8"/; s/"memory": *"[0-9]*"/"memory":  "65536"/' /etc/fscrypt.conf
+grep -q '"policy_version": *"2"' /etc/fscrypt.conf || sed -i 's/"policy_version": *"[0-9]*"/"policy_version": "2"/' /etc/fscrypt.conf
+[ -d /.fscrypt ] || { fscrypt setup / --quiet >> "$LOG" 2>&1 || die "fscrypt setup / failed"; }
+
+# 3. stop the session
+say "stopping $U's session"
+[ "$KEEPDM" = 1 ] || systemctl stop display-manager.service 2>/dev/null
+loginctl terminate-user "$U" 2>/dev/null
+for i in $(seq 1 20); do [ "$(user_procs)" = 0 ] && break; sleep 1; done
+if [ "$(user_procs)" != 0 ]; then
+	pkill -KILL -u "$UID_" 2>/dev/null
+	sleep 2
+fi
+[ "$(user_procs)" = 0 ] || die "processes of $U are still running: $(pgrep -u "$UID_" -l | head -5 | tr '\n' ' ')"
+
+# 4. the encrypted directory and its two protectors
+OWN=$(stat -c %U:%G "$H"); MODEB=$(stat -c %a "$H")
+mkdir "$ENC" && chown "$U:$(id -gn "$U")" "$ENC" && chmod 700 "$ENC" || die "cannot create $ENC"
+printf '%s\n' "$PIN" | fscrypt encrypt "$ENC" --source=custom_passphrase --name="milux-pin-$U" --quiet >> "$LOG" 2>&1 ||
+	die "fscrypt encrypt failed"
+ST=$(fscrypt status "$ENC" 2>&1)
+POL=$(printf '%s\n' "$ST" | sed -n 's/^Policy: *\([0-9a-f]*\).*/\1/p')
+PROT=$(printf '%s\n' "$ST" | awk '/custom protector "milux-pin-/ { print $1 }')
+[ -n "$POL" ] && [ -n "$PROT" ] || die "cannot read the policy/protector of $ENC: $ST"
+before=$(ls /.fscrypt/protectors 2>/dev/null)
+printf '%s\n' "$REC" | fscrypt metadata create protector / --source=custom_passphrase --name="milux-recovery-$U" --quiet >> "$LOG" 2>&1 ||
+	die "creating the recovery protector failed"
+RPROT=$(ls /.fscrypt/protectors | grep -vxF "$before" | head -n 1)
+[ -z "$before" ] && RPROT=$(ls /.fscrypt/protectors | grep -vx "$PROT" | head -n 1)
+[ -n "$RPROT" ] || die "cannot find the recovery protector"
+printf '%s\n%s\n' "$REC" "$PIN" | fscrypt metadata add-protector-to-policy --protector="/:$RPROT" --policy="/:$POL" \
+	--unlock-with="/:$PROT" --quiet >> "$LOG" 2>&1 || die "adding the recovery protector to the policy failed"
+# prove both (the directory is still empty)
+fscrypt lock "$ENC" --quiet >> "$LOG" 2>&1 || die "fscrypt lock (test) failed"
+printf '%s\n' "$REC" | fscrypt unlock "$ENC" --unlock-with="/:$RPROT" --quiet >> "$LOG" 2>&1 || die "the recovery passphrase does not unlock $ENC"
+fscrypt lock "$ENC" --quiet >> "$LOG" 2>&1 || die "fscrypt lock (test 2) failed"
+printf '%s\n' "$PIN" | fscrypt unlock "$ENC" --unlock-with="/:$PROT" --quiet >> "$LOG" 2>&1 || die "the PIN does not unlock $ENC"
+say "encrypted directory ready (policy $POL, PIN protector $PROT, recovery protector $RPROT)"
+
+# 5. copy + verify
+say "copying $H ($(du -shx --exclude="$H/.cache" "$H" | cut -f1)) into the encrypted directory"
+rsync -aHAX --exclude=/.cache/ "$H/" "$ENC/" >> "$LOG" 2>&1 || die "rsync failed"
+DIFF=$(rsync -aHAXn --itemize-changes --exclude=/.cache/ "$H/" "$ENC/" 2>&1)
+[ -z "$DIFF" ] || die "the copy differs from the original: $(printf '%s' "$DIFF" | head -c 400)"
+NA=$(find "$H" -path "$H/.cache" -prune -o -print | wc -l); NB=$(find "$ENC" | wc -l)
+[ "$NA" = "$NB" ] || die "file counts differ: $NA vs $NB"
+say "copy verified ($NB entries)"
+
+# 6. swap (the old home stays, readable by root only, until --finish)
+OLD=/home/.$U.plain-$(date +%Y%m%d-%H%M%S)
+mv "$H" "$OLD" || die "mv $H $OLD failed"
+if ! mv "$ENC" "$H"; then mv "$OLD" "$H"; die "mv $ENC $H failed (old home restored)"; fi
+SWAPPED=1
+chown root:root "$OLD"; chmod 700 "$OLD"
+chmod 700 "$H"
+
+# 7. configuration
+mkdir -p "$CONFD"; chmod 700 "$CONFD"
+umask 077
+cat > "$CONF" <<EOF
+# written by milux-encrypt-home $(date '+%F %T')
+DIR=$H
+POLICY=$POL
+PIN_PROTECTOR=$PROT
+RECOVERY_PROTECTOR=$RPROT
+OLD_COPY=$OLD
+OLD_OWNER=$OWN
+OLD_MODE=$MODEB
+EOF
+umask 022
+HASH=$(printf '%s' "$PIN" | cryptpw -m sha512 2>/dev/null) || HASH=
+case "$HASH" in '$6$'*) printf '%s:%s\n' "$U" "$HASH" | chpasswd -e ;; *) printf '%s:%s\n' "$U" "$PIN" | chpasswd ;; esac ||
+	log "WARNING: setting the password failed; the PIN screen would not accept the PIN"
+install -m 644 /usr/share/milux/pam/greetd /etc/pam.d/greetd
+if [ "$KEEPDM" != 1 ]; then
+	if grep -q '^#\{0,1\}user=' /etc/milux/greeter.conf 2>/dev/null; then
+		sed -i "s/^#\{0,1\}user=.*/user=$U/" /etc/milux/greeter.conf
+	else
+		echo "user=$U" >> /etc/milux/greeter.conf
+	fi
+fi
+su -s /bin/sh "$U" -c "HOME=$H XDG_CONFIG_HOME=$H/.config milux-lockctl enable && HOME=$H XDG_CONFIG_HOME=$H/.config milux-lockctl install-hooks" >> "$LOG" 2>&1 ||
+	log "WARNING: enabling the PIN lock for $U failed"
+rm -f "$RECF"
+PIN= REC=
+
+# 8. the PIN login screen instead of autologin
+systemctl enable milux-pinctl.socket >> "$LOG" 2>&1
+systemctl start milux-pinctl.socket 2>/dev/null
+trap - EXIT
+if [ "$KEEPDM" != 1 ]; then
+	systemctl disable tinydm.service >> "$LOG" 2>&1
+	systemctl enable greetd.service >> "$LOG" 2>&1
+	systemctl start greetd.service
+fi
+say "done: $H is encrypted; the old plaintext copy is $OLD (delete with: milux-encrypt-home --finish --user $U)"

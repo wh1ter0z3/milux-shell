@@ -1,0 +1,29 @@
+# ~/.config/milux/home.conf -- MiLux home screen. Apply changes with: milux-home --reload  (= SIGHUP)
+
+# JPEG or PNG, scaled to fill. Empty = built-in dark gradient.
+# A name containing -portrait / -landscape switches to its sibling on rotation.
+#wallpaper=/usr/share/milux/wallpapers/aurora-portrait.jpg
+#wallpaper=/usr/share/milux/wallpapers/dunes-portrait.jpg
+#wallpaper=/usr/share/milux/wallpapers/orbs-portrait.jpg
+
+# UI render scale: auto (default) = the output scale, crisp text and icons. The 12.6 MB buffer (at 2) only
+# exists while the screen is being used and is dropped after 2.5 s idle (~5 MB RSS idle).
+# 1 = half resolution (3 MB buffer, pixel-doubled by sway). The wallpaper is always full resolution.
+#ui_scale=auto
+
+# icon themes looked up first, in order (then the GTK theme, Adwaita, hicolor); icons shown at one visual size
+#icon_theme=Papirus
+
+# favourites dock: desktop ids, ';' between entries, '|' between alternatives; dock=0 hides it
+#favorites=mocha-radio.desktop;org.mozilla.firefox-esr.desktop;koreader.desktop;foot.desktop
+#dock=1
+
+# desktop ids (glob patterns) not shown in the grid; hide= replaces the default list, hide+= extends it
+#hide+=htop.desktop
+
+#battery=1
+#clock=24
+
+# quick settings panel (swipe down from the top edge): render scale. Default = output scale (2: crisp,
+# 6-8 MB more RAM while the panel is open, nothing while closed); 1 = a quarter of that, pixel-doubled text.
+#quick_scale=2

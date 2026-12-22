@@ -1,0 +1,7 @@
+# greetd for MiLux: the PIN login screen (milux-lock --greeter) in a bare sway.
+[terminal]
+vt = 1
+
+[default_session]
+command = "sway -c /etc/milux/greeter.sway"
+user = "greetd"

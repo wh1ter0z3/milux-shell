@@ -1,0 +1,60 @@
+#!/bin/sh
+# milux-kbd start|restart|show|hide|toggle -- the only way to run the on-screen keyboard (wvkbd-mobintl), so there is
+# never more than one: every call holds $XDG_RUNTIME_DIR/milux-kbd.lock; restart (and start when none runs) kills every
+# instance, waits until they are gone and starts exactly one; any call finding several keeps the newest.
+# Arguments: ~/.config/milux/keyboard.args (milux-theme: the scheme's colours) or $SXMO_KEYBOARD_ARGS, plus the
+# the placement for the output's current orientation (floating in landscape, docked in portrait).
+# Signals (wvkbd): USR1 hide, USR2 show, RTMIN toggle. In ~/.local/bin (not the hooks dir: Sxmo renames files there).
+K=wvkbd-mobintl
+RD=${XDG_RUNTIME_DIR:-/tmp}
+exec 9>"$RD/milux-kbd.lock"
+flock -w 5 9 || exit 1
+
+args() {
+	f=${XDG_CONFIG_HOME:-$HOME/.config}/milux/keyboard.args
+	if [ -r "$f" ]; then tr "\n" " " < "$f"; else printf "%s" "$SXMO_KEYBOARD_ARGS"; fi
+	printf ' %s' "$(placement)"
+}
+
+placement() {   # from the output's real transform (at login there may not have been a rotation event yet)
+	o=$(swaymsg -t get_outputs -r 2>/dev/null | jq -r '[.[] | select(.active)][0] | "\(.transform) \(.rect.width)"')
+	case "${o%% *}" in
+		90|270|flipped-90|flipped-270)
+			w=${o##* }
+			echo "--non-exclusive --dock right --width $(( ${w:-1024} * 6 / 10 )) --corner-radius 18 --bg-alpha 200 --movable" ;;
+		*) echo "" ;;
+	esac
+}
+
+stop_all() {
+	pkill -x $K || return 0
+	i=0
+	while pgrep -x $K >/dev/null && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+	pkill -9 -x $K && sleep 0.1
+	return 0
+}
+
+start() {
+	stop_all
+	log=/dev/null   # WVKBD_IMDEBUG=1 milux-kbd restart: input-method events and decisions in $RD/wvkbd.log
+	[ -n "$WVKBD_IMDEBUG" ] && [ "$WVKBD_IMDEBUG" != 0 ] && log=$RD/wvkbd.log
+	setsid -f sh -c "exec $K $(args)" </dev/null >/dev/null 2>"$log" 9>&-   # the lock fd must not leak into wvkbd
+	i=0
+	while ! pgrep -x $K >/dev/null && [ $i -lt 20 ]; do sleep 0.1; i=$((i + 1)); done
+}
+
+guard() {   # more than one: keep the newest
+	n=$(pgrep -n -x $K) || return 1
+	for p in $(pgrep -x $K); do [ "$p" != "$n" ] && kill "$p"; done
+	return 0
+}
+
+case "$1" in
+start) guard || start ;;
+restart) start ;;
+show) if guard; then pkill -USR2 -x $K; else start; sleep 0.3; pkill -USR2 -x $K; fi ;;
+hide) guard && pkill -USR1 -x $K ;;
+toggle) if guard; then pkill -RTMIN -x $K; else start; sleep 0.3; pkill -USR2 -x $K; fi ;;
+*) echo "usage: milux-kbd start|restart|show|hide|toggle" >&2; exit 2 ;;
+esac
+exit 0

@@ -1,0 +1,811 @@
+diff --git a/drw.c b/drw.c
+index 89ec8d8..96ca0b7 100644
+--- a/drw.c
++++ b/drw.c
+@@ -277,6 +277,8 @@ setup_buffer(struct drwsurf *drwsurf, struct drwbuf *drwbuf)
+     drwbuf->cairo = cairo_create(drwbuf->cairo_surf);
+     cairo_scale(drwbuf->cairo, drwsurf->scale, drwsurf->scale);
+     cairo_set_antialias(drwbuf->cairo, CAIRO_ANTIALIAS_NONE);
++    if (drwbuf->layout)
++        g_object_unref(drwbuf->layout);
+     drwbuf->layout = pango_cairo_create_layout(drwbuf->cairo);
+     pango_layout_set_auto_dir(drwbuf->layout, false);
+     cairo_save(drwbuf->cairo);
+diff --git a/keyboard.c b/keyboard.c
+index ea3be7e..9e2f591 100644
+--- a/keyboard.c
++++ b/keyboard.c
+@@ -205,9 +205,9 @@ kbd_init(struct kbd *kb, struct layout *layouts, char *layer_names_list,
+ }
+ 
+ void
+-kbd_init_layout(struct layout *l, uint32_t width, uint32_t height)
++kbd_init_layout(struct layout *l, uint32_t y0, uint32_t width, uint32_t height)
+ {
+-    uint32_t x = 0, y = 0;
++    uint32_t x = 0, y = y0;
+     uint8_t rows = kbd_get_rows(l);
+ 
+     l->keyheight = height / rows;
+@@ -714,6 +714,8 @@ kbd_draw_layout(struct kbd *kb)
+     } else {
+         drw_fill_rectangle(d, kb->schemes[0].bg, 0, 0, kb->w, kb->h, 0);
+     }
++    if (kb->handle_h)
++        kbd_draw_handle(kb);
+ 
+     while (next_key->type != Last) {
+         if ((next_key->type == Pad) || (next_key->type == EndRow)) {
+@@ -747,11 +749,29 @@ kbd_resize(struct kbd *kb, struct layout *layouts, uint8_t layoutcount)
+                 fprintf(stderr, "Initialising unnamed layout %d, keymap %s\n",
+                         i, layouts[i].keymap_name);
+         }
+-        kbd_init_layout(&layouts[i], kb->w, kb->h);
++        kbd_init_layout(&layouts[i], kb->handle_h, kb->w, kb->h - kb->handle_h);
+     }
+     kbd_draw_layout(kb);
+ }
+ 
++/* The handle bar of a movable keyboard: a grip line in the middle (drag to
++ * move) and a corner mark at each end (drag to resize). */
++void
++kbd_draw_handle(struct kbd *kb)
++{
++    Color c = kb->schemes[1].text;
++    uint32_t hh = kb->handle_h, w = kb->w;
++    uint32_t bw = 48, bh = 4, g = hh / 2, t = 3, m = 12, top = (hh - g) / 2;
++
++    if (w < 2 * (m + g) + bw || hh < 8)
++        return;
++    drw_fill_rectangle(kb->surf, c, (w - bw) / 2, (hh - bh) / 2, bw, bh, 2);
++    drw_fill_rectangle(kb->surf, c, m, top, g, t, 0);
++    drw_fill_rectangle(kb->surf, c, m, top, t, g, 0);
++    drw_fill_rectangle(kb->surf, c, w - m - g, top, g, t, 0);
++    drw_fill_rectangle(kb->surf, c, w - m - t, top, t, g, 0);
++}
++
+ void
+ draw_inset(struct drwsurf *ds, uint32_t x, uint32_t y, uint32_t width,
+            uint32_t height, uint32_t border, Color color, int rounding)
+diff --git a/keyboard.h b/keyboard.h
+index f1cf4c0..7d048c0 100644
+--- a/keyboard.h
++++ b/keyboard.h
+@@ -104,6 +104,7 @@ struct kbd {
+ 	bool print;
+ 	bool print_intersect;
+ 	uint32_t w, h;
++	uint32_t handle_h; // height of the move/resize handle bar at the top (0 = none)
+ 	int corner_radius;
+ 	double scale;
+ 	double preferred_scale, preferred_fractional_scale;
+@@ -139,7 +140,8 @@ void draw_over_inset(struct drwsurf *ds, uint32_t x, uint32_t y, uint32_t width,
+ 
+ void kbd_init(struct kbd *kb, struct layout *layouts,
+               char *layer_names_list, char *landscape_layer_names_list);
+-void kbd_init_layout(struct layout *l, uint32_t width, uint32_t height);
++void kbd_init_layout(struct layout *l, uint32_t y0, uint32_t width, uint32_t height);
++void kbd_draw_handle(struct kbd *kb);
+ struct key *kbd_get_key(struct kbd *kb, uint32_t x, uint32_t y);
+ size_t kbd_get_layer_index(struct kbd *kb, struct layout *l);
+ void kbd_unpress_key(struct kbd *kb, uint32_t time);
+diff --git a/main.c b/main.c
+index 221fecc..9a6bc8a 100644
+--- a/main.c
++++ b/main.c
+@@ -11,6 +11,7 @@
+ #include <string.h>
+ #include <sys/mman.h>
+ #include <sys/signalfd.h>
++#include <sys/stat.h>
+ #include <poll.h>
+ #include <unistd.h>
+ #include <wayland-client-protocol.h>
+@@ -74,6 +75,8 @@ static uint32_t height, normal_height, landscape_height;
+ static int rounding = DEFAULT_ROUNDING;
+ static bool hidden = false;
+ static bool im_auto = false;
++static int im_pending = -1; /* activate (1) / deactivate (0) awaiting im done */
++static char visible_path[256]; /* $XDG_RUNTIME_DIR/wvkbd.visible */
+ static uint32_t custom_width = 0;
+ static double width_ratio = 1.0;
+ static enum { DOCK_FULL = 0, DOCK_LEFT = 1, DOCK_RIGHT = 2 } dock_mode = DOCK_FULL;
+@@ -81,6 +84,25 @@ static uint8_t bg_alpha = 0;
+ static bool bg_alpha_defined = false;
+ static int corner_radius = -1;
+ 
++/* movable floating keyboard (--movable, only with --non-exclusive) */
++#define GRIP_W 44     /* width of the resize zones at both ends of the handle */
++#define MIN_W 240     /* minimum keyboard width */
++#define MIN_KEY_H 120 /* minimum height of the key area */
++static bool movable = false;
++static uint32_t handle_height = 22; /* --handle-height */
++static int float_x, float_y;        /* committed top-left, in the usable area */
++static int pend_x, pend_y, pend_w, pend_h; /* wanted geometry while dragging */
++static uint32_t drawn_w, drawn_h;   /* size the buffers are drawn for */
++static enum { DRAG_NONE = 0, DRAG_MOVE, DRAG_RESIZE_L, DRAG_RESIZE_R } drag;
++static int32_t drag_id;             /* touch id, -1 for the pointer */
++static int drag_gx, drag_gy, drag_x0, drag_y0, drag_w0, drag_h0;
++static struct wl_callback *geom_cb; /* throttles geometry commits to frames */
++static bool geom_dirty;
++static struct float_state {
++    bool loaded, valid;
++    int x, y, w, h; /* h = height of the key area, without the handle */
++} fstate[2];        /* [0] portrait, [1] landscape */
++
+ 
+ 
+ /* event handler prototypes */
+@@ -143,6 +165,9 @@ static void im_unavailable(void *data, struct zwp_input_method_v2 *zwp_input_met
+ static void redimension_keyboard();
+ static void show();
+ static void hide();
++static bool drag_begin(int32_t id, int x, int y, uint32_t time);
++static void drag_motion(int x, int y);
++static void drag_end(bool apply);
+ 
+ /* event handlers */
+ static const struct zwp_input_method_v2_listener input_method_listener = {
+@@ -251,12 +276,251 @@ estrdup(const char *s)
+     return p;
+ }
+ 
++/* ---- movable floating keyboard ---- */
++
++static void create_popup(uint32_t w, uint32_t h);
++static void destroy_popup();
++static void resize_in_place();
++
++static bool
++floating()
++{
++    return movable && !keyboard.exclusive;
++}
++
++static int
++clampi(int v, int lo, int hi)
++{
++    if (v > hi)
++        v = hi;
++    return v < lo ? lo : v;
++}
++
++/* w, h: total size (h includes the handle bar) */
++static void
++clamp_size(int *w, int *h, int max_w, int max_h)
++{
++    int min_w = MIN_W < max_w ? MIN_W : max_w;
++    int min_h = (int)handle_height + MIN_KEY_H;
++    if (min_h > max_h)
++        min_h = max_h;
++    *w = clampi(*w, min_w, max_w);
++    *h = clampi(*h, min_h, max_h);
++}
++
++static void
++clamp_pos(int *x, int *y, int w, int h)
++{
++    *x = clampi(*x, 0, (int)available_width - w);
++    *y = clampi(*y, 0, (int)available_height - h);
++}
++
++/* $XDG_STATE_HOME/wvkbd (or ~/.local/state/wvkbd); creates it if asked */
++static bool
++state_dir(char *buf, size_t n, bool create)
++{
++    const char *base = getenv("XDG_STATE_HOME");
++    if (base && *base) {
++        snprintf(buf, n, "%s/wvkbd", base);
++    } else {
++        const char *home = getenv("HOME");
++        if (!home || !*home)
++            return false;
++        snprintf(buf, n, "%s/.local/state/wvkbd", home);
++    }
++    if (create) {
++        for (char *p = buf + 1; *p; p++) {
++            if (*p == '/') {
++                *p = '\0';
++                mkdir(buf, 0755);
++                *p = '/';
++            }
++        }
++        mkdir(buf, 0755);
++    }
++    return true;
++}
++
++static struct float_state *
++float_state_get(bool landscape)
++{
++    struct float_state *fs = &fstate[landscape];
++    char path[512];
++    if (fs->loaded)
++        return fs;
++    fs->loaded = true;
++    if (!state_dir(path, sizeof(path) - 32, false))
++        return fs;
++    strcat(path, landscape ? "/float-landscape" : "/float-portrait");
++    FILE *f = fopen(path, "r");
++    if (!f)
++        return fs;
++    fs->valid = fscanf(f, "%d %d %d %d", &fs->x, &fs->y, &fs->w, &fs->h) == 4 &&
++                fs->w > 0 && fs->h > 0;
++    fclose(f);
++    return fs;
++}
++
++static void
++float_state_save()
++{
++    struct float_state *fs = &fstate[keyboard.landscape];
++    char path[512], tmp[540];
++    fs->loaded = fs->valid = true;
++    fs->x = float_x;
++    fs->y = float_y;
++    fs->w = keyboard.w;
++    fs->h = keyboard.h - keyboard.handle_h;
++    if (!state_dir(path, sizeof(path) - 32, true))
++        return;
++    strcat(path, keyboard.landscape ? "/float-landscape" : "/float-portrait");
++    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
++    FILE *f = fopen(tmp, "w");
++    if (!f)
++        return;
++    fprintf(f, "%d %d %d %d\n", fs->x, fs->y, fs->w, fs->h);
++    if (fclose(f) == 0)
++        rename(tmp, path);
++}
++
++static void apply_geometry();
++
++static void
++geom_frame_done(void *data, struct wl_callback *cb, uint32_t time)
++{
++    wl_callback_destroy(cb);
++    geom_cb = NULL;
++    if (geom_dirty)
++        apply_geometry();
++}
++
++static const struct wl_callback_listener geom_cb_listener = {
++    .done = geom_frame_done,
++};
++
++/* commit the wanted position/size; at most once per frame while dragging */
++static void
++apply_geometry()
++{
++    geom_dirty = false;
++    if (!layer_surface)
++        return;
++    bool resized = pend_w != (int)keyboard.w || pend_h != (int)keyboard.h;
++    if (!resized && pend_x == float_x && pend_y == float_y)
++        return;
++    if (resized) {
++        keyboard.w = pend_w;
++        keyboard.h = pend_h;
++        zwlr_layer_surface_v1_set_size(layer_surface, pend_w, pend_h);
++    }
++    float_x = pend_x;
++    float_y = pend_y;
++    zwlr_layer_surface_v1_set_margin(layer_surface, float_y, 0, 0, float_x);
++    geom_cb = wl_surface_frame(draw_surf.surf);
++    wl_callback_add_listener(geom_cb, &geom_cb_listener, NULL);
++    wl_surface_commit(draw_surf.surf);
++}
++
++/* a press on the handle bar starts a move (middle) or resize (ends) */
++static bool
++drag_begin(int32_t id, int x, int y, uint32_t time)
++{
++    if (!floating() || !keyboard.handle_h || y < 0 || y >= (int)keyboard.handle_h)
++        return false;
++
++    kbd_release_key(&keyboard, time);
++
++    drag_id = id;
++    drag_gx = float_x + x;
++    drag_gy = float_y + y;
++    pend_x = drag_x0 = float_x;
++    pend_y = drag_y0 = float_y;
++    pend_w = drag_w0 = keyboard.w;
++    pend_h = drag_h0 = keyboard.h;
++    if (x < GRIP_W)
++        drag = DRAG_RESIZE_L;
++    else if (x >= (int)keyboard.w - GRIP_W)
++        drag = DRAG_RESIZE_R;
++    else
++        drag = DRAG_MOVE;
++    if (drag != DRAG_MOVE)
++        destroy_popup(); /* recreated at the final size */
++    return true;
++}
++
++/* x, y: surface-local. During a touch/button grab sway keeps reporting them
++ * relative to where the surface was when the grab started, even after it has
++ * been moved, so they are taken relative to the drag start position. */
++static void
++drag_motion(int x, int y)
++{
++    int dx = drag_x0 + x - drag_gx, dy = drag_y0 + y - drag_gy;
++    int w, h;
++
++    switch (drag) {
++    case DRAG_MOVE:
++        pend_x = drag_x0 + dx;
++        pend_y = drag_y0 + dy;
++        clamp_pos(&pend_x, &pend_y, pend_w, pend_h);
++        break;
++    case DRAG_RESIZE_L: /* right and bottom edges stay */
++        w = drag_w0 - dx;
++        h = drag_h0 - dy;
++        clamp_size(&w, &h, drag_x0 + drag_w0, drag_y0 + drag_h0);
++        pend_x = drag_x0 + drag_w0 - w;
++        pend_y = drag_y0 + drag_h0 - h;
++        pend_w = w;
++        pend_h = h;
++        break;
++    case DRAG_RESIZE_R: /* left and bottom edges stay */
++        w = drag_w0 + dx;
++        h = drag_h0 - dy;
++        clamp_size(&w, &h, (int)available_width - drag_x0, drag_y0 + drag_h0);
++        pend_y = drag_y0 + drag_h0 - h;
++        pend_w = w;
++        pend_h = h;
++        break;
++    default:
++        return;
++    }
++    geom_dirty = true;
++    if (!geom_cb)
++        apply_geometry();
++}
++
++static void
++drag_end(bool apply)
++{
++    bool resized = drag != DRAG_MOVE;
++    drag = DRAG_NONE;
++    if (apply && geom_dirty) {
++        if (geom_cb) {
++            wl_callback_destroy(geom_cb);
++            geom_cb = NULL;
++        }
++        apply_geometry();
++    }
++    geom_dirty = false;
++    if (float_x != drag_x0 || float_y != drag_y0 || (int)keyboard.w != drag_w0 ||
++        (int)keyboard.h != drag_h0)
++        float_state_save();
++    if (apply && resized && !popup_xdg_popup && drawn_w == keyboard.w &&
++        drawn_h == keyboard.h)
++        create_popup(keyboard.w, keyboard.h);
++}
++
+ void
+ wl_touch_down(void *data, struct wl_touch *wl_touch, uint32_t serial,
+               uint32_t time, struct wl_surface *surface, int32_t id,
+               wl_fixed_t x, wl_fixed_t y)
+ {
+-    if(!layer_surface_configured || !popup_xdg_surface_configured) {
++    if (!layer_surface_configured || drag != DRAG_NONE) {
++        return;
++    }
++    if (drag_begin(id, wl_fixed_to_int(x), wl_fixed_to_int(y), time)) {
++        return;
++    }
++    if (!popup_xdg_surface_configured) {
+         return;
+     }
+ 
+@@ -282,6 +546,11 @@ void
+ wl_touch_up(void *data, struct wl_touch *wl_touch, uint32_t serial,
+             uint32_t time, int32_t id)
+ {
++    if (drag != DRAG_NONE) {
++        if (id == drag_id)
++            drag_end(true);
++        return;
++    }
+     if(!layer_surface_configured || !popup_xdg_surface_configured) {
+         return;
+     }
+@@ -293,6 +562,11 @@ void
+ wl_touch_motion(void *data, struct wl_touch *wl_touch, uint32_t time,
+                 int32_t id, wl_fixed_t x, wl_fixed_t y)
+ {
++    if (drag != DRAG_NONE) {
++        if (id == drag_id)
++            drag_motion(wl_fixed_to_int(x), wl_fixed_to_int(y));
++        return;
++    }
+     if(!layer_surface_configured || !popup_xdg_surface_configured) {
+         return;
+     }
+@@ -313,6 +587,10 @@ wl_touch_frame(void *data, struct wl_touch *wl_touch)
+ void
+ wl_touch_cancel(void *data, struct wl_touch *wl_touch)
+ {
++    if (drag != DRAG_NONE) {
++        drag_end(true);
++        return;
++    }
+     if(!layer_surface_configured || !popup_xdg_surface_configured) {
+         return;
+     }
+@@ -350,6 +628,11 @@ void
+ wl_pointer_motion(void *data, struct wl_pointer *wl_pointer, uint32_t time,
+                   wl_fixed_t surface_x, wl_fixed_t surface_y)
+ {
++    if (drag != DRAG_NONE) {
++        if (drag_id == -1)
++            drag_motion(wl_fixed_to_int(surface_x), wl_fixed_to_int(surface_y));
++        return;
++    }
+     if(!layer_surface_configured || !popup_xdg_surface_configured) {
+         return;
+     }
+@@ -366,6 +649,17 @@ void
+ wl_pointer_button(void *data, struct wl_pointer *wl_pointer, uint32_t serial,
+                   uint32_t time, uint32_t button, uint32_t state)
+ {
++    if (drag != DRAG_NONE) {
++        if (drag_id == -1 && state == WL_POINTER_BUTTON_STATE_RELEASED)
++            drag_end(true);
++        return;
++    }
++    if (layer_surface_configured && cur_x >= 0 && cur_y >= 0 &&
++        state == WL_POINTER_BUTTON_STATE_PRESSED &&
++        drag_begin(-1, cur_x, cur_y, time)) {
++        cur_press = false;
++        return;
++    }
+     if(!layer_surface_configured || !popup_xdg_surface_configured) {
+         return;
+     }
+@@ -526,16 +820,17 @@ static const struct wp_fractional_scale_v1_listener
+         .preferred_scale = wp_fractional_scale_preferred_scale,
+ };
+ 
++/* activate/deactivate are double-buffered: applied on done */
+ void
+ im_activate(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+ {
+-    show();
++    im_pending = 1;
+ }
+ 
+ void
+ im_deactivate(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+ {
+-    hide();
++    im_pending = 0;
+ }
+ 
+ void
+@@ -557,6 +852,11 @@ void im_content_type(void *data, struct zwp_input_method_v2 *zwp_input_method_v2
+ void
+ im_done(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+ {
++    if (im_pending == 1)
++        show();
++    else if (im_pending == 0)
++        hide();
++    im_pending = -1;
+ }
+ 
+ void
+@@ -586,6 +886,30 @@ redimension_keyboard()
+         keyboard.w = available_width;
+     }
+     keyboard.h = height;
++    keyboard.handle_h = 0;
++    if (floating()) {
++        struct float_state *fs = float_state_get(keyboard.landscape);
++        int w = keyboard.w, h = height;
++        keyboard.handle_h = handle_height;
++        if (fs->valid) {
++            w = fs->w;
++            h = fs->h;
++        }
++        h += handle_height;
++        clamp_size(&w, &h, available_width, available_height);
++        if (fs->valid) {
++            float_x = fs->x;
++            float_y = fs->y;
++        } else {
++            float_x = dock_mode == DOCK_LEFT    ? 0
++                      : dock_mode == DOCK_RIGHT ? (int)available_width - w
++                                                : ((int)available_width - w) / 2;
++            float_y = (int)available_height - h;
++        }
++        clamp_pos(&float_x, &float_y, w, h);
++        keyboard.w = w;
++        keyboard.h = h;
++    }
+     keyboard.layout = &keyboard.layouts[layer];
+     keyboard.layer_index = 0;
+     keyboard.prevlayout = keyboard.layout;
+@@ -603,6 +927,14 @@ layer_surface_configure(void *data, struct zwlr_layer_surface_v1 *surface,
+         return;
+     };
+ 
++    // Floating keyboard being moved/resized: redraw in place at the new size
++    if (floating() && layer_surface_configured) {
++        zwlr_layer_surface_v1_ack_configure(surface, serial);
++        if (w == keyboard.w && h == keyboard.h && (w != drawn_w || h != drawn_h))
++            resize_in_place();
++        return;
++    }
++
+     // Not what we expected, or redimension, refresh and restart
+     if (keyboard.w != w || keyboard.h != h) {
+         zwlr_layer_surface_v1_ack_configure(surface, serial);
+@@ -632,6 +964,19 @@ layer_surface_configure(void *data, struct zwlr_layer_surface_v1 *surface,
+         wl_surface_set_buffer_scale(draw_surf.surf, keyboard.scale);
+     }
+ 
++    create_popup(w, h);
++
++    zwlr_layer_surface_v1_ack_configure(surface, serial);
++
++    kbd_resize(&keyboard, layouts, NumLayouts);
++    drawn_w = keyboard.w;
++    drawn_h = keyboard.h;
++    drwsurf_attach(&draw_surf);
++}
++
++static void
++create_popup(uint32_t w, uint32_t h)
++{
+     popup_draw_surf.surf = wl_compositor_create_surface(compositor);
+ 
+     xdg_positioner_set_size(popup_xdg_positioner, w, h * 2);
+@@ -647,17 +992,54 @@ layer_surface_configure(void *data, struct zwlr_layer_surface_v1 *surface,
+ 
+     if (wfs_mgr && viewporter) {
+         popup_draw_surf_viewport = wp_viewporter_get_viewport(viewporter, popup_draw_surf.surf);
+-        wp_viewport_set_destination(popup_draw_surf_viewport, keyboard.w, keyboard.h * 2);
++        wp_viewport_set_destination(popup_draw_surf_viewport, w, h * 2);
+     } else {
+         wl_surface_set_buffer_scale(popup_draw_surf.surf, keyboard.scale);
+     }
+ 
+     wl_surface_commit(popup_draw_surf.surf);
++}
+ 
+-    zwlr_layer_surface_v1_ack_configure(surface, serial);
++static void
++destroy_popup()
++{
++    if (popup_draw_surf_viewport) {
++        wp_viewport_destroy(popup_draw_surf_viewport);
++        popup_draw_surf_viewport = NULL;
++    }
++    if (popup_xdg_popup) {
++        xdg_popup_destroy(popup_xdg_popup);
++        popup_xdg_popup = NULL;
++    }
++    if (popup_xdg_surface) {
++        xdg_surface_destroy(popup_xdg_surface);
++        popup_xdg_surface = NULL;
++    }
++    if (popup_draw_surf.frame_cb) {
++        wl_callback_destroy(popup_draw_surf.frame_cb);
++        popup_draw_surf.frame_cb = NULL;
++    }
++    if (popup_draw_surf.surf) {
++        wl_surface_destroy(popup_draw_surf.surf);
++        popup_draw_surf.surf = NULL;
++    }
++    popup_draw_surf.attached = false;
++    popup_xdg_surface_configured = false;
++}
+ 
++/* the compositor acked a new size for the floating keyboard: re-layout and
++ * redraw the keys at that size without recreating the surface */
++static void
++resize_in_place()
++{
++    drawn_w = keyboard.w;
++    drawn_h = keyboard.h;
++    if (draw_surf_viewport)
++        wp_viewport_set_destination(draw_surf_viewport, keyboard.w, keyboard.h);
+     kbd_resize(&keyboard, layouts, NumLayouts);
+     drwsurf_attach(&draw_surf);
++    if (drag == DRAG_NONE && !popup_xdg_popup)
++        create_popup(keyboard.w, keyboard.h);
+ }
+ 
+ void
+@@ -724,6 +1106,10 @@ usage(char *argv0)
+     fprintf(stderr, "  --width [pixels]         - Custom fixed width in pixels\n");
+     fprintf(stderr, "  --corner-radius [pixels] - Corner radius of keyboard window\n");
+     fprintf(stderr, "  --bg-alpha [0-255]       - Independent opacity for keyboard baseplate\n");
++    fprintf(stderr, "  --movable                - With --non-exclusive: add a handle bar to drag\n"
++                    "                             the keyboard around (middle) and resize it\n"
++                    "                             (ends); remembered per orientation\n");
++    fprintf(stderr, "  --handle-height [pixels] - Height of the handle bar (default 22)\n");
+     fprintf(stderr, "  --double-space-period    - Double tap space to insert period and space\n");
+     fprintf(stderr, "  --non-exclusive    - Allow the keyboard to overlap "
+                     "windows. Do not request an exclusive zone from the "
+@@ -743,6 +1129,30 @@ list_layers()
+     }
+ }
+ 
++/* publish the visibility in $XDG_RUNTIME_DIR/wvkbd.visible ("1"/"0") so
++ * scripts (e.g. a Back key) can check it without asking us */
++static void
++write_visible(bool visible)
++{
++    char tmp[272];
++    if (!visible_path[0])
++        return;
++    snprintf(tmp, sizeof(tmp), "%s.tmp", visible_path);
++    FILE *f = fopen(tmp, "w");
++    if (!f)
++        return;
++    fputs(visible ? "1\n" : "0\n", f);
++    if (fclose(f) == 0)
++        rename(tmp, visible_path);
++}
++
++static void
++remove_visible()
++{
++    if (visible_path[0])
++        unlink(visible_path);
++}
++
+ void
+ hide()
+ {
+@@ -762,18 +1172,16 @@ hide()
+         wp_viewport_destroy(draw_surf_viewport);
+         draw_surf_viewport = NULL;
+     }
+-    if (popup_xdg_popup) {
+-        xdg_popup_destroy(popup_xdg_popup);
+-        popup_xdg_popup = NULL;
+-    }
+-    if (popup_xdg_surface) {
+-        xdg_surface_destroy(popup_xdg_surface);
+-        popup_xdg_surface = NULL;
+-    }
+-    if (popup_draw_surf.surf) {
+-        wl_surface_destroy(popup_draw_surf.surf);
+-        popup_draw_surf.surf = NULL;
++    if (drag != DRAG_NONE)
++        drag_end(false);
++    if (geom_cb) {
++        wl_callback_destroy(geom_cb);
++        geom_cb = NULL;
+     }
++    geom_dirty = false;
++    drawn_w = drawn_h = 0;
++
++    destroy_popup();
+ 
+     zwlr_layer_surface_v1_destroy(layer_surface);
+     layer_surface = NULL;
+@@ -784,15 +1192,11 @@ hide()
+         wl_callback_destroy(draw_surf.frame_cb);
+         draw_surf.frame_cb = NULL;
+     }
+-    if (popup_draw_surf.frame_cb) {
+-        wl_callback_destroy(popup_draw_surf.frame_cb);
+-        popup_draw_surf.frame_cb = NULL;
+-    }
+-
+     wl_surface_destroy(draw_surf.surf);
+     draw_surf.attached = false;
+ 
+     hidden = true;
++    write_visible(false);
+ }
+ 
+ void
+@@ -824,7 +1228,11 @@ show()
+ 
+     anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+     uint32_t req_w = 0;
+-    if (dock_mode == DOCK_LEFT) {
++    if (floating()) {
++        anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
++        zwlr_layer_surface_v1_set_margin(layer_surface, float_y, 0, 0, float_x);
++        zwlr_layer_surface_v1_set_size(layer_surface, keyboard.w, keyboard.h);
++    } else if (dock_mode == DOCK_LEFT) {
+         anchor |= ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+         req_w = keyboard.w;
+     } else if (dock_mode == DOCK_RIGHT) {
+@@ -834,7 +1242,8 @@ show()
+         anchor |= ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+         req_w = 0;
+     }
+-    zwlr_layer_surface_v1_set_size(layer_surface, req_w, height);
++    if (!floating())
++        zwlr_layer_surface_v1_set_size(layer_surface, req_w, height);
+     zwlr_layer_surface_v1_set_anchor(layer_surface, anchor);
+     if (keyboard.exclusive) {
+         zwlr_layer_surface_v1_set_exclusive_zone(layer_surface, height);
+@@ -843,6 +1252,7 @@ show()
+     zwlr_layer_surface_v1_add_listener(layer_surface, &layer_surface_listener,
+                                        NULL);
+     wl_surface_commit(draw_surf.surf);
++    write_visible(true);
+ }
+ 
+ void
+@@ -1163,6 +1573,16 @@ main(int argc, char **argv)
+                 exit(1);
+             }
+             custom_width = atoi(argv[++i]);
++        } else if (!strcmp(argv[i], "--movable")) {
++            movable = true;
++        } else if (!strcmp(argv[i], "--handle-height")) {
++            if (i >= argc - 1) {
++                usage(argv[0]);
++                exit(1);
++            }
++            handle_height = atoi(argv[++i]);
++            if (handle_height < 8) handle_height = 8;
++            if (handle_height > 80) handle_height = 80;
+         } else if (!strcmp(argv[i], "--ratio")) {
+             if (i >= argc - 1) {
+                 usage(argv[0]);
+@@ -1273,8 +1693,15 @@ main(int argc, char **argv)
+             pango_font_description_from_string(schemes[i].font);
+     }
+ 
++    if ((tmp = getenv("XDG_RUNTIME_DIR")) && *tmp) {
++        snprintf(visible_path, sizeof(visible_path), "%s/wvkbd.visible", tmp);
++        atexit(remove_visible);
++    }
++
+     if (!hidden)
+         show();
++    else
++        write_visible(false);
+ 
+     struct pollfd fds[2];
+     int WAYLAND_FD = 0;
+@@ -1293,6 +1720,8 @@ main(int argc, char **argv)
+     sigaddset(&signal_mask, SIGUSR2);
+     sigaddset(&signal_mask, SIGRTMIN);
+     sigaddset(&signal_mask, SIGPIPE);
++    sigaddset(&signal_mask, SIGTERM);
++    sigaddset(&signal_mask, SIGINT);
+     if (sigprocmask(SIG_BLOCK, &signal_mask, NULL) == -1) {
+         die("Failed to disable handled signals: %d\n", errno);
+     }
+@@ -1328,6 +1757,8 @@ main(int argc, char **argv)
+                 toggle_visibility();
+             else if (si.ssi_signo == SIGPIPE)
+                 pipewarn();
++            else if (si.ssi_signo == SIGTERM || si.ssi_signo == SIGINT)
++                run_display = false;
+         }
+     }
+ 
+diff --git a/wvkbd.1.scd b/wvkbd.1.scd
+index 4a3a62b..c2b177b 100644
+--- a/wvkbd.1.scd
++++ b/wvkbd.1.scd
+@@ -67,6 +67,16 @@ can be patched to add new features.
+ 	Allow keyboard to overlap existing windows, do not request an
+ 	exclusive zone from the compositor.
+ 
++*--movable*
++	Only with *--non-exclusive*: draw a handle bar at the top of the keyboard.
++	Drag its middle to move the keyboard anywhere on screen, drag one of its
++	ends to resize it (the opposite edges stay in place). The position and
++	size are saved per orientation in _$XDG_STATE_HOME/wvkbd/float-landscape_
++	and _float-portrait_ (as "x y width height") and restored on start.
++
++*--handle-height* _int_
++	Height of the *--movable* handle bar in pixels (default 22).
++
+ *--wayland-layer* _[background|bottom|top|overlay]_
+ 	Wayland layer shell z index
+ 

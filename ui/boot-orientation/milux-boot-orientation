@@ -1,0 +1,32 @@
+#!/bin/sh
+# milux-boot-orientation: read the accelerometer once before the session starts and write the sway output
+# transform to /run/milux/sway-output.conf, which the Sxmo sway config includes. The desktop then comes up in
+# the orientation the tablet is held in, instead of portrait first and rotating a second later.
+# Same mapping as sxmo_autorotate.sh + sxmo_rotate.sh on sway: right-up = 90, left-up = 270, bottom-up = 180.
+out=/run/milux/sway-output.conf
+mkdir -p /run/milux
+# monitor-sensor never exits: run it in the background, take the first reading (at most 6 s), then stop it
+log=/run/milux/accel.log
+monitor-sensor --accel > "$log" 2>/dev/null &
+pid=$!
+o=
+# the first reading is often "undefined" (before the sensor hub's first sample): wait for a real one
+for _ in $(seq 60); do
+	o=$(sed -n 's/.*orientation: *\([a-z-]*\).*/\1/p' "$log" | grep -v undefined | head -n1)
+	[ -n "$o" ] && break
+	sleep 0.1
+done
+kill "$pid" 2>/dev/null
+rm -f "$log"
+last=/var/lib/milux/boot-orientation
+# still nothing: use the orientation of the last boot that had a reading
+[ -z "$o" ] && o=$(cat "$last" 2>/dev/null)
+[ -n "$o" ] && { mkdir -p "${last%/*}"; echo "$o" > "$last"; }
+case "$o" in
+	right-up) t=90 ;;
+	left-up) t=270 ;;
+	bottom-up) t=180 ;;
+	*) t=0 ;;
+esac
+printf '# written at boot by milux-boot-orientation (accelerometer: %s)\noutput DSI-1 transform %s\n' "${o:-unknown}" "$t" > "$out.tmp"
+mv "$out.tmp" "$out"

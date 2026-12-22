@@ -1,0 +1,172 @@
+#!/bin/sh
+# milux-theme: the MiLux day (light) / night (dark) scheme.
+#
+#   milux-theme [dark|light|auto|toggle|cycle]   set the mode (cycle: dark -> light -> auto), then apply
+#   milux-theme apply [--force]                  apply the mode (auto: by the time of day) if it changed
+#   milux-theme get                              print "<mode> <scheme>", e.g. "auto light"
+#   milux-theme palette                          GTK accent from ~/.config/milux/palette (milux-home runs it)
+#
+# The mode lives in ~/.config/milux/theme (mode=dark|light|auto, light_from=07:00, light_to=19:00); the
+# scheme in effect in ~/.config/milux/scheme ("dark" or "light"), which our own programs (milux-home,
+# milux-settings, mocha-radio, milux-videos) watch with inotify and re-render from. No daemon: in auto
+# mode milux-home runs `milux-theme apply` from its minute timer when the scheme should change, and once
+# when it starts (with --force: the bar colours belong to the sway session).
+#
+# Everything else is told here: GTK (gsettings color-scheme + gtk-theme + icon-theme Papirus-Dark/-Light,
+# GTK 3/4 settings.ini; Firefox and
+# libadwaita apps follow), foot (initial-color-theme in foot.ini for new windows, SIGUSR1/SIGUSR2 for the
+# open ones), the wvkbd keyboard (~/.config/milux/keyboard.args, read by the rotate hook; restarted), the
+# Sxmo bar (swaybar colours over sway IPC).
+set -u
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}
+DIR=$CONF/milux
+MODEF=$DIR/theme
+SCHEMEF=$DIR/scheme
+mkdir -p "$DIR"
+
+val() { sed -n "s/^$1=//p" "$MODEF" 2>/dev/null | tail -n1; }
+mode=$(val mode); mode=${mode:-dark}
+from=$(val light_from); from=${from:-07:00}
+to=$(val light_to); to=${to:-19:00}
+
+want() {   # the scheme the mode asks for now
+	case "$mode" in
+	light) echo light ;;
+	auto)
+		now=$(date +%H%M); f=$(echo "$from" | tr -d :); t=$(echo "$to" | tr -d :)
+		if [ "$f" -le "$t" ]; then
+			if [ "$now" -ge "$f" ] && [ "$now" -lt "$t" ]; then echo light; else echo dark; fi
+		else
+			if [ "$now" -ge "$f" ] || [ "$now" -lt "$t" ]; then echo light; else echo dark; fi
+		fi ;;
+	*) echo dark ;;
+	esac
+}
+
+setmode() {
+	{ echo "mode=$1"; echo "light_from=$from"; echo "light_to=$to"; } > "$MODEF.tmp" && mv "$MODEF.tmp" "$MODEF"
+	mode=$1
+}
+
+ini_set() {   # file section key value
+	[ -f "$1" ] || printf '[%s]\n' "$2" > "$1"
+	if grep -q "^$3=" "$1"; then sed -i "s|^$3=.*|$3=$4|" "$1"
+	elif grep -q "^\[$2\]" "$1"; then sed -i "/^\[$2\]/a $3=$4" "$1"
+	else printf '[%s]\n%s=%s\n' "$2" "$3" "$4" >> "$1"; fi
+}
+
+KBD_COMMON='-H 300 -L 240 -R 12 --fn "Adwaita Sans 15" -l full,special,emoji --landscape-layers landscape,landscapespecial,emoji --hidden --auto'
+KBD_DARK='--bg 15161a --fg 2c2e36 --fg-sp 1f2027 --press 4f7cff --press-sp 4f7cff --swipe 3a5bd0 --swipe-sp 3a5bd0 --text f2f2f5 --text-sp b9bcc8 --text-press ffffff --text-press-sp ffffff'
+KBD_LIGHT='--bg d4d7de --fg fbfbfd --fg-sp b9bdc8 --press 4f7cff --press-sp 4f7cff --swipe 8fa8ff --swipe-sp 8fa8ff --text 1b1c21 --text-sp 2c2e36 --text-press ffffff --text-press-sp ffffff'
+
+bar() {   # Sxmo's swaybar: background, statusline text, workspace button
+	if [ "$1" = light ]; then bg='#e9ebf0'; fg='#1b1c21'; ws='#e9ebf0 #e9ebf0 #1b1c21'; fws='#c9d6ff #c9d6ff #1b1c21'
+	else bg='#323232'; fg='#ffffff'; ws='#323232 #323232 #ffffff'; fws='#4c7899 #285577 #ffffff'; fi
+	swaymsg -q "bar bar-0 colors background $bg" 2>/dev/null
+	swaymsg -q "bar bar-0 colors statusline $fg" 2>/dev/null
+	swaymsg -q "bar bar-0 colors inactive_workspace $ws" 2>/dev/null
+	swaymsg -q "bar bar-0 colors focused_workspace $fws" 2>/dev/null
+}
+
+apply() {   # scheme [boot]
+	s=$1
+	tmp=$SCHEMEF.tmp
+	echo "$s" > "$tmp" && mv "$tmp" "$SCHEMEF"          # one rename: the watchers see a complete file
+	if [ "$s" = light ]; then cs=default; gt=Adwaita; it=Papirus-Light; dark=0; ft=light; sig=USR2; kc=$KBD_LIGHT
+	else cs=prefer-dark; gt=Adwaita-dark; it=Papirus-Dark; dark=1; ft=dark; sig=USR1; kc=$KBD_DARK; fi
+	[ -d /usr/share/icons/$it ] || it=Adwaita
+	# GTK 3/4, libadwaita, Firefox
+	gsettings set org.gnome.desktop.interface color-scheme "$cs" 2>/dev/null
+	gsettings set org.gnome.desktop.interface gtk-theme "$gt" 2>/dev/null
+	gsettings set org.gnome.desktop.interface icon-theme "$it" 2>/dev/null
+	for v in 3.0 4.0; do
+		mkdir -p "$CONF/gtk-$v"
+		ini_set "$CONF/gtk-$v/settings.ini" Settings gtk-application-prefer-dark-theme "$dark"
+		ini_set "$CONF/gtk-$v/settings.ini" Settings gtk-icon-theme-name "$it"
+	done
+	# foot: new windows start in the scheme, open ones switch ([colors-light] / [colors-dark] in foot.ini)
+	if [ -f "$CONF/foot/foot.ini" ] && ! grep -q '^\[colors-light\]' "$CONF/foot/foot.ini"; then
+		cat >> "$CONF/foot/foot.ini" <<-EOF
+
+		[colors-light]
+		# added by milux-theme (day scheme)
+		foreground=1f2328
+		background=f6f7f9
+		regular0=24292f
+		regular1=cf222e
+		regular2=116329
+		regular3=8a6100
+		regular4=0969da
+		regular5=8250df
+		regular6=1b7c83
+		regular7=6e7781
+		bright0=57606a
+		bright1=a40e26
+		bright2=1a7f37
+		bright3=633c01
+		bright4=218bff
+		bright5=a475f9
+		bright6=3192aa
+		bright7=8c959f
+		EOF
+	fi
+	if [ -f "$CONF/foot/foot.ini" ]; then
+		if grep -q '^initial-color-theme=' "$CONF/foot/foot.ini"; then sed -i "s/^initial-color-theme=.*/initial-color-theme=$ft/" "$CONF/foot/foot.ini"
+		else sed -i "1i initial-color-theme=$ft" "$CONF/foot/foot.ini"; fi
+	fi
+	pkill -"$sig" -x foot 2>/dev/null
+	bar "$s"
+	# the keyboard: the rotate hook starts it with these args; restart it now (not at boot: it is starting)
+	echo "$KBD_COMMON $kc" > "$DIR/keyboard.args"
+	if [ "${2:-}" != boot ] && [ -x "$HOME/.local/bin/milux-kbd" ]; then
+		pgrep -x wvkbd-mobintl >/dev/null && "$HOME/.local/bin/milux-kbd" restart   # one instance, locked
+	elif [ "${2:-}" != boot ] && pgrep -x wvkbd-mobintl >/dev/null; then
+		extra=$(cat "${XDG_RUNTIME_DIR:-/tmp}/mocha_kbd_layout" 2>/dev/null)
+		pkill -x wvkbd-mobintl
+		sleep 0.3
+		setsid -f sh -c "exec wvkbd-mobintl $KBD_COMMON $kc $extra" </dev/null >/dev/null 2>&1
+	fi
+}
+
+# Material 3 colours (milux-home writes ~/.config/milux/palette from the wallpaper) -> GTK: a small gtk.css
+# accent override for GTK 4 / libadwaita and GTK 3 (only files we wrote ourselves are replaced) and the
+# nearest of libadwaita's named accent colours
+palette() {
+	P=$DIR/palette
+	[ -r "$P" ] || return 0
+	pv() { sed -n "s/^$1=//p" "$P" | head -n1; }
+	pri=$(pv primary); onp=$(pv on_primary); pc=$(pv primary_container); onpc=$(pv on_primary_container); hue=$(pv seed_hue)
+	[ -n "$pri" ] || return 0
+	mark='/* MiLux: Material 3 colours from the wallpaper (milux-theme palette). Delete this line to keep your own file. */'
+	for v in 4.0 3.0; do
+		f=$CONF/gtk-$v/gtk.css
+		[ -f "$f" ] && ! head -n1 "$f" | grep -q '^/\* MiLux:' && continue
+		mkdir -p "$CONF/gtk-$v"
+		if [ "$v" = 4.0 ]; then
+			printf '%s\n:root { --accent-bg-color: #%s; --accent-fg-color: #%s; --accent-color: #%s; }\n@define-color accent_bg_color #%s;\n@define-color accent_fg_color #%s;\n@define-color accent_color #%s;\n' \
+				"$mark" "$pri" "$onp" "$pri" "$pri" "$onp" "$pri" > "$f.tmp"
+		else
+			printf '%s\n@define-color theme_selected_bg_color #%s;\n@define-color theme_selected_fg_color #%s;\n@define-color accent_bg_color #%s;\n@define-color accent_fg_color #%s;\n@define-color accent_color #%s;\n' \
+				"$mark" "$pri" "$onp" "$pri" "$onp" "$pri" > "$f.tmp"
+		fi
+		mv "$f.tmp" "$f"
+	done
+	name=$(awk -v h="${hue:-265}" 'BEGIN { n = split("red 25 orange 60 yellow 95 green 145 teal 190 blue 255 purple 305 pink 350 red 385", a, " ");
+		best = "blue"; bd = 999; for (i = 1; i < n; i += 2) { d = h - a[i+1]; if (d < 0) d = -d; if (d < bd) { bd = d; best = a[i] } } print best }')
+	gsettings set org.gnome.desktop.interface accent-color "$name" 2>/dev/null
+}
+
+cur=$(cat "$SCHEMEF" 2>/dev/null)
+case "${1:-get}" in
+palette) palette; exit 0 ;;
+dark|light|auto) setmode "$1" ;;
+toggle) [ "$(want)" = light ] && setmode dark || setmode light ;;
+cycle) case "$mode" in dark) setmode light ;; light) setmode auto ;; *) setmode dark ;; esac ;;
+apply) ;;
+get) echo "$mode ${cur:-$(want)}"; exit 0 ;;
+*) echo "usage: milux-theme [dark|light|auto|toggle|cycle|apply [--force]|get]" >&2; exit 2 ;;
+esac
+w=$(want)
+if [ "${2:-}" = --force ]; then apply "$w" boot
+elif [ "$w" != "$cur" ]; then apply "$w"; fi
+exit 0

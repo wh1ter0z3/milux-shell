@@ -1,0 +1,17 @@
+# MiLux: videos open in milux-videos (Sxmo session, XDG_CURRENT_DESKTOP=SXMO:sway).
+# Per-user override: xdg-mime default <app>.desktop video/mp4
+[Default Applications]
+video/mp4=milux-videos.desktop
+video/x-m4v=milux-videos.desktop
+video/x-matroska=milux-videos.desktop
+video/webm=milux-videos.desktop
+video/quicktime=milux-videos.desktop
+video/x-msvideo=milux-videos.desktop
+video/mpeg=milux-videos.desktop
+video/3gpp=milux-videos.desktop
+video/ogg=milux-videos.desktop
+video/x-flv=milux-videos.desktop
+video/mp2t=milux-videos.desktop
+video/h264=milux-videos.desktop
+video/x-ms-wmv=milux-videos.desktop
+video/vnd.avi=milux-videos.desktop

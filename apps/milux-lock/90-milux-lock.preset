@@ -1,0 +1,2 @@
+# MiLux: the PIN service behind Settings > PIN & encryption (socket-activated)
+enable milux-pinctl.socket

@@ -1,0 +1,883 @@
+diff --git a/apps/milux-videos/milux-videos.c b/apps/milux-videos/milux-videos.c
+index 143e131..6a4c6ed 100644
+--- a/apps/milux-videos/milux-videos.c
++++ b/apps/milux-videos/milux-videos.c
+@@ -157,6 +157,7 @@ typedef struct {
+ 	int dur_ms, has_thumb;
+ 	uint32_t *thumb;             /* cover-scaled to the row's thumbnail box, device px */
+ 	int tw, th, tfail;
++	int online;                  /* a search result: key = YouTube id, thumbnail in cache/yt */
+ } item;
+ static item *items;
+ static int nitems;
+@@ -935,6 +936,89 @@ static void panel_hide(panel *p)
+ 	panel_drop_buffer(p);
+ }
+ 
++/* ================= helper processes (yt-dlp, curl, wl-paste) =================
++ * Each runs with stdout (and stderr) into a pipe read from the poll loop; nothing stays resident. */
++typedef struct {
++	pid_t pid;
++	int fd;
++	char *out;
++	size_t len, cap;
++	void (*line)(char *l);          /* called per complete line, may be NULL */
++	void (*done)(int ok, char *out); /* called at EOF with everything (lines already consumed if line) */
++} job;
++enum { J_SEARCH, J_THUMBS, J_PASTE, J_RESOLVE, NJOB };
++static job jobs[NJOB] = { { -1, -1, 0, 0, 0, 0, 0 }, { -1, -1, 0, 0, 0, 0, 0 }, { -1, -1, 0, 0, 0, 0, 0 }, { -1, -1, 0, 0, 0, 0, 0 } };
++
++static void job_kill(int j)
++{
++	job *jb = &jobs[j];
++	if (jb->pid <= 0) return;
++	kill(jb->pid, SIGTERM);
++	close(jb->fd);
++	waitpid(jb->pid, NULL, 0);
++	jb->pid = -1; jb->fd = -1; jb->len = 0;
++}
++
++static int job_run(int j, void (*line)(char *), void (*done)(int, char *), char *const argv[], int with_stderr)
++{
++	job_kill(j);
++	int p[2];
++	if (pipe2(p, O_CLOEXEC) < 0) return 0;
++	pid_t pid = fork();
++	if (pid < 0) { close(p[0]); close(p[1]); return 0; }
++	if (pid == 0) {
++		sigset_t ss;
++		sigemptyset(&ss);
++		sigprocmask(SIG_SETMASK, &ss, NULL);
++		int nul = open("/dev/null", O_RDWR);
++		dup2(nul, 0); dup2(p[1], 1); dup2(with_stderr ? p[1] : nul, 2);
++		execvp(argv[0], argv);
++		_exit(127);
++	}
++	close(p[1]);
++	fcntl(p[0], F_SETFL, O_NONBLOCK);
++	job *jb = &jobs[j];
++	jb->pid = pid; jb->fd = p[0]; jb->len = 0; jb->line = line; jb->done = done;
++	return 1;
++}
++
++static void job_read(int j)
++{
++	job *jb = &jobs[j];
++	for (;;) {
++		if (jb->cap - jb->len < 4096) { jb->cap = jb->cap ? jb->cap * 2 : 16384; jb->out = realloc(jb->out, jb->cap); }
++		ssize_t n = read(jb->fd, jb->out + jb->len, jb->cap - jb->len - 1);
++		if (n > 0) {
++			jb->len += n;
++			jb->out[jb->len] = 0;
++			if (jb->line) {
++				char *l = jb->out, *nl;
++				while ((nl = strchr(l, '\n'))) { *nl = 0; jb->line(l); l = nl + 1; }
++				size_t rest = strlen(l);
++				memmove(jb->out, l, rest + 1);
++				jb->len = rest;
++			}
++			continue;
++		}
++		if (n < 0 && errno == EAGAIN) return;
++		break;
++	}
++	int ws = 0;
++	close(jb->fd); jb->fd = -1;
++	waitpid(jb->pid, &ws, 0); jb->pid = -1;
++	if (jb->line && jb->len) { jb->line(jb->out); jb->len = 0; jb->out[0] = 0; }
++	if (!jb->out) { jb->cap = 16; jb->out = malloc(16); }
++	jb->out[jb->len] = 0;
++	if (jb->done) jb->done(WIFEXITED(ws) && WEXITSTATUS(ws) == 0, jb->out);
++	jb->len = 0;
++}
++
++static int looks_like_url(const char *s)
++{
++	return !strncmp(s, "http://", 7) || !strncmp(s, "https://", 8) || !strncmp(s, "www.", 4) ||
++		!strncmp(s, "youtu.be/", 9) || !strncmp(s, "youtube.com/", 12) || !strncmp(s, "m.youtube.com/", 14);
++}
++
+ /* ================= player state ================= */
+ static int gst_ready;
+ static GstGLDisplay *gldisp;
+@@ -964,6 +1048,13 @@ typedef struct { int x, y, w, h; } rect;
+ static rect r_back, r_play, r_rew, r_fwd, r_bar;
+ static int bar_y_abs;
+ 
++static int online;                    /* this player plays a stream resolved by yt-dlp */
++static char online_url[1024];         /* the page / link as given */
++static char cur_uri[8192], cur_auri[8192];
++static GstElement *vdec, *adec, *abin;
++static int vbuf_pct = 100, abuf_pct = 100, buffering, resolve_retries;
++static long long resolved_at;
++
+ static void set_inhibit(int on)
+ {
+ 	if (!inhib_mgr) return;
+@@ -1244,7 +1335,7 @@ static void set_playing(int on)
+ 	if (!pipe_) return;
+ 	if (on && eos) { eos = 0; want_play = 1; do_seek(0, 0); }
+ 	want_play = on;
+-	if (started) gst_element_set_state(pipe_, on ? GST_STATE_PLAYING : GST_STATE_PAUSED);
++	if (started) gst_element_set_state(pipe_, on && !buffering ? GST_STATE_PLAYING : GST_STATE_PAUSED);
+ 	set_inhibit(on);
+ 	if (!on) save_resume();
+ 	show_controls(1);
+@@ -1279,36 +1370,99 @@ static void stop_player(void)
+ 	gst_object_unref(pipe_);
+ 	gl_vp_drop();
+ 	pipe_ = vbin = ident = vsink = nbinq = nbconv = nbqueue = NULL;
++	vdec = adec = abin = NULL;
+ 	branch_hw = 0;
+ 	set_inhibit(0);
+ 	destroy_panels();
+ }
+ 
+-static int start_player(const char *path, long long at_ms)
++/* ---------- online streams: separate video and audio URLs (YouTube DASH) in one pipeline ---------- */
++
++static void dec_pad_added(GstElement *dec, GstPad *pad, gpointer d)
++{
++	(void)d;
++	GstCaps *c = gst_pad_get_current_caps(pad);
++	if (!c) c = gst_pad_query_caps(pad, NULL);
++	const char *n = c && gst_caps_get_size(c) ? gst_structure_get_name(gst_caps_get_structure(c, 0)) : "";
++	GstElement *target = NULL;
++	if (dec == vdec && g_str_has_prefix(n, "video/")) target = vbin;
++	else if (dec == adec && g_str_has_prefix(n, "audio/")) target = abin;
++	if (c) gst_caps_unref(c);
++	if (!target) return;
++	GstPad *sp = gst_element_get_static_pad(target, "sink");
++	if (!gst_pad_is_linked(sp)) gst_pad_link(pad, sp);
++	gst_object_unref(sp);
++}
++
++/* lets the decoder see what our sink takes (NB12 dmabufs) before its pad is linked, like playbin */
++static gboolean dec_autoplug_query(GstElement *bin, GstPad *pad, GstElement *el, GstQuery *q, gpointer d)
++{
++	(void)bin; (void)pad; (void)el; (void)d;
++	if (GST_QUERY_TYPE(q) != GST_QUERY_CAPS && GST_QUERY_TYPE(q) != GST_QUERY_ACCEPT_CAPS) return FALSE;
++	GstPad *sp = gst_element_get_static_pad(vbin, "sink");
++	gboolean r = gst_pad_query(sp, q);
++	gst_object_unref(sp);
++	return r;
++}
++
++static GstElement *make_abin(void)
++{
++	GstElement *b = gst_bin_new("milux-asink");
++	GstElement *cv = gst_element_factory_make("audioconvert", NULL), *rs = gst_element_factory_make("audioresample", NULL);
++	GstElement *sk = gst_element_factory_make("autoaudiosink", NULL);
++	if (!cv || !rs || !sk) return NULL;
++	gst_bin_add_many(GST_BIN(b), cv, rs, sk, NULL);
++	gst_element_link_many(cv, rs, sk, NULL);
++	GstPad *p = gst_element_get_static_pad(cv, "sink");
++	gst_element_add_pad(b, gst_ghost_pad_new("sink", p));
++	gst_object_unref(p);
++	return b;
++}
++
++static GstElement *make_dec(const char *uri, int video)
++{
++	GstElement *d = gst_element_factory_make("uridecodebin", NULL);
++	if (!d) return NULL;
++	g_object_set(d, "uri", uri, "use-buffering", TRUE, NULL);
++	g_signal_connect(d, "pad-added", G_CALLBACK(dec_pad_added), NULL);
++	if (video) g_signal_connect(d, "autoplug-query", G_CALLBACK(dec_autoplug_query), NULL);
++	return d;
++}
++
++/* uri: file or stream; auri: separate audio stream (or NULL); key: resume key; name: title */
++static int start_player_uris(const char *uri, const char *auri, const char *key, const char *name, long long at_ms)
+ {
+ 	stop_player();
+ 	if (!init_gst()) { snprintf(errmsg, sizeof errmsg, "GStreamer failed to start"); return 0; }
+ 	make_1x1();
+-	snprintf(cur_path, sizeof cur_path, "%s", path);
+-	const char *b = strrchr(path, '/');
+-	snprintf(cur_name, sizeof cur_name, "%s", b ? b + 1 : path);
+-	char *dot = strrchr(cur_name, '.');
+-	if (dot && dot != cur_name) *dot = 0;
++	if (uri != cur_uri) snprintf(cur_uri, sizeof cur_uri, "%s", uri);
++	if (auri != cur_auri) snprintf(cur_auri, sizeof cur_auri, "%s", auri ? auri : "");
++	if (key != cur_path) snprintf(cur_path, sizeof cur_path, "%s", key);
++	if (name != cur_name) snprintf(cur_name, sizeof cur_name, "%s", name);
+ 	errmsg[0] = 0;
+ 	eos = 0; started = 0; dur_ms = 0; pos_ms = 0; seek_target = -1; used_hw = 0; buffering_pct = 100;
++	vbuf_pct = abuf_pct = 100; buffering = 0;
+ 	start_resume_ms = at_ms;
+ 	want_play = 1;
+ 	pipe_hw = !hw_off && !sw_retry;
+ 	gl_scale = getenv("MILUX_VIDEOS_LOWRES") || !vporter ? 1 : S;
+ 	set_hw_rank(pipe_hw);
++	destroy_panels();               /* re-created above the video sub-surface after the first frame */
+ 
+-	pipe_ = gst_element_factory_make("playbin", NULL);
+ 	vbin = make_vbin();
+-	if (!pipe_ || !vbin) { snprintf(errmsg, sizeof errmsg, "playbin / glimagesink missing"); return 0; }
+-	gchar *uri = gst_filename_to_uri(path, NULL);
+-	/* video | audio | soft-volume; no subtitles/deinterlace/colorbalance (they would force system memory) */
+-	g_object_set(pipe_, "uri", uri, "video-sink", vbin, "flags", 0x1 | 0x2 | 0x10, NULL);
+-	g_free(uri);
++	if (cur_auri[0]) {
++		pipe_ = gst_pipeline_new("milux-online");
++		abin = make_abin();
++		vdec = make_dec(cur_uri, 1);
++		adec = make_dec(cur_auri, 0);
++		if (!pipe_ || !vbin || !abin || !vdec || !adec) { snprintf(errmsg, sizeof errmsg, "GStreamer elements missing"); return 0; }
++		gst_bin_add_many(GST_BIN(pipe_), vdec, adec, vbin, abin, NULL);
++	} else {
++		pipe_ = gst_element_factory_make("playbin", NULL);
++		if (!pipe_ || !vbin) { snprintf(errmsg, sizeof errmsg, "playbin / glimagesink missing"); return 0; }
++		/* video | audio | soft-volume; no subtitles/deinterlace/colorbalance (they would force system memory) */
++		g_object_set(pipe_, "uri", cur_uri, "video-sink", vbin, "flags", 0x1 | 0x2 | 0x10, NULL);
++	}
+ 	GstContext *ctx = gst_context_new(GST_GL_DISPLAY_CONTEXT_TYPE, TRUE);
+ 	gst_context_set_gl_display(ctx, gldisp);
+ 	gst_element_set_context(pipe_, ctx);
+@@ -1324,6 +1478,98 @@ static int start_player(const char *path, long long at_ms)
+ 	return 1;
+ }
+ 
++static int start_player(const char *path, long long at_ms)
++{
++	gchar *uri = gst_filename_to_uri(path, NULL);
++	char nm[256];
++	const char *b = strrchr(path, '/');
++	snprintf(nm, sizeof nm, "%s", b ? b + 1 : path);
++	char *dot = strrchr(nm, '.');
++	if (dot && dot != nm) *dot = 0;
++	char key[PATH_MAX];
++	snprintf(key, sizeof key, "%s", path);
++	int r = start_player_uris(uri ? uri : path, NULL, key, nm, at_ms);
++	g_free(uri);
++	return r;
++}
++
++/* ---------- resolving a link with yt-dlp ---------- */
++/* H.264 so the VDE decodes it: 1440p only at <= 30 fps (the VDE does ~45 fps there), else the best up
++ * to 1080p (60 fps fine, ~70 fps possible); plain https (DASH files) before HLS */
++#define YT_FORMAT "bv*[vcodec^=avc1][height>1080][height<=1440][fps<=30][protocol=https]+ba[acodec^=mp4a][protocol=https]/" \
++	"bv*[vcodec^=avc1][height<=1080][protocol=https]+ba[acodec^=mp4a][protocol=https]/" \
++	"bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/b[vcodec^=avc1][height<=1080]/bv*[vcodec^=avc1]+ba/b"
++
++static void resolve_done(int ok, char *out);
++
++static int is_direct_media(const char *url)
++{
++	char u[1024];
++	snprintf(u, sizeof u, "%s", url);
++	char *q = strpbrk(u, "?#");
++	if (q) *q = 0;
++	const char *sl = strrchr(u, '/');
++	return (sl && is_video(sl + 1)) || strstr(u, ".m3u8") || strstr(u, ".mpd");
++}
++
++static void start_resolve(void)
++{
++	if (is_direct_media(online_url)) {      /* a plain video URL: no yt-dlp */
++		char key[1100];
++		snprintf(key, sizeof key, "url:%s", online_url);
++		if (!cur_name[0]) { const char *sl = strrchr(online_url, '/'); snprintf(cur_name, sizeof cur_name, "%s", sl ? sl + 1 : online_url); }
++		start_player_uris(online_url, NULL, key, cur_name, resume_get(key));
++		return;
++	}
++	char *argv[] = { "yt-dlp", "--no-warnings", "--no-playlist", "-f", YT_FORMAT,
++		"--print", "%(extractor_key)s:%(id)s", "--print", "%(title)s", "--print", "%(duration)s",
++		"--print", "%(format_id)s %(width)sx%(height)s %(fps)sfps %(vcodec)s %(acodec)s", "--print", "%(urls)s",
++		online_url, NULL };
++	if (!job_run(J_RESOLVE, NULL, resolve_done, argv, 1)) {
++		show_bubble("yt-dlp is not installed", 0, 600000);
++		return;
++	}
++	show_bubble("Loading…", 0, 600000);
++}
++
++static void resolve_done(int ok, char *out)
++{
++	char *ln[8] = { 0 }, *err = NULL;
++	int n = 0;
++	for (char *l = strtok(out, "\n"); l; l = strtok(NULL, "\n")) {
++		if (!strncmp(l, "ERROR:", 6)) { err = l + 6; continue; }
++		if (!strncmp(l, "WARNING:", 8) || l[0] == '[') continue;
++		if (n < 8) ln[n++] = l;
++	}
++	if (!ok || n < 5 || strncmp(ln[4], "http", 4)) {
++		char m[200];
++		if (err) {
++			while (*err == ' ') err++;
++			const char *c = strstr(err, ": ");     /* "[youtube] id: Video unavailable" */
++			snprintf(m, sizeof m, "%s", c && c - err < 40 ? c + 2 : err);
++		} else snprintf(m, sizeof m, "Could not load this video");
++		create_panels();
++		show_bubble(m, 0, 600000);
++		show_controls(0);
++		ctl_dirty = 1;
++		fprintf(stderr, "milux-videos: yt-dlp failed: %s\n", err ? err : "(no output)");
++		return;
++	}
++	fprintf(stderr, "milux-videos: %s: format %s\n", ln[0], ln[3]);
++	snprintf(cur_name, sizeof cur_name, "%s", ln[1]);
++	xdg_toplevel_set_title(top, cur_name);
++	resolved_at = now_ms();
++	long long at = start_resume_ms > 0 ? start_resume_ms : resume_get(ln[0]);
++	char key[256];
++	snprintf(key, sizeof key, "%s", ln[0]);
++	const char *a = n >= 6 && !strncmp(ln[5], "http", 4) ? ln[5] : NULL;
++	bubble[0] = 0;
++	if (!start_player_uris(ln[4], a, key, cur_name, at)) {
++		create_panels();
++		show_bubble(errmsg, 0, 600000);
++	}
++}
++
+ static void back_to_library(void);
+ 
+ static void handle_msg(GstMessage *m)
+@@ -1334,23 +1580,32 @@ static void handle_msg(GstMessage *m)
+ 		gchar *dbg = NULL;
+ 		gst_message_parse_error(m, &e, &dbg);
+ 		fprintf(stderr, "milux-videos: error from %s: %s\n%s\n", GST_OBJECT_NAME(GST_MESSAGE_SRC(m)), e ? e->message : "?", dbg ? dbg : "");
+-		int retry = used_hw && !sw_retry;
++		int net = e && e->domain == GST_RESOURCE_ERROR;
++		int retry = used_hw && !sw_retry && !net;
+ 		snprintf(errmsg, sizeof errmsg, "%s", e ? e->message : "Playback error");
+ 		g_clear_error(&e);
+ 		g_free(dbg);
+-		if (retry) {        /* the hardware decoder choked: same file in software */
+-			char p[PATH_MAX];
+-			long long at = query_pos();
+-			snprintf(p, sizeof p, "%s", cur_path);
++		long long at = started ? query_pos() : start_resume_ms;
++		if (online && net && resolve_retries < 2 && !is_direct_media(online_url)) {
++			/* stream URLs expire (and connections drop): ask yt-dlp again, go on where we were */
++			resolve_retries++;
++			stop_player();
++			create_panels();
++			start_resume_ms = at > 1000 ? at : start_resume_ms;
++			start_resolve();
++			show_controls(0);
++			return;
++		}
++		if (retry) {        /* the hardware decoder choked: same stream in software */
+ 			sw_retry = 1;
+-			start_player(p, at > 1000 ? at : start_resume_ms);
++			start_player_uris(cur_uri, cur_auri[0] ? cur_auri : NULL, cur_path, cur_name, at > 1000 ? at : start_resume_ms);
+ 			return;
+ 		}
+ 		if (pipe_) gst_element_set_state(pipe_, GST_STATE_PAUSED);
+ 		want_play = 0;
+ 		set_inhibit(0);
+ 		create_panels();
+-		show_bubble("Cannot play this file", 0, 4000);
++		show_bubble(online ? "Cannot play this video" : "Cannot play this file", 0, 4000);
+ 		show_controls(0);
+ 		break;
+ 	}
+@@ -1378,7 +1633,7 @@ static void handle_msg(GstMessage *m)
+ 				snprintf(s, sizeof s, "Resumed at %s", t);
+ 				show_bubble(s, 0, 1800);
+ 			}
+-			if (want_play) { gst_element_set_state(pipe_, GST_STATE_PLAYING); set_inhibit(1); }
++			if (want_play) { if (!buffering) gst_element_set_state(pipe_, GST_STATE_PLAYING); set_inhibit(1); }
+ 		}
+ 		ctl_dirty = 1;
+ 		break;
+@@ -1389,7 +1644,19 @@ static void handle_msg(GstMessage *m)
+ 	case GST_MESSAGE_BUFFERING: {
+ 		int pc;
+ 		gst_message_parse_buffering(m, &pc);
+-		buffering_pct = pc;
++		if (adec && gst_object_has_as_ancestor(GST_MESSAGE_SRC(m), GST_OBJECT(adec))) abuf_pct = pc; else vbuf_pct = pc;
++		buffering_pct = vbuf_pct < abuf_pct ? vbuf_pct : abuf_pct;
++		if (!online) break;
++		if (buffering_pct < 100 && !buffering) {
++			buffering = 1;
++			if (started && want_play) gst_element_set_state(pipe_, GST_STATE_PAUSED);
++		} else if (buffering_pct >= 100 && buffering) {
++			buffering = 0;
++			if (started && want_play) gst_element_set_state(pipe_, GST_STATE_PLAYING);
++			if (!strncmp(bubble, "Buffering", 9)) bubble_until = 0;
++		}
++		if (buffering && started) { char b[40]; snprintf(b, sizeof b, "Buffering %d%%", buffering_pct); show_bubble(b, 0, 60000); }
++		ctl_dirty = 1;
+ 		break;
+ 	}
+ 	default:
+@@ -1408,13 +1675,33 @@ static void pump_bus(void)
+ 	}
+ }
+ 
++/* ================= online tab state ================= */
++static int tab;                      /* 0 library, 1 online */
++static item *oitems;                 /* search results */
++static int noitems;
++static char query[512];
++static int field_focus;
++static char ostatus[160];            /* "Searching…", errors, "No results" */
++static float tab_scroll[2];
++#define VI (tab ? oitems : items)
++#define VN (tab ? noitems : nitems)
++
+ /* ================= library view ================= */
+ static float scroll_y, fling_v;
+ static int fling;
+-static int lib_cols, row_h, row_gap, hdr_h, side_pad;
++static int lib_cols, row_h, row_gap, hdr_h, side_pad, list_top;
++static rect r_tab[2], r_field, r_paste;
+ static int pressed_item = -1;
+ static long long press_t;
+ 
++static int item_resume(const item *it)
++{
++	if (!it->online) return resume_get(it->path);
++	char k[64];
++	snprintf(k, sizeof k, "Youtube:%s", it->key);
++	return resume_get(k);
++}
++
+ static void lib_layout(void)
+ {
+ 	side_pad = 16;
+@@ -1422,12 +1709,18 @@ static void lib_layout(void)
+ 	hdr_h = 96;
+ 	lib_cols = W >= 1000 ? 2 : 1;
+ 	row_h = 132;
++	int tw = 132;
++	r_tab[1] = (rect){ W - 20 - tw, (hdr_h - 12) / 2 - 25, tw, 50 };
++	r_tab[0] = (rect){ W - 20 - 2 * tw, (hdr_h - 12) / 2 - 25, tw, 50 };
++	r_paste = (rect){ W - 16 - 112, hdr_h - 8, 112, 60 };
++	r_field = (rect){ 16, hdr_h - 8, W - 32 - 112 - 12, 60 };
++	list_top = tab ? hdr_h + 66 : hdr_h;
+ }
+ 
+ static int content_h(void)
+ {
+-	int rows = (nitems + lib_cols - 1) / lib_cols;
+-	return hdr_h + rows * (row_h + row_gap) + side_pad;
++	int rows = (VN + lib_cols - 1) / lib_cols;
++	return list_top + rows * (row_h + row_gap) + side_pad;
+ }
+ 
+ static float max_scroll(void)
+@@ -1440,7 +1733,7 @@ static rect item_rect(int i)
+ {
+ 	int cw = (W - 2 * side_pad - (lib_cols - 1) * row_gap) / lib_cols;
+ 	int c = i % lib_cols, r = i / lib_cols;
+-	return (rect){ side_pad + c * (cw + row_gap), hdr_h + r * (row_h + row_gap) - (int)scroll_y, cw, row_h };
++	return (rect){ side_pad + c * (cw + row_gap), list_top + r * (row_h + row_gap) - (int)scroll_y, cw, row_h };
+ }
+ 
+ /* thumbnail box inside a row (logical) */
+@@ -1451,7 +1744,7 @@ static void load_thumb(item *it)
+ {
+ 	if (it->thumb || it->tfail || !it->has_thumb) return;
+ 	char p[PATH_MAX];
+-	snprintf(p, sizeof p, "%s/thumbs/%s.jpg", cachedir, it->key);
++	snprintf(p, sizeof p, "%s/%s/%s.jpg", cachedir, it->online ? "yt" : "thumbs", it->key);
+ 	int w, h, n;
+ 	unsigned char *img = stbi_load(p, &w, &h, &n, 3);
+ 	if (!img) { it->tfail = 1; return; }
+@@ -1519,12 +1812,14 @@ static void lib_draw(void)
+ 	fill_rect(0, 0, bufw, bufh, C_BG, 255);
+ #define L(v) ((v) * S)
+ 	int first = -1, last = -1;
+-	for (int i = 0; i < nitems; i++) {
++	item *vi = VI;
++	int vn = VN;
++	for (int i = 0; i < vn; i++) {
+ 		rect r = item_rect(i);
+-		if (r.y + r.h < 0 || r.y > H) continue;
++		if (r.y + r.h < list_top - 12 || r.y > H) continue;
+ 		if (first < 0) first = i;
+ 		last = i;
+-		item *it = &items[i];
++		item *it = &vi[i];
+ 		clip_reset();
+ 		round_rect(L(r.x), L(r.y), L(r.w), L(r.h), L(18), i == pressed_item ? C_PRESS : C_CARD, 255);
+ 		int tx = r.x + 12, ty = r.y + (r.h - TB_H) / 2;
+@@ -1541,7 +1836,7 @@ static void lib_draw(void)
+ 			round_rect(L(tx + TB_W - 8) - tw - L(12), L(ty + TB_H - 8 - 26), tw + L(12), L(26), L(8), C_BLACK, 170);
+ 			draw_text(d, L(tx + TB_W - 8) - tw - L(6), L(ty + TB_H - 8 - 13), L(17), C_WHITE, 255);
+ 		}
+-		int rp = resume_get(it->path);
++		int rp = item_resume(it);
+ 		if (rp > 0 && it->dur_ms > 0) {   /* watched part */
+ 			int bw = TB_W - 16;
+ 			clip_set(L(tx), L(ty), L(tx + TB_W), L(ty + TB_H));
+@@ -1568,22 +1863,56 @@ static void lib_draw(void)
+ 		draw_text(sub, L(x), L(r.y + r.h - 28), L(19), C_DIM, 255);
+ 	}
+ 	/* free thumbnails far off screen */
+-	for (int i = 0; i < nitems; i++)
+-		if (items[i].thumb && (first < 0 || i < first - 6 || i > last + 6)) { free(items[i].thumb); items[i].thumb = NULL; }
++	for (int i = 0; i < vn; i++)
++		if (vi[i].thumb && (first < 0 || i < first - 6 || i > last + 6)) { free(vi[i].thumb); vi[i].thumb = NULL; }
+ 
+-	/* header */
++	/* header: title, Library | Online tabs; on the Online tab the search row */
+ 	clip_reset();
+-	int hb = (int)scroll_y > 0 ? 255 : 0;
+-	if (hb) {
+-		fill_rect(0, 0, bufw, L(hdr_h - 12), C_BG, 255);
+-		fill_rect(0, L(hdr_h - 12), bufw, S, pal.sep, 255);
++	if ((int)scroll_y > 0 || tab) {
++		fill_rect(0, 0, bufw, L(list_top - 12), C_BG, 255);
++		if ((int)scroll_y > 0) fill_rect(0, L(list_top - 12), bufw, S, pal.sep, 255);
+ 	}
+ 	draw_text("Videos", L(24), L((hdr_h - 12) / 2), L(40), C_TEXT, 255);
+-	if (nitems) {
+-		char c[32];
+-		snprintf(c, sizeof c, "%d video%s", nitems, nitems == 1 ? "" : "s");
+-		draw_text(c, L(W - 24) - text_width(c, L(20)), L((hdr_h - 12) / 2), L(20), C_DIM, 255);
+-	} else {
++	round_rect(L(r_tab[0].x), L(r_tab[0].y), L(2 * r_tab[0].w), L(r_tab[0].h), L(25), C_CARD, 255);
++	for (int k = 0; k < 2; k++) {
++		rect t = r_tab[k];
++		if (k == tab) round_rect(L(t.x + 3), L(t.y + 3), L(t.w - 6), L(t.h - 6), L(22), C_ACCENT, 255);
++		text_centered(k ? "Online" : "Library", L(t.x + t.w / 2), L(t.y + t.h / 2), L(21), k == tab ? C_WHITE : C_TEXT, 255);
++	}
++	if (tab) {
++		rect f = r_field;
++		if (field_focus) {
++			round_rect(L(f.x), L(f.y), L(f.w), L(f.h), L(16), C_ACCENT, 255);
++			round_rect(L(f.x) + 2 * S, L(f.y) + 2 * S, L(f.w) - 4 * S, L(f.h) - 4 * S, L(14), C_CARD, 255);
++		} else round_rect(L(f.x), L(f.y), L(f.w), L(f.h), L(16), C_CARD, 255);
++		clip_set(L(f.x + 14), L(f.y), L(f.x + f.w - 14), L(f.y + f.h));
++		int tx = L(f.x + 18), maxw = L(f.w - 36);
++		if (query[0]) {
++			const char *q = query;      /* show the end of a long text */
++			while (*q && text_width(q, L(23)) > maxw - 4 * S) { q++; while (((unsigned char)*q & 0xc0) == 0x80) q++; }
++			int w = draw_text(q, tx, L(f.y + f.h / 2), L(23), C_TEXT, 255);
++			if (field_focus) fill_rect(tx + w + S, L(f.y + 16), 2 * S, L(f.h - 32), C_ACCENT, 255);
++		} else {
++			if (field_focus) fill_rect(tx, L(f.y + 16), 2 * S, L(f.h - 32), C_ACCENT, 255);
++			draw_text("Search YouTube or paste a link", tx + (field_focus ? 6 * S : 0), L(f.y + f.h / 2), L(21), C_DIM, 255);
++		}
++		clip_reset();
++		rect pb = r_paste;
++		round_rect(L(pb.x), L(pb.y), L(pb.w), L(pb.h), L(16), C_CARD, 255);
++		text_centered(query[0] && field_focus ? "Go" : "Paste", L(pb.x + pb.w / 2), L(pb.y + pb.h / 2), L(21), C_TEXT, 255);
++		if (ostatus[0]) {
++			char st[200];
++			snprintf(st, sizeof st, "%s", ostatus);
++			ellipsize(st, sizeof st, L(20), L(W - 48));
++			int sy = noitems ? content_h() - (int)scroll_y - side_pad + 20 : list_top + 60;   /* below the list */
++			text_centered(st, L(W / 2), L(sy), L(20), C_DIM, 255);
++		} else if (!noitems) {
++			int cy = list_top + 160;
++			icon_film(L(W / 2), L(cy), L(96), pal.faint, 255);
++			text_centered("Watch YouTube and other sites", L(W / 2), L(cy + 90), L(26), C_TEXT, 255);
++			text_centered("Search above, or copy a link and tap Paste.", L(W / 2), L(cy + 130), L(20), C_DIM, 255);
++		}
++	} else if (!nitems) {
+ 		int cy = H / 2 - 60;
+ 		icon_film(L(W / 2), L(cy), L(110), pal.faint, 255);
+ 		text_centered("No videos yet", L(W / 2), L(cy + 100), L(30), C_TEXT, 255);
+@@ -1920,6 +2249,209 @@ static int scan_main(int argc, char **argv)
+ 	return 0;
+ }
+ 
++/* ---------- online search ---------- */
++static void free_oitems(void)
++{
++	for (int i = 0; i < noitems; i++) { free(oitems[i].path); free(oitems[i].name); free(oitems[i].where); free(oitems[i].thumb); }
++	free(oitems);
++	oitems = NULL; noitems = 0;
++}
++
++static void prune_yt_cache(void)
++{
++	char d[PATH_MAX];
++	snprintf(d, sizeof d, "%s/yt", cachedir);
++	DIR *dd = opendir(d);
++	if (!dd) return;
++	struct { time_t t; char n[64]; } *f = NULL;
++	int nf = 0, cap = 0;
++	struct dirent *e;
++	while ((e = readdir(dd))) {
++		if (e->d_name[0] == '.' || strlen(e->d_name) >= 64) continue;
++		char p[PATH_MAX];
++		struct stat sb;
++		snprintf(p, sizeof p, "%s/%s", d, e->d_name);
++		if (stat(p, &sb) < 0) continue;
++		if (nf == cap) { cap = cap ? cap * 2 : 256; f = realloc(f, cap * sizeof *f); }
++		f[nf].t = sb.st_mtime;
++		snprintf(f[nf].n, sizeof f[nf].n, "%s", e->d_name);
++		nf++;
++	}
++	closedir(dd);
++	if (nf > 300) {             /* ~15 KB each: keep the newest 250 */
++		for (int i = 0; i < nf; i++)
++			for (int k = i + 1; k < nf; k++)
++				if (f[k].t < f[i].t) { typeof(*f) t = f[i]; f[i] = f[k]; f[k] = t; }
++		for (int i = 0; i < nf - 250; i++) {
++			char p[PATH_MAX];
++			snprintf(p, sizeof p, "%s/%s", d, f[i].n);
++			unlink(p);
++		}
++	}
++	free(f);
++}
++
++static void thumb_line(char *l)
++{
++	for (int i = 0; i < noitems; i++)
++		if (!strcmp(oitems[i].key, l)) { oitems[i].has_thumb = 1; oitems[i].tfail = 0; dirty = 1; }
++}
++
++static void start_thumbs(void)
++{
++	char d[PATH_MAX];
++	snprintf(d, sizeof d, "%s/yt", cachedir);
++	mkdirs(d);
++	char **argv = calloc(noitems + 6, sizeof *argv);
++	int a = 0;
++	argv[a++] = "sh";
++	argv[a++] = "-c";
++	argv[a++] = "d=$1; shift; for id; do f=\"$d/$id.jpg\"; "
++		"[ -s \"$f\" ] || { curl -sf -m 15 -o \"$f.tmp\" \"https://i.ytimg.com/vi/$id/mqdefault.jpg\" && mv \"$f.tmp\" \"$f\"; rm -f \"$f.tmp\"; }; "
++		"[ -s \"$f\" ] && echo \"$id\"; done";
++	argv[a++] = "sh";
++	argv[a++] = d;
++	int any = 0;
++	for (int i = 0; i < noitems; i++) if (!oitems[i].has_thumb) { argv[a++] = oitems[i].key; any = 1; }
++	argv[a] = NULL;
++	if (any) job_run(J_THUMBS, thumb_line, NULL, argv, 0);
++	free(argv);
++}
++
++static void search_line(char *l)
++{
++	/* id \t duration \t channel \t title */
++	char *f[4] = { l, NULL, NULL, NULL };
++	for (int k = 1; k < 4; k++) { char *t = f[k - 1] ? strchr(f[k - 1], '\t') : NULL; if (t) { *t = 0; f[k] = t + 1; } }
++	if (!f[3] || strlen(f[0]) < 5 || strlen(f[0]) > 16) return;
++	oitems = realloc(oitems, (noitems + 1) * sizeof *oitems);
++	item *it = &oitems[noitems++];
++	memset(it, 0, sizeof *it);
++	snprintf(it->key, sizeof it->key, "%s", f[0]);
++	char url[128];
++	snprintf(url, sizeof url, "https://www.youtube.com/watch?v=%s", f[0]);
++	it->path = strdup(url);
++	it->name = strdup(f[3]);
++	it->where = strdup(strcmp(f[2], "NA") ? f[2] : "YouTube");
++	it->dur_ms = (int)(atof(f[1]) * 1000);
++	it->online = 1;
++	it->meta = 1;
++	char p[PATH_MAX];
++	snprintf(p, sizeof p, "%s/yt/%s.jpg", cachedir, it->key);
++	struct stat sb;
++	it->has_thumb = stat(p, &sb) == 0 && sb.st_size > 0;
++	if (it->has_thumb) utimensat(AT_FDCWD, p, NULL, 0);   /* recently used: survives pruning */
++	dirty = 1;
++}
++
++static void search_done(int ok, char *out)
++{
++	(void)out;
++	if (!noitems) snprintf(ostatus, sizeof ostatus, ok ? "No results" : "Search failed (no network?)");
++	else ostatus[0] = 0;
++	start_thumbs();
++	dirty = 1;
++}
++
++static void open_url(const char *url, const char *title);
++
++static void submit_query(void)
++{
++	char q[512];
++	snprintf(q, sizeof q, "%s", query);
++	char *a = q;
++	while (*a == ' ') a++;
++	size_t n = strlen(a);
++	while (n && a[n - 1] == ' ') a[--n] = 0;
++	if (!*a) return;
++	if (looks_like_url(a)) { open_url(a, NULL); return; }
++	job_kill(J_THUMBS);
++	free_oitems();
++	scroll_y = 0;
++	prune_yt_cache();
++	char arg[600];
++	snprintf(arg, sizeof arg, "ytsearch20:%s", a);
++	char *argv[] = { "yt-dlp", "--no-warnings", "--flat-playlist", "--print",
++		"%(id)s\t%(duration)s\t%(channel)s\t%(title)s", arg, NULL };
++	if (job_run(J_SEARCH, search_line, search_done, argv, 0)) snprintf(ostatus, sizeof ostatus, "Searching…");
++	else snprintf(ostatus, sizeof ostatus, "yt-dlp is not installed");
++	dirty = 1;
++}
++
++static void paste_done(int ok, char *out)
++{
++	if (!ok || !out[0]) { snprintf(ostatus, sizeof ostatus, "Nothing to paste: copy a link first"); dirty = 1; return; }
++	char *a = out;
++	while (*a && isspace((unsigned char)*a)) a++;
++	size_t n = strlen(a);
++	while (n && isspace((unsigned char)a[n - 1])) a[--n] = 0;
++	char *nl = strchr(a, '\n');
++	if (nl) *nl = 0;
++	snprintf(query, sizeof query, "%s", a);
++	if (looks_like_url(query)) open_url(query, NULL);
++	else ostatus[0] = 0;
++	dirty = 1;
++}
++
++static void do_paste(void)
++{
++	char *argv[] = { "wl-paste", "-n", "-t", "text", NULL };
++	if (!job_run(J_PASTE, NULL, paste_done, argv, 0)) { snprintf(ostatus, sizeof ostatus, "wl-paste is not installed"); dirty = 1; }
++}
++
++/* ---------- text input: the on-screen keyboard shows while the search field has focus ---------- */
++static struct zwp_text_input_manager_v3 *tim;
++static struct zwp_text_input_v3 *ti;
++static int ti_entered, ti_enabled;
++
++static void ti_update(void)
++{
++	int want = field_focus && tab == 1 && mode == M_LIBRARY;
++	if (!ti || !ti_entered) return;
++	if (want && !ti_enabled) {
++		zwp_text_input_v3_enable(ti);
++		zwp_text_input_v3_set_content_type(ti, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
++		zwp_text_input_v3_set_cursor_rectangle(ti, r_field.x, r_field.y, r_field.w, r_field.h);
++		zwp_text_input_v3_commit(ti);
++		ti_enabled = 1;
++	} else if (!want && ti_enabled) {
++		zwp_text_input_v3_disable(ti);
++		zwp_text_input_v3_commit(ti);
++		ti_enabled = 0;
++	}
++}
++
++static void set_focus(int on)
++{
++	if (field_focus == on) return;
++	field_focus = on;
++	ti_update();
++	dirty = 1;
++}
++
++static void field_insert(const char *t)
++{
++	size_t n = strlen(query), m = strlen(t);
++	if (n + m < sizeof query) { memcpy(query + n, t, m + 1); dirty = 1; }
++}
++
++static void field_backspace(void)
++{
++	size_t n = strlen(query);
++	while (n > 0) { n--; if (((unsigned char)query[n] & 0xc0) != 0x80) break; }
++	query[n] = 0;
++	dirty = 1;
++}
++
++static void ti_enter(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) { (void)d; (void)t; (void)s; ti_entered = 1; ti_enabled = 0; ti_update(); }
++static void ti_leave(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) { (void)d; (void)t; (void)s; ti_entered = 0; ti_enabled = 0; }
++static void ti_preedit(void *d, struct zwp_text_input_v3 *t, const char *txt, int32_t b, int32_t e) { (void)d; (void)t; (void)txt; (void)b; (void)e; }
++static void ti_commit(void *d, struct zwp_text_input_v3 *t, const char *txt) { (void)d; (void)t; if (txt) field_insert(txt); }
++static void ti_delete(void *d, struct zwp_text_input_v3 *t, uint32_t before, uint32_t after) { (void)d; (void)t; (void)after; while (before--) field_backspace(); }
++static void ti_done(void *d, struct zwp_text_input_v3 *t, uint32_t serial) { (void)d; (void)t; (void)serial; }
++static const struct zwp_text_input_v3_listener ti_l = { .enter = ti_enter, .leave = ti_leave, .preedit_string = ti_preedit,
++	.commit_string = ti_commit, .delete_surrounding_text = ti_delete, .done = ti_done };
++
+ /* ================= input ================= */
+ static int down, moved, down_x, down_y, cur_x, cur_y;
+ static float down_scroll;
+@@ -1939,9 +2471,8 @@ static int in_rect(rect r, int x, int y, int pad) { return x >= r.x - pad && y >
+  * process stays at a few MB. */
+ static pid_t player_pid = -1;
+ static long long player_started;
+-static void open_item(int i)
++static void spawn_player(const char *a1, const char *a2, const char *a3)
+ {
+-	if (i < 0 || i >= nitems) return;
+ 	if (player_pid > 0 && now_ms() - player_started < 3000) return;   /* double tap */
+ 	char self[PATH_MAX];
+ 	ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+@@ -1952,12 +2483,29 @@ static void open_item(int i)
+ 		sigset_t ss;
+ 		sigemptyset(&ss);
+ 		sigprocmask(SIG_SETMASK, &ss, NULL);
+-		execl(self, "milux-videos", items[i].path, (char *)NULL);
++		execl(self, "milux-videos", a1, a2, a3, (char *)NULL);
+ 		_exit(127);
+ 	}
+ 	if (pid > 0) { player_pid = pid; player_started = now_ms(); }
+ }
+ 
++static void open_url(const char *url, const char *title)
++{
++	char u[1024];
++	if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) snprintf(u, sizeof u, "https://%s", url);
++	else snprintf(u, sizeof u, "%s", url);
++	set_focus(0);
++	spawn_player("--online", u, title);
++}
++
++static void open_item(int i)
++{
++	if (i < 0 || i >= VN) return;
++	item *it = &VI[i];
++	if (it->online) open_url(it->path, it->name);
++	else spawn_player(it->path, NULL, NULL);
++}
++
+ static void player_exited(void)
+ {
+ 	for (int i = 0; i < nresumes; i++) free(resumes[i].path);
+@@ -1981,7 +2529,8 @@ static void press(int x, int y)
+ 		fling = 0;
+ 		down_scroll = scroll_y;
+ 		pressed_item = -1;
+-		for (int i = 0; i < nitems; i++) { rect r = item_rect(i); if (in_rect(r, x, y, 0) && y > hdr_h - 12) { pressed_item = i; break; } }
++		lib_layout();
++		for (int i = 0; i < VN; i++) { rect r = item_rect(i); if (in_rect(r, x, y, 0) && y > list_top - 12) { pressed_item = i; break; } }
+ 		press_t = now_ms();
+ 		dirty = 1;
+ 		return;
+@@ -2029,6 +2578,26 @@ static void release(void)
+ 	down = 0;
+ 	long long t = now_ms();
+ 	if (mode == M_LIBRARY) {
++		lib_layout();
++		if (!moved) {
++			for (int k = 0; k < 2; k++)
++				if (in_rect(r_tab[k], down_x, down_y, 6) && k != tab) {
++					tab_scroll[tab] = scroll_y;
++					tab = k;
++					scroll_y = tab_scroll[tab];
++					pressed_item = -1;
++					set_focus(0);
++					dirty = 1;
++					return;
++				}
++			if (tab && in_rect(r_field, down_x, down_y, 4)) { set_focus(1); pressed_item = -1; return; }
++			if (tab && in_rect(r_paste, down_x, down_y, 4)) {
++				pressed_item = -1;
++				if (query[0] && field_focus) { set_focus(0); submit_query(); } else do_paste();
++				return;
++			}
++		}
++		if (!moved && field_focus) set_focus(0);
+ 		if (!moved && pressed_item >= 0) { int i = pressed_item; pressed_item = -1; open_item(i); }
+ 		else if (moved && fabsf(vel) > 0.3f) { fling = 1; fling_v = vel * 16; }
+ 		pressed_item = -1;
+@@ -2151,6 +2720,17 @@ static void k_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32
+ 	(void)d; (void)k; (void)s; (void)t;
+ 	if (!state || !xstate) return;
+ 	xkb_keysym_t ks = xkb_state_key_get_one_sym(xstate, key + 8);
++	if (mode == M_LIBRARY && tab == 1 && field_focus) {
++		if (ks == XKB_KEY_BackSpace) field_backspace();
++		else if (ks == XKB_KEY_Return || ks == XKB_KEY_KP_Enter) { set_focus(0); submit_query(); }
++		else if (ks == XKB_KEY_Escape) set_focus(0);
++		else {
++			char u[16];
++			int n = xkb_state_key_get_utf8(xstate, key + 8, u, sizeof u);
++			if (n > 0 && (unsigned char)u[0] >= 0x20 && u[0] != 0x7f) field_insert(u);
++		}
++		return;
++	}
+ 	if (mode == M_PLAYER) {
+ 		switch (ks) {
+ 		case XKB_KEY_Escape: case XKB_KEY_BackSpace: case XKB_KEY_XF86Back: back_to_library(); break;

@@ -1,0 +1,162 @@
+#!/bin/sh
+# milux-lockctl: when the MiLux PIN lock (milux-lock) comes up in a Sxmo session.
+#
+#   milux-lockctl screenoff     the screen went off: lock once it has stayed off for the grace period. While the
+#                               grace period runs a wakelock keeps the tablet from suspending, so the lock is always
+#                               up and drawn BEFORE a suspend (nothing of the session can show on wake)
+#   milux-lockctl wake          the screen is about to turn on: lock first if it was off longer than the grace
+#                               period (also covers suspend, where the grace timer does not run)
+#   milux-lockctl lock          lock now
+#   milux-lockctl status        enabled / locked / grace
+#   milux-lockctl unlock-remote the owner's escape over ssh: unlocks the running lock (logged); also re-enables the
+#                               touchscreen and puts Sxmo back in its unlock state
+#   milux-lockctl enable|disable
+#   milux-lockctl install-hooks write this user's Sxmo unlock/lock/screenoff hooks (copies of Sxmo's defaults with one
+#                               line added, so sxmo_migrate.sh still accepts them) and the profile line
+#
+# Enabled per user by ~/.config/milux/lock.conf (grace=SECONDS, default 30). Without it everything is a no-op.
+CONF_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/milux
+CONF=$CONF_DIR/lock.conf
+RUN=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+OFF=$RUN/milux-lock.off
+TIMER=$RUN/milux-lock.timer
+
+grace() {
+	g=$(sed -n 's/^grace=\([0-9][0-9]*\)$/\1/p' "$CONF" 2>/dev/null | tail -n 1)
+	echo "${g:-30}"
+}
+enabled() { [ -e "$CONF" ]; }
+running() { pgrep -u "$(id -u)" -x milux-lock >/dev/null; }
+
+log() { logger -t milux-lock "$*" 2>/dev/null; }
+suspendable() {
+	[ ! -e "${XDG_CACHE_HOME:-$HOME/.cache}/sxmo/sxmo.nosuspend" ] && command -v sxmo_wakelock.sh >/dev/null &&
+		sxmo_wakelock.sh isenabled 2>/dev/null
+}
+hold() { suspendable && sxmo_wakelock.sh lock milux_lock_grace "$1"; }
+release() { command -v sxmo_wakelock.sh >/dev/null && sxmo_wakelock.sh unlock milux_lock_grace 2>/dev/null; }
+
+stop_timer() {
+	if [ -r "$TIMER" ]; then
+		kill "$(cat "$TIMER")" 2>/dev/null
+		rm -f "$TIMER"
+	fi
+}
+
+lock_now() {
+	running && return 0
+	# screen off again after 30 s untouched on the lock screen
+	if command -v sxmo_state.sh >/dev/null; then
+		export MILUX_LOCK_IDLE_CMD='[ "$(sxmo_state.sh get)" = unlock ] && sxmo_state.sh set screenoff'
+	fi
+	# -f returns once the session is locked and every output has the lock's first frame
+	if milux-lock -f 2>>"$RUN/milux-lock.log"; then log "locked ($1)"; return 0; fi
+	[ "${2:-}" = noretry ] && return 1      # wake: never keep the screen dark longer
+	sleep 0.3
+	running && return 0
+	milux-lock -f 2>>"$RUN/milux-lock.log" && log "locked ($1, 2nd try)"
+}
+
+case "$1" in
+screenoff)
+	enabled || exit 0
+	date +%s > "$OFF"
+	stop_timer
+	running && exit 0
+	g=$(grace)
+	if [ "$g" -le 0 ]; then lock_now "screen off"; exit 0; fi
+	# no suspend before the lock is up: the wakelock outlives the grace period a little, the timer drops it
+	hold "$((g + 20))s"
+	# detached: Sxmo's hook waits for its children
+	setsid sh -c "sleep $g; rm -f '$TIMER'; exec milux-lockctl timer" </dev/null >/dev/null 2>&1 &
+	echo $! > "$TIMER"
+	;;
+timer)
+	enabled || exit 0
+	# only if the screen is still off (the off mark is removed on wake)
+	[ -e "$OFF" ] && lock_now "screen off for $(grace) s"
+	release
+	;;
+wake)
+	enabled || exit 0
+	stop_timer
+	release
+	if running; then
+		# clear the PIN field and repaint; once more after the hook has powered the display on
+		pkill -USR1 -u "$(id -u)" -x milux-lock
+		setsid sh -c 'sleep 1.5; pkill -USR1 -u "$(id -u)" -x milux-lock' </dev/null >/dev/null 2>&1 &
+	elif [ -r "$OFF" ]; then
+		off=$(cat "$OFF")
+		now=$(date +%s)
+		[ $((now - off)) -ge "$(grace)" ] && lock_now "wake after $((now - off)) s off" noretry
+	fi
+	rm -f "$OFF"
+	;;
+lock)
+	enabled || { echo "milux-lockctl: the PIN lock is not enabled for $(id -un)" >&2; exit 1; }
+	stop_timer
+	lock_now "by request"
+	;;
+unlock-remote)
+	[ -n "${SSH_CONNECTION:-}" ] || [ "$(id -u)" = 0 ] || { echo "milux-lockctl: unlock-remote is for ssh sessions" >&2; exit 1; }
+	log "remote unlock by $(id -un) from ${SSH_CONNECTION%% *}"
+	pkill -USR2 -u "$(id -u)" -x milux-lock || echo "no lock running"
+	stop_timer; release; rm -f "$OFF"
+	export SWAYSOCK=${SWAYSOCK:-$(ls "$RUN"/sway-ipc.*.sock 2>/dev/null | head -n 1)}
+	swaymsg -q input type:touch events enabled 2>/dev/null
+	# through sway, so it runs with the session's environment (Sxmo's hooks on PATH)
+	swaymsg -q exec "sxmo_state.sh set unlock" 2>/dev/null
+	;;
+status)
+	if enabled; then echo "enabled (grace $(grace) s)"; else echo "disabled"; fi
+	if running; then echo "locked"; else echo "unlocked"; fi
+	;;
+enable)
+	mkdir -p "$CONF_DIR"
+	[ -e "$CONF" ] || printf '# MiLux PIN lock: seconds the screen may be off before the PIN is asked again\ngrace=30\n' > "$CONF"
+	;;
+disable)
+	rm -f "$CONF"
+	;;
+install-hooks)
+	hooks=${XDG_CONFIG_HOME:-$HOME/.config}/sxmo/hooks
+	mkdir -p "$hooks"
+	for h in unlock:wake lock:wake screenoff:screenoff; do
+		name=sxmo_hook_${h%%:*}.sh
+		act=${h#*:}
+		src=/usr/share/sxmo/default_hooks/$name
+		dst=$hooks/$name
+		[ -r "$src" ] || { echo "milux-lockctl: $src missing" >&2; exit 1; }
+		if [ -e "$dst" ] && ! grep -q 'milux-lockctl' "$dst"; then
+			echo "milux-lockctl: $dst is customised; add 'milux-lockctl $act' to it by hand" >&2
+			continue
+		fi
+		if [ "$act" = wake ]; then
+			# before the display comes on, so nothing of the session shows before the lock
+			awk '{ print } /^\. sxmo_common\.sh/ && !done { print "\n# MiLux PIN lock: lock before the screen turns on when it was off long enough"; print "milux-lockctl wake"; done = 1 }' "$src" > "$dst.tmp"
+		else
+			awk '{ print } END { print "\n# MiLux PIN lock: ask the PIN once the screen has been off for the grace period"; print "milux-lockctl screenoff" }' "$src" > "$dst.tmp"
+		fi
+		# MiLux display: wlopm can't power DSI-1 here (wvkbd holds the output-power object), so the hooks power the
+		# panel through sway (milux-display) and darken the backlight (milux-backlight)
+		sed -i -e 's|^sxmo_wm.sh display off$|~/.local/bin/milux-display off\n~/.local/bin/milux-backlight off|' \
+			-e 's|^sxmo_wm.sh display on$|~/.local/bin/milux-backlight on\n~/.local/bin/milux-display on|' "$dst.tmp"
+		chmod 755 "$dst.tmp" && mv "$dst.tmp" "$dst"
+		echo "wrote $dst"
+	done
+	profile=${XDG_CONFIG_HOME:-$HOME/.config}/sxmo/profile
+	if ! grep -q 'milux/lock.conf' "$profile" 2>/dev/null; then
+		mkdir -p "${profile%/*}"
+		cat >> "$profile" <<'PROF'
+
+# MiLux PIN lock: no separate Sxmo "lock" stage (screen on, touch off); the PIN screen replaces it
+[ -e "${XDG_CONFIG_HOME:-$HOME/.config}/milux/lock.conf" ] && export SXMO_STATES="unlock screenoff"
+PROF
+		echo "updated $profile (takes effect at the next Sxmo start)"
+	fi
+	;;
+*)
+	sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
+	exit 2
+	;;
+esac

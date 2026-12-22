@@ -1,0 +1,11 @@
+#%PAM-1.0
+# greetd with MiLux: the PIN (= the login password) is checked by pam_unix; on success pam_exec hands it to
+# milux-fscrypt-unlock, which unlocks the user's encrypted home. Installed as /etc/pam.d/greetd (overrides
+# /usr/lib/pam.d/greetd) by milux-encrypt-home / when the greeter is enabled.
+auth      requisite  pam_unix.so
+auth      required   pam_exec.so expose_authtok stdout quiet /usr/libexec/milux/milux-fscrypt-unlock
+auth      required   pam_nologin.so
+auth      required   pam_env.so
+account   include    base-account
+password  include    base-password
+session   include    base-session

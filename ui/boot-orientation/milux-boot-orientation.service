@@ -1,0 +1,12 @@
+[Unit]
+Description=MiLux: start the desktop in the orientation the tablet is held in
+After=iio-sensor-proxy.service
+Wants=iio-sensor-proxy.service
+Before=tinydm.service greetd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/milux-boot-orientation
+
+[Install]
+WantedBy=multi-user.target

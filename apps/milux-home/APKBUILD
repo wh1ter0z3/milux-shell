@@ -1,0 +1,29 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+pkgname=milux-home
+pkgver=0.1
+pkgrel=14
+pkgdesc="MiLux home screen for Sxmo/sway: wallpaper, clock, widgets, app grid, quick settings"
+url="https://postmarketos.org"
+arch="all"
+license="MIT"
+depends="font-dejavu rsvg-convert papirus-icon-theme"
+makedepends="wayland-dev wayland-protocols wlr-protocols stb"
+options="!check"
+source="milux-home.c quick.c osd.c milux-theme Makefile milux_home.service home.conf.example 50-milux-home.conf
+	aurora-portrait.jpg aurora-landscape.jpg aurora-light-portrait.jpg aurora-light-landscape.jpg dunes-portrait.jpg dunes-landscape.jpg
+	orbs-portrait.jpg orbs-landscape.jpg"
+builddir="$srcdir"
+
+prepare() {
+	default_prepare
+	mkdir -p wallpapers
+	for f in *-portrait.jpg *-landscape.jpg; do cp -L "$f" wallpapers/; done
+}
+
+build() {
+	make CFLAGS="$CFLAGS"
+}
+
+package() {
+	make DESTDIR="$pkgdir" PREFIX=/usr install
+}

@@ -1,0 +1,20 @@
+
+# mocha: navigation keys below the screen (Atmel maXTouch T15 key array). Only the touch panel's keys, so a USB
+# keyboard's Home/Menu keep their usual meaning. Android style: Home = home screen / hold: fullscreen (mocha_home.sh),
+# left key = app menu / hold: recent apps (mocha_left.sh), Back = the app's back (browser back) unless a menu is open.
+set $navkeys --input-device=0:0:Atmel_maXTouch_Touchscreen --no-repeat
+# Home: tap = home screen, hold = fullscreen on/off
+bindsym $navkeys Home exec ~/.local/bin/mocha_home.sh press
+bindsym --release $navkeys Home exec ~/.local/bin/mocha_home.sh release
+# left key (KEY_MENU, keysym XF86MenuKB): short press = app menu, long press = recent apps
+bindsym $navkeys XF86MenuKB exec ~/.local/bin/mocha_left.sh press
+bindsym --release $navkeys XF86MenuKB exec ~/.local/bin/mocha_left.sh release
+# Back: short press = the app's back, long press = close the app
+bindsym $navkeys XF86Back exec ~/.local/bin/mocha_back.sh press
+bindsym --release $navkeys XF86Back exec ~/.local/bin/mocha_back.sh release
+# while a Sxmo menu is open sway is in its "menu" mode: the keys must work there too (a first press closes the menu)
+mode "menu" {
+    bindsym $navkeys XF86Back exec pkill -x bemenu
+    bindsym $navkeys Home exec ~/.local/bin/mocha_home.sh
+    bindsym $navkeys XF86MenuKB exec pkill -x bemenu
+}

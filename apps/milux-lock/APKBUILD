@@ -1,0 +1,24 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+pkgname=milux-lock
+pkgver=0.1
+pkgrel=9
+pkgdesc="MiLux PIN lock screen and greetd greeter, PIN changes and fscrypt home encryption"
+url="https://postmarketos.org"
+arch="all"
+license="MIT"
+depends="fscrypt rsync greetd sway linux-pam e2fsprogs-extra font-dejavu"
+makedepends="wayland-dev wayland-protocols linux-pam-dev libxkbcommon-dev stb"
+install="$pkgname.post-install"
+options="!check"
+source="milux-lock.c milux-pinctl.c milux-ext4-encrypt.c Makefile milux-lockctl milux-fscrypt-unlock milux-encrypt-home
+	milux-lock.pam greetd.pam greetd.toml greeter.sway greeter.conf greetd-milux.conf
+	milux-pinctl.socket milux-pinctl@.service 90-milux-lock.preset"
+builddir="$srcdir"
+
+build() {
+	make CFLAGS="$CFLAGS"
+}
+
+package() {
+	make DESTDIR="$pkgdir" PREFIX=/usr install
+}

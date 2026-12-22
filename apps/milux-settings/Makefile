@@ -1,0 +1,36 @@
+PREFIX ?= /usr
+CC ?= cc
+CFLAGS ?= -Os -pipe
+override CFLAGS += -std=gnu99 -Wall -Wextra -Wno-unused-function -Wno-sign-compare -Wno-format-truncation
+PKG_CONFIG ?= pkg-config
+WL_PROTO := $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)
+WL_SCANNER := $(shell $(PKG_CONFIG) --variable=wayland_scanner wayland-scanner)
+LIBS := $(shell $(PKG_CONFIG) --libs wayland-client xkbcommon) -lm
+XDG := $(WL_PROTO)/stable/xdg-shell/xdg-shell.xml
+TI := $(WL_PROTO)/unstable/text-input/text-input-unstable-v3.xml
+GEN := xdg-shell-client-protocol.h xdg-shell-protocol.c text-input-unstable-v3-client-protocol.h text-input-unstable-v3-protocol.c
+
+all: milux-settings
+
+xdg-shell-client-protocol.h:
+	$(WL_SCANNER) client-header $(XDG) $@
+xdg-shell-protocol.c:
+	$(WL_SCANNER) private-code $(XDG) $@
+text-input-unstable-v3-client-protocol.h:
+	$(WL_SCANNER) client-header $(TI) $@
+text-input-unstable-v3-protocol.c:
+	$(WL_SCANNER) private-code $(TI) $@
+
+milux-settings: milux-settings.c $(GEN)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -I. -o $@ milux-settings.c xdg-shell-protocol.c text-input-unstable-v3-protocol.c $(LDFLAGS) $(LIBS)
+
+install: milux-settings
+	install -Dm755 milux-settings $(DESTDIR)$(PREFIX)/bin/milux-settings
+	install -Dm644 milux-settings.desktop $(DESTDIR)$(PREFIX)/share/applications/milux-settings.desktop
+	install -Dm644 milux-settings.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/milux-settings.svg
+	install -Dm644 milux-logo.png $(DESTDIR)$(PREFIX)/share/milux/milux-logo.png
+
+clean:
+	rm -f milux-settings $(GEN)
+
+.PHONY: all install clean

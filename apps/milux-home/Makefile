@@ -1,0 +1,44 @@
+PREFIX ?= /usr
+CC ?= cc
+CFLAGS ?= -Os -pipe
+override CFLAGS += -std=gnu99 -Wall -Wextra -Wno-unused-function -Wno-sign-compare
+PKG_CONFIG ?= pkg-config
+WL_PROTO := $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)
+WLR_PROTO := $(shell $(PKG_CONFIG) --variable=pkgdatadir wlr-protocols)
+WL_SCANNER := $(shell $(PKG_CONFIG) --variable=wayland_scanner wayland-scanner)
+LIBS := $(shell $(PKG_CONFIG) --libs wayland-client) -lm
+LAYER := $(WLR_PROTO)/unstable/wlr-layer-shell-unstable-v1.xml
+XDG := $(WL_PROTO)/stable/xdg-shell/xdg-shell.xml
+VP := $(WL_PROTO)/stable/viewporter/viewporter.xml
+GEN := wlr-layer-shell-unstable-v1-client-protocol.h wlr-layer-shell-unstable-v1-protocol.c xdg-shell-protocol.c \
+	viewporter-client-protocol.h viewporter-protocol.c
+
+all: milux-home
+
+wlr-layer-shell-unstable-v1-client-protocol.h:
+	$(WL_SCANNER) client-header $(LAYER) $@
+wlr-layer-shell-unstable-v1-protocol.c:
+	$(WL_SCANNER) private-code $(LAYER) $@
+xdg-shell-protocol.c:
+	$(WL_SCANNER) private-code $(XDG) $@
+viewporter-client-protocol.h:
+	$(WL_SCANNER) client-header $(VP) $@
+viewporter-protocol.c:
+	$(WL_SCANNER) private-code $(VP) $@
+
+milux-home: milux-home.c quick.c osd.c $(GEN)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -I. -o $@ milux-home.c wlr-layer-shell-unstable-v1-protocol.c xdg-shell-protocol.c \
+		viewporter-protocol.c $(LDFLAGS) $(LIBS)
+
+install: milux-home
+	install -Dm755 milux-home $(DESTDIR)$(PREFIX)/bin/milux-home
+	install -Dm755 milux-theme $(DESTDIR)$(PREFIX)/bin/milux-theme
+	install -Dm644 milux_home.service $(DESTDIR)$(PREFIX)/share/superd/services/milux_home.service
+	install -Dm644 50-milux-home.conf $(DESTDIR)/etc/sway/config.d/50-milux-home.conf
+	install -Dm644 home.conf.example $(DESTDIR)$(PREFIX)/share/milux/home.conf.example
+	for f in wallpapers/*.jpg; do install -Dm644 $$f $(DESTDIR)$(PREFIX)/share/milux/$$f; done
+
+clean:
+	rm -rf milux-home $(GEN)
+
+.PHONY: all install clean

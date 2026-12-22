@@ -1,0 +1,11 @@
+[Unit]
+Description=MiLux: never start with the backlight off
+After=systemd-backlight@backlight:lcd-backlight.service
+Before=greetd.service tinydm.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'b=/sys/class/backlight/lcd-backlight/brightness; [ "$(cat $b)" -lt 60 ] && echo 120 > $b || true'
+
+[Install]
+WantedBy=multi-user.target

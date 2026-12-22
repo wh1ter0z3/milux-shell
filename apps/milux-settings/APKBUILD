@@ -1,0 +1,21 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+pkgname=milux-settings
+pkgver=0.1
+pkgrel=10
+pkgdesc="MiLux settings app: wallpaper, display, Wi-Fi, Bluetooth, sound, battery, PIN & encryption, about"
+url="https://postmarketos.org"
+arch="all"
+license="MIT"
+depends="font-dejavu"
+makedepends="wayland-dev wayland-protocols libxkbcommon-dev stb"
+options="!check"
+source="milux-settings.c Makefile milux-settings.desktop milux-settings.svg milux-logo.png"
+builddir="$srcdir"
+
+build() {
+	make CFLAGS="$CFLAGS"
+}
+
+package() {
+	make DESTDIR="$pkgdir" PREFIX=/usr install
+}

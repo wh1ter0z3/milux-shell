@@ -1,0 +1,15 @@
+
+# mocha touch bar (bottom): tappable buttons, see ~/.local/bin/mocha-touchbar
+bar {
+    id touchbar
+    position bottom
+    height 44
+    status_command ~/.local/bin/mocha-touchbar
+    workspace_buttons no
+    tray_output none
+    font "Sxmo 13"
+    colors {
+        statusline #ffffff
+        background #232323
+    }
+}

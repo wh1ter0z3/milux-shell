@@ -1,0 +1,80 @@
+diff --git a/main.c b/main.c
+--- a/main.c
++++ b/main.c
+@@ -77,6 +77,14 @@
+ static uint32_t height, normal_height, landscape_height;
+ static int rounding = DEFAULT_ROUNDING;
+ static bool hidden = false;
++/* show() dispatches Wayland events (refresh_available_dimension() does
++ * roundtrips), and those can call show()/hide() again (input method done,
++ * screen on/off). A nested show() would create a second layer surface and
++ * overwrite draw_surf.surf/layer_surface, leaking a mapped copy of the
++ * keyboard that stays on screen until the process exits. Requests made
++ * while show() runs are deferred instead: 1 show, -1 hide. */
++static bool in_show = false;
++static int deferred_vis = 0;
+ static bool im_auto = false;
+ static int im_pending = -1; /* activate (1) / deactivate (0) awaiting im done */
+ /* --auto with per-app rules (autorules.c): */
+@@ -919,7 +927,9 @@
+ void
+ im_done(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+ {
+-    if (im_pending == 1) {
++    int pending = im_pending;
++    im_pending = -1; /* show() may dispatch the next done */
++    if (pending == 1) {
+         if (!im_active) {
+             im_active = true;
+             im_activated_at = monotime();
+@@ -930,13 +940,12 @@
+         auto_ipc();
+         if (manual == 0)
+             auto_apply("activate");
+-    } else if (im_pending == 0) {
++    } else if (pending == 0) {
+         AUTO_LOG("deactivate -> hide\n");
+         im_active = false;
+         manual = 0;
+         hide();
+     }
+-    im_pending = -1;
+ }
+ 
+ static void
+@@ -1273,6 +1282,10 @@
+ void
+ hide()
+ {
++    if (in_show) {
++        deferred_vis = -1;
++        return;
++    }
+     if (!layer_surface) {
+         return;
+     }
+@@ -1319,11 +1332,24 @@
+ void
+ show()
+ {
++    if (in_show) {
++        deferred_vis = 1;
++        return;
++    }
+     if (layer_surface) {
+         return;
+     }
+ 
++    in_show = true;
++    deferred_vis = 0;
+     refresh_available_dimension();
++    in_show = false;
++    if (deferred_vis == -1) { /* hidden again meanwhile */
++        deferred_vis = 0;
++        return;
++    }
++    deferred_vis = 0;
++
+     redimension_keyboard();
+ 
+     draw_surf.surf = wl_compositor_create_surface(compositor);

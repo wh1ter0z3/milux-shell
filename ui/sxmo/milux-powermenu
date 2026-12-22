@@ -1,0 +1,12 @@
+#!/bin/sh
+# milux-powermenu: the power menu (Power pressed three times): lock, reboot, reboot to the stock
+# bootloader's fastboot (for recovery/flashing), power off. Each destructive choice asks to confirm.
+. sxmo_common.sh
+confirm() { printf "No\nYes\n" | sxmo_dmenu.sh -p "$1?" | grep -q Yes; }
+choice=$(printf "Lock\nReboot\nReboot to fastboot\nPower off\nCancel\n" | sxmo_dmenu.sh -p "Power")
+case "$choice" in
+	Lock) sxmo_state.sh set lock ;;
+	Reboot) confirm Reboot && sxmo_power.sh reboot ;;
+	"Reboot to fastboot") confirm "Reboot to fastboot" && sudo -n systemctl reboot --reboot-argument=bootloader ;;
+	"Power off") confirm "Power off" && sxmo_power.sh poweroff ;;
+esac

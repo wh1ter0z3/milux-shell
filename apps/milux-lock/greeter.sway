@@ -1,0 +1,7 @@
+# sway for the MiLux login screen: one full-screen session-lock surface, nothing else.
+output * scale 2
+# boot orientation from the accelerometer (milux-boot-orientation.service, ordered before greetd)
+include /run/milux/sway-output*.conf
+default_border none
+seat * hide_cursor 2000
+exec "/usr/bin/milux-lock --greeter; swaymsg exit"

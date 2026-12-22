@@ -1,0 +1,26 @@
+#!/bin/sh
+# milux-fscrypt-unlock: pam_exec helper (auth, expose_authtok) for greetd's PAM stack.
+# Unlocks the fscrypt-encrypted home of $PAM_USER with the PIN that pam_unix has just accepted.
+#   /etc/milux/fscrypt/<user>.conf (root, 0600): DIR=/home/<user>  PIN_PROTECTOR=<id>  [RECOVERY_PROTECTOR=<id>]
+# No conf = home not encrypted = nothing to do. Already unlocked = nothing to do.
+# pam_exec writes the token followed by a NUL; fscrypt reads a passphrase up to the newline.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ "$PAM_TYPE" = auth ] || exit 0
+case "$PAM_USER" in ''|*[!a-z0-9_.-]*) exit 1 ;; esac
+conf=/etc/milux/fscrypt/$PAM_USER.conf
+[ -r "$conf" ] || { cat >/dev/null; exit 0; }
+DIR=$(sed -n 's/^DIR=//p' "$conf")
+PROT=$(sed -n 's/^PIN_PROTECTOR=//p' "$conf")
+case "$PROT" in ''|*[!0-9a-f]*) echo "MiLux: bad fscrypt config for $PAM_USER"; exit 1 ;; esac
+[ -d "$DIR" ] || { echo "MiLux: $DIR is missing"; exit 1; }
+pin=$(tr -d '\000\n')
+if fscrypt status "$DIR" 2>/dev/null | grep -q '^Unlocked: Yes'; then
+	exit 0
+fi
+if printf '%s\n' "$pin" | fscrypt unlock "$DIR" --quiet --unlock-with="/:$PROT" >/dev/null 2>/run/milux-fscrypt-unlock.err; then
+	logger -t milux-fscrypt "unlocked $DIR for $PAM_USER"
+	exit 0
+fi
+logger -t milux-fscrypt "could not unlock $DIR for $PAM_USER: $(head -c 300 /run/milux-fscrypt-unlock.err)"
+echo "Your files could not be unlocked"
+exit 1

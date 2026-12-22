@@ -1,0 +1,540 @@
+diff --git a/drw.c b/drw.c
+index 96ca0b7..6c31033 100644
+--- a/drw.c
++++ b/drw.c
+@@ -155,6 +155,61 @@ drw_draw_text(struct drwsurf *ds, Color color, uint32_t x, uint32_t y,
+     cairo_restore(d->cairo);
+ }
+ 
++/* the "hide the keyboard" icon: a small keyboard over a down chevron,
++ * centred in the box */
++void
++drw_draw_kbd_hide(struct drwsurf *ds, Color color, uint32_t x, uint32_t y,
++                  uint32_t w, uint32_t h)
++{
++    double ih = h * 0.72, cx = x + w / 2.0, cy = y + h / 2.0;
++    if (ih > w * 0.55)
++        ih = w * 0.55;
++    double kw = ih * 1.35, kh = ih * 0.58, lw = ih / 12.0;
++    double kx = cx - kw / 2, ky = cy - ih / 2;
++    if (lw < 1.2)
++        lw = 1.2;
++
++    drwsurf_flip(ds);
++    struct drwbuf *d = ds->back_buffer;
++    drwsurf_damage(ds, x, y, w, h);
++    cairo_save(d->cairo);
++    cairo_set_antialias(d->cairo, CAIRO_ANTIALIAS_DEFAULT);
++    cairo_set_source_rgba(
++        d->cairo, color.bgra[2] / (double)255, color.bgra[1] / (double)255,
++        color.bgra[0] / (double)255, color.bgra[3] / (double)255);
++    cairo_set_line_width(d->cairo, lw);
++    cairo_set_line_cap(d->cairo, CAIRO_LINE_CAP_ROUND);
++    cairo_set_line_join(d->cairo, CAIRO_LINE_JOIN_ROUND);
++
++    /* keyboard outline */
++    double r = kh / 6;
++    cairo_new_sub_path(d->cairo);
++    cairo_arc(d->cairo, kx + kw - r, ky + r, r, -M_PI / 2, 0);
++    cairo_arc(d->cairo, kx + kw - r, ky + kh - r, r, 0, M_PI / 2);
++    cairo_arc(d->cairo, kx + r, ky + kh - r, r, M_PI / 2, M_PI);
++    cairo_arc(d->cairo, kx + r, ky + r, r, M_PI, 3 * M_PI / 2);
++    cairo_close_path(d->cairo);
++    cairo_stroke(d->cairo);
++    /* two rows of keys and a space bar */
++    double kd = kw / 9.0;
++    for (int row = 0; row < 2; row++)
++        for (int i = 0; i < 4; i++)
++            cairo_rectangle(d->cairo, kx + kd * (1.05 + 2 * i),
++                            ky + kh * (0.22 + 0.24 * row), kd * 0.9, kh * 0.15);
++    cairo_fill(d->cairo);
++    cairo_move_to(d->cairo, cx - kw * 0.25, ky + kh * 0.78);
++    cairo_line_to(d->cairo, cx + kw * 0.25, ky + kh * 0.78);
++    cairo_stroke(d->cairo);
++    /* chevron */
++    double cw = ih * 0.26, ct = ky + kh + ih * 0.12;
++    cairo_set_line_width(d->cairo, lw * 1.4);
++    cairo_move_to(d->cairo, cx - cw, ct);
++    cairo_line_to(d->cairo, cx, ct + cw * 0.85);
++    cairo_line_to(d->cairo, cx + cw, ct);
++    cairo_stroke(d->cairo);
++    cairo_restore(d->cairo);
++}
++
+ void
+ drw_do_clear(struct drwsurf *ds, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+ {
+diff --git a/drw.h b/drw.h
+index 060cb00..fb78ee9 100644
+--- a/drw.h
++++ b/drw.h
+@@ -54,6 +54,9 @@ void drw_draw_text(struct drwsurf *ds, Color color, uint32_t x, uint32_t y,
+                    uint32_t w, uint32_t h, uint32_t b, const char *label,
+                    PangoFontDescription *font_description);
+ 
++void drw_draw_kbd_hide(struct drwsurf *ds, Color color, uint32_t x, uint32_t y,
++                       uint32_t w, uint32_t h);
++
+ uint32_t setup_buffer(struct drwsurf *ds, struct drwbuf *db);
+ 
+ #endif
+diff --git a/keyboard.c b/keyboard.c
+index 9e2f591..dd9a627 100644
+--- a/keyboard.c
++++ b/keyboard.c
+@@ -306,6 +306,11 @@ kbd_unpress_key(struct kbd *kb, uint32_t time)
+         unlatch_super = (kb->mods & Super) == Super;
+         unlatch_altgr = (kb->mods & AltGr) == AltGr;
+ 
++        if (kb->last_press->type == HideKbd) {
++            kbd_draw_key(kb, kb->last_press, Unpress);
++            kb->last_press = NULL;
++            return;
++        }
+         if (kb->last_press->type == Copy) {
+             if (kb->debug) fprintf(stderr, "release copy key (unlatch_shift=%d, mods=%d)\n", unlatch_shift, kb->mods);
+             zwp_virtual_keyboard_v1_key(kb->vkbd, time, 127, // COMP key
+@@ -369,6 +374,8 @@ kbd_unpress_key(struct kbd *kb, uint32_t time)
+ void
+ kbd_release_key(struct kbd *kb, uint32_t time)
+ {
++    if (kb->last_press && kb->last_press->type == HideKbd)
++        kb->hide_request = true; /* only a release on the key itself */
+     kbd_unpress_key(kb, time);
+     if (kb->print_intersect && kb->last_swipe) {
+         printf("\n");
+@@ -539,6 +546,11 @@ kbd_press_key(struct kbd *kb, struct key *k, uint32_t time)
+             }
+         }
+         break;
++    case HideKbd:
++        kb->last_press = k;
++        kb->last_press_offset = time - monotime();
++        kbd_draw_key(kb, k, Press);
++        break;
+     case Copy:
+         // copy code as unicode chr by setting a temporary keymap
+         kb->last_swipe = kb->last_press = k;
+@@ -650,6 +662,19 @@ kbd_draw_key(struct kbd *kb, struct key *k, enum key_draw_type type)
+                 label);
+     struct clr_scheme *scheme = &kb->schemes[k->scheme];
+ 
++    if (k->type == HideKbd) {
++        bool p = type == Press && kb->show_highlight;
++        if (type == Swipe)
++            return;
++        draw_inset(kb->surf, k->x, k->y, k->w, k->h, KBD_KEY_BORDER,
++                   p ? scheme->high : scheme->fg, scheme->rounding);
++        drw_draw_kbd_hide(kb->surf, p ? scheme->text_press : scheme->text,
++                          k->x, k->y, k->w, k->h);
++        if (kb->show_popup)
++            kbd_clear_last_popup(kb);
++        return;
++    }
++
+     switch (type) {
+     case None:
+     case Unpress:
+@@ -770,6 +795,33 @@ kbd_draw_handle(struct kbd *kb)
+     drw_fill_rectangle(kb->surf, c, m, top, t, g, 0);
+     drw_fill_rectangle(kb->surf, c, w - m - g, top, g, t, 0);
+     drw_fill_rectangle(kb->surf, c, w - m - t, top, t, g, 0);
++    kbd_draw_handle_hide(kb);
++}
++
++/* the hide button on the handle bar, left of the right resize zone */
++bool
++kbd_handle_hide_rect(struct kbd *kb, uint32_t *x, uint32_t *w)
++{
++    if (!kb->handle_h || kb->w < 2 * KBD_GRIP_W + 2 * KBD_HIDE_BTN_W + 48)
++        return false;
++    *x = kb->w - KBD_GRIP_W - KBD_HIDE_BTN_W;
++    *w = KBD_HIDE_BTN_W;
++    return true;
++}
++
++void
++kbd_draw_handle_hide(struct kbd *kb)
++{
++    uint32_t x, w, hh = kb->handle_h;
++    if (!kbd_handle_hide_rect(kb, &x, &w))
++        return;
++    struct clr_scheme *sc = &kb->schemes[1];
++    drw_fill_rectangle(kb->surf, kb->schemes[0].bg, x, 0, w, hh, 0);
++    if (kb->hide_pressed)
++        drw_fill_rectangle(kb->surf, sc->high, x + 4, 2, w - 8, hh - 4,
++                           (hh - 4) / 2);
++    drw_draw_kbd_hide(kb->surf, kb->hide_pressed ? sc->text_press : sc->text,
++                      x, 2, w, hh - 4);
+ }
+ 
+ void
+diff --git a/keyboard.h b/keyboard.h
+index 7d048c0..5bf93f9 100644
+--- a/keyboard.h
++++ b/keyboard.h
+@@ -4,6 +4,8 @@
+ #include "drw.h"
+ 
+ #define MAX_LAYERS 25
++#define KBD_GRIP_W 44     /* resize zones at both ends of the handle bar */
++#define KBD_HIDE_BTN_W 64 /* the hide button on the handle bar */
+ 
+ enum key_type;
+ enum key_modifier_type;
+@@ -24,6 +26,7 @@ enum key_type {
+ 	NextLayer, // Layout switch to the next layout in the layers sequence
+ 	Compose,   // Compose modifier key, switches to a specific associated layout
+ 	           // upon next keypress
++	HideKbd,   // Hides the keyboard (on release), drawn as an icon
+ 	EndRow,    // Incidates the end of a key row
+ 	Last,      // Indicated the end of a layout
+ };
+@@ -105,6 +108,8 @@ struct kbd {
+ 	bool print_intersect;
+ 	uint32_t w, h;
+ 	uint32_t handle_h; // height of the move/resize handle bar at the top (0 = none)
++	bool hide_pressed; // the hide button on the handle bar is held
++	bool hide_request; // a HideKbd key was released: main hides the keyboard
+ 	int corner_radius;
+ 	double scale;
+ 	double preferred_scale, preferred_fractional_scale;
+@@ -142,6 +147,8 @@ void kbd_init(struct kbd *kb, struct layout *layouts,
+               char *layer_names_list, char *landscape_layer_names_list);
+ void kbd_init_layout(struct layout *l, uint32_t y0, uint32_t width, uint32_t height);
+ void kbd_draw_handle(struct kbd *kb);
++bool kbd_handle_hide_rect(struct kbd *kb, uint32_t *x, uint32_t *w);
++void kbd_draw_handle_hide(struct kbd *kb);
+ struct key *kbd_get_key(struct kbd *kb, uint32_t x, uint32_t y);
+ size_t kbd_get_layer_index(struct kbd *kb, struct layout *l);
+ void kbd_unpress_key(struct kbd *kb, uint32_t time);
+diff --git a/layout.mobintl.h b/layout.mobintl.h
+index d42c19f..330ebbe 100644
+--- a/layout.mobintl.h
++++ b/layout.mobintl.h
+@@ -234,9 +234,10 @@ static struct key keys_full[] = {
+   {"", "", 0.0, EndRow},
+ 
+   {"⌨͕", "⌨͔", 1.5, NextLayer, .scheme = 1},
++  {"⌄", "⌄", 1.0, HideKbd, .scheme = 1},
+   {"Cmp", "Cmp", 1.0, Compose, .scheme = 1},
+   {",", "'", 1.0, Code, KEY_COMMA, &layouts[ComposeMath]},
+-  {"", "Tab", 4.0, Code, KEY_SPACE},
++  {"", "Tab", 3.0, Code, KEY_SPACE},
+   {".", "?", 1.0, Code, KEY_DOT, &layouts[ComposePunctuation]},
+   {"Enter", "Enter", 1.5, Code, KEY_ENTER, .scheme = 1},
+ 
+@@ -368,8 +369,9 @@ static struct key keys_special[] = {
+ 
+   {"Abc", "Abc", 1.0, BackLayer, .scheme = 1},
+   {"⌨͕", "⌨͔", 1.0, NextLayer, .scheme = 1},
++  {"⌄", "⌄", 1.0, HideKbd, .scheme = 1},
+   {",", "'", 1.0, Code, KEY_COMMA, &layouts[ComposeMath]},
+-  {"", "Tab", 4.0, Code, KEY_SPACE},
++  {"", "Tab", 3.0, Code, KEY_SPACE},
+   {".", "?", 1.0, Code, KEY_DOT, &layouts[ComposePunctuation]},
+   {"Enter", "Enter", 2.0, Code, KEY_ENTER, .scheme = 1},
+ 
+diff --git a/main.c b/main.c
+index 44fc230..3358148 100644
+--- a/main.c
++++ b/main.c
+@@ -90,8 +90,19 @@ static int im_pending = -1; /* activate (1) / deactivate (0) awaiting im done */
+ /* --auto with per-app rules (autorules.c): */
+ static bool im_active = false;   /* an app has its text input enabled */
+ static int64_t im_activated_at;  /* monotime() of the last fresh activation */
+-static int manual = 0;           /* 1 shown / -1 hidden by the user (signals),
+-                                    respected until the next focus change */
++static int manual = 0;           /* 1 shown / -1 hidden by the user (signals,
++                                    hide key), respected until the next focus
++                                    change (or a tap on the field, below) */
++static int64_t manual_at;        /* monotime() when manual was last set */
++/* "Hidden by the user" ends with a tap on the focused field. A tap sends no
++ * new activate: GTK (3 and 4) re-enables the already enabled text input on a
++ * tap in the field, which wlroots relays as a plain state update (done
++ * without activate) whose text_change_cause is OTHER, while updates caused by
++ * our own typing carry INPUT_METHOD and scrolling sends none. */
++static uint32_t im_cause_pending, im_cause_seen;
++static bool im_debug = false;    /* $WVKBD_IMDEBUG: log input-method events */
++#define CHANGE_CAUSE_OTHER 1     /* zwp_text_input_v3.change_cause.other */
++#define TAP_GRACE_MS 400         /* ignore re-show triggers right after a hide */
+ /* screen off (wlr-output-power-management): hide, show again on screen on */
+ #define MAX_OUTPUTS 4
+ static struct zwlr_output_power_manager_v1 *power_mgr;
+@@ -111,15 +122,16 @@ static bool bg_alpha_defined = false;
+ static int corner_radius = -1;
+ 
+ /* movable floating keyboard (--movable, only with --non-exclusive) */
+-#define GRIP_W 44     /* width of the resize zones at both ends of the handle */
++#define GRIP_W KBD_GRIP_W /* width of the resize zones at both ends of the handle */
+ #define MIN_W 240     /* minimum keyboard width */
+ #define MIN_KEY_H 120 /* minimum height of the key area */
+ static bool movable = false;
+-static uint32_t handle_height = 22; /* --handle-height */
++static uint32_t handle_height = 28; /* --handle-height */
+ static int float_x, float_y;        /* committed top-left, in the usable area */
+ static int pend_x, pend_y, pend_w, pend_h; /* wanted geometry while dragging */
+ static uint32_t drawn_w, drawn_h;   /* size the buffers are drawn for */
+-static enum { DRAG_NONE = 0, DRAG_MOVE, DRAG_RESIZE_L, DRAG_RESIZE_R } drag;
++static enum { DRAG_NONE = 0, DRAG_MOVE, DRAG_RESIZE_L, DRAG_RESIZE_R, DRAG_HIDE } drag;
++static bool hide_inside; /* DRAG_HIDE: the touch is still on the button */
+ static int32_t drag_id;             /* touch id, -1 for the pointer */
+ static int drag_gx, drag_gy, drag_x0, drag_y0, drag_w0, drag_h0;
+ static struct wl_callback *geom_cb; /* throttles geometry commits to frames */
+@@ -191,6 +203,7 @@ static void im_unavailable(void *data, struct zwp_input_method_v2 *zwp_input_met
+ static void redimension_keyboard();
+ static void show();
+ static void hide();
++static void user_hide(const char *why);
+ static bool drag_begin(int32_t id, int x, int y, uint32_t time);
+ static void drag_motion(int x, int y);
+ static void drag_end(bool apply);
+@@ -457,6 +470,15 @@ drag_begin(int32_t id, int x, int y, uint32_t time)
+     kbd_release_key(&keyboard, time);
+ 
+     drag_id = id;
++    uint32_t hx, hw;
++    if (kbd_handle_hide_rect(&keyboard, &hx, &hw) && x >= (int)hx &&
++        x < (int)(hx + hw)) {
++        drag = DRAG_HIDE;
++        hide_inside = true;
++        keyboard.hide_pressed = true;
++        kbd_draw_handle_hide(&keyboard);
++        return true;
++    }
+     drag_gx = float_x + x;
+     drag_gy = float_y + y;
+     pend_x = drag_x0 = float_x;
+@@ -483,6 +505,19 @@ drag_motion(int x, int y)
+     int dx = drag_x0 + x - drag_gx, dy = drag_y0 + y - drag_gy;
+     int w, h;
+ 
++    if (drag == DRAG_HIDE) {
++        uint32_t hx, hw;
++        bool in = kbd_handle_hide_rect(&keyboard, &hx, &hw) &&
++                  x >= (int)hx - 8 && x < (int)(hx + hw) + 8 &&
++                  y >= -12 && y < (int)keyboard.handle_h + 16;
++        if (in != hide_inside) {
++            hide_inside = in;
++            keyboard.hide_pressed = in;
++            kbd_draw_handle_hide(&keyboard);
++        }
++        return;
++    }
++
+     switch (drag) {
+     case DRAG_MOVE:
+         pend_x = drag_x0 + dx;
+@@ -517,6 +552,16 @@ drag_motion(int x, int y)
+ static void
+ drag_end(bool apply)
+ {
++    if (drag == DRAG_HIDE) {
++        drag = DRAG_NONE;
++        keyboard.hide_pressed = false;
++        if (apply && hide_inside) {
++            user_hide("hide button");
++        } else if (layer_surface) {
++            kbd_draw_handle_hide(&keyboard);
++        }
++        return;
++    }
+     bool resized = drag != DRAG_MOVE;
+     drag = DRAG_NONE;
+     if (apply && geom_dirty) {
+@@ -582,6 +627,10 @@ wl_touch_up(void *data, struct wl_touch *wl_touch, uint32_t serial,
+     }
+ 
+     kbd_release_key(&keyboard, time);
++    if (keyboard.hide_request) {
++        keyboard.hide_request = false;
++        user_hide("hide key");
++    }
+ }
+ 
+ void
+@@ -697,6 +746,11 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer, uint32_t serial,
+         kbd_unpress_key(&keyboard, time);
+     } else {
+         kbd_release_key(&keyboard, time);
++        if (keyboard.hide_request) {
++            keyboard.hide_request = false;
++            user_hide("hide key");
++            return;
++        }
+     }
+ 
+     if (cur_press && cur_x >= 0 && cur_y >= 0) {
+@@ -857,15 +911,29 @@ static const struct wp_fractional_scale_v1_listener
+ };
+ 
+ /* activate/deactivate are double-buffered: applied on done */
++#define AUTO_LOG(...)                                                          \
++    do {                                                                       \
++        if (keyboard.debug || im_debug)                                        \
++            fprintf(stderr, "auto: " __VA_ARGS__);                             \
++    } while (0)
++#define IM_LOG(...)                                                            \
++    do {                                                                       \
++        if (im_debug)                                                          \
++            fprintf(stderr, "%lld im: ", (long long)monotime()),               \
++            fprintf(stderr, __VA_ARGS__);                                      \
++    } while (0)
++
+ void
+ im_activate(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+ {
++    IM_LOG("activate\n");
+     im_pending = 1;
+ }
+ 
+ void
+ im_deactivate(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+ {
++    IM_LOG("deactivate\n");
+     im_pending = 0;
+ }
+ 
+@@ -873,24 +941,24 @@ void
+ im_surrounding_text(void *data, struct zwp_input_method_v2 *zwp_input_method_v2,
+                     const char *text, uint32_t cursor, uint32_t anchor)
+ {
++    IM_LOG("surrounding_text len=%zu cursor=%u anchor=%u\n",
++           text ? strlen(text) : 0, cursor, anchor);
+ }
+ 
+ void im_text_change_cause(void *data, struct zwp_input_method_v2 *zwp_input_method_v2,
+                           uint32_t cause)
+ {
++    IM_LOG("text_change_cause %u\n", cause);
++    im_cause_pending = cause;
++    im_cause_seen = 1;
+ }
+ 
+ void im_content_type(void *data, struct zwp_input_method_v2 *zwp_input_method_v2,
+                      uint32_t hint, uint32_t purpose)
+ {
++    IM_LOG("content_type hint=0x%x purpose=%u\n", hint, purpose);
+ }
+ 
+-#define AUTO_LOG(...)                                                          \
+-    do {                                                                       \
+-        if (keyboard.debug)                                                    \
+-            fprintf(stderr, "auto: " __VA_ARGS__);                             \
+-    } while (0)
+-
+ /* show or hide by the rules for the focused window */
+ static void
+ auto_apply(const char *why)
+@@ -924,17 +992,42 @@ auto_ipc()
+     }
+ }
+ 
++/* the user hid the keyboard (hide key, hide button, Back key / SIGUSR1) */
++static void
++user_hide(const char *why)
++{
++    AUTO_LOG("%s -> hide (by the user)\n", why);
++    manual = -1;
++    manual_at = monotime();
++    hide();
++}
++
+ void
+ im_done(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+ {
+     int pending = im_pending;
++    uint32_t cause = im_cause_pending;
++    bool cause_seen = im_cause_seen;
+     im_pending = -1; /* show() may dispatch the next done */
++    im_cause_seen = 0;
++    IM_LOG("done (%s, cause %u, active %d, manual %d, shown %d)\n",
++           pending == 1 ? "activate" : pending == 0 ? "deactivate" : "update",
++           cause, im_active, manual, layer_surface != NULL);
++    if (pending == -1 && im_active && manual == -1 && cause_seen &&
++        cause == CHANGE_CAUSE_OTHER &&
++        monotime() - manual_at > TAP_GRACE_MS) {
++        /* a tap on the field the user hid the keyboard for */
++        manual = 0;
++        auto_apply("tap");
++        return;
++    }
+     if (pending == 1) {
+-        if (!im_active) {
+-            im_active = true;
++        /* activate is only sent when a text input gets enabled, i.e. a new
++         * field got the focus: a hide by the user ends there */
++        if (!im_active)
+             im_activated_at = monotime();
+-            manual = 0;
+-        }
++        im_active = true;
++        manual = 0;
+         /* sway sends the focus event before the client enables its text
+          * input, so after reading the socket the focused window is current */
+         auto_ipc();
+@@ -1235,7 +1328,7 @@ usage(char *argv0)
+     fprintf(stderr, "  --movable                - With --non-exclusive: add a handle bar to drag\n"
+                     "                             the keyboard around (middle) and resize it\n"
+                     "                             (ends); remembered per orientation\n");
+-    fprintf(stderr, "  --handle-height [pixels] - Height of the handle bar (default 22)\n");
++    fprintf(stderr, "  --handle-height [pixels] - Height of the handle bar (default 28)\n");
+     fprintf(stderr, "  --double-space-period    - Double tap space to insert period and space\n");
+     fprintf(stderr, "  --non-exclusive    - Allow the keyboard to overlap "
+                     "windows. Do not request an exclusive zone from the "
+@@ -1462,6 +1555,8 @@ main(int argc, char **argv)
+     normal_height = KBD_PIXEL_HEIGHT;
+ 
+     char *tmp;
++    if ((tmp = getenv("WVKBD_IMDEBUG")) && *tmp && strcmp(tmp, "0"))
++        im_debug = true;
+     if ((tmp = getenv("WVKBD_LAYERS")))
+         layer_names_list = estrdup(tmp);
+     if ((tmp = getenv("WVKBD_LANDSCAPE_LAYERS")))
+@@ -1910,14 +2005,15 @@ main(int argc, char **argv)
+             if (read(fds[SIGNAL_FD].fd, &si, sizeof(si)) != sizeof(si))
+                 fprintf(stderr, "Signal read error: %d", errno);
+             else if (si.ssi_signo == SIGUSR1) {
+-                manual = -1;
+-                hide();
++                user_hide("SIGUSR1");
+             } else if (si.ssi_signo == SIGUSR2) {
+                 manual = 1;
++                manual_at = monotime();
+                 show();
+             } else if (si.ssi_signo == SIGRTMIN) {
+                 toggle_visibility();
+                 manual = layer_surface ? 1 : -1;
++                manual_at = monotime();
+             }
+             else if (si.ssi_signo == SIGPIPE)
+                 pipewarn();
+diff --git a/wvkbd.1.scd b/wvkbd.1.scd
+index e5133ba..11052e7 100644
+--- a/wvkbd.1.scd
++++ b/wvkbd.1.scd
+@@ -75,7 +75,7 @@ can be patched to add new features.
+ 	and _float-portrait_ (as "x y width height") and restored on start.
+ 
+ *--handle-height* _int_
+-	Height of the *--movable* handle bar in pixels (default 22).
++	Height of the *--movable* handle bar in pixels (default 28). The bar has a hide button (a keyboard over a down chevron) left of the right resize corner.
+ 
+ *--wayland-layer* _[background|bottom|top|overlay]_
+ 	Wayland layer shell z index
+@@ -112,8 +112,13 @@ can be patched to add new features.
+ 	an *allow* match wins, files are re-read when they change). Lines are
+ 	*deny =* or *allow =* followed by glob patterns matched against the app id
+ 	or the title (prefix *app_id:* or *title:* to match only one). A show or
+-	hide by signal is kept until the focus changes. The keyboard also hides
+-	while the screen is off (wlr-output-power-management).
++	hide by signal is kept until the focus changes. A hide by the user (the
++	hide key, the hide button on the *--movable* handle bar, or *SIGUSR1*) is
++	kept until another field or window gets the focus, or until the user taps
++	the focused field again (a text-input update with change cause _other_,
++	which GTK sends on a tap). The keyboard also hides while the screen is off
++	(wlr-output-power-management). With *WVKBD_IMDEBUG=1* in the environment the
++	input-method events and the decisions are logged to stderr.
+ 	
+ *--bg* _rrggbb|aa_ 
+ 	Set color of background

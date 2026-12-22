@@ -1,0 +1,16 @@
+#!/bin/sh
+# mocha_left.sh press|release: the left key. Short press = the app menu (launcher), long press (>= 0.5 s) = recent
+# apps (all open windows). Either closes an open menu.
+# a mild haptic tick on each key press
+buzz() { SXMO_VIBRATE_DEV=${SXMO_VIBRATE_DEV:-/dev/input/by-path/platform-7000c000.i2c-event} sxmo_vibrate 25 >/dev/null 2>&1 & }
+T="$XDG_RUNTIME_DIR/mocha_left.t"
+now() { cut -d' ' -f1 /proc/uptime | tr -d '.'; }   # centiseconds
+case $1 in
+press) buzz; now > "$T" ;;
+release)
+	t0=$(cat "$T" 2>/dev/null || now); rm -f "$T"
+	if pgrep -x bemenu >/dev/null; then pkill -x bemenu
+	elif [ $(( $(now) - t0 )) -ge 50 ]; then exec sxmo_wmmenu.sh windowswitcher
+	else exec sxmo_appmenu.sh applications
+	fi ;;
+esac

@@ -1,0 +1,10 @@
+#!/bin/sh
+# milux-devmode on|off|status: while developing, keep the tablet awake (no auto-suspend) and the screen on
+# (no idle screen-off; Sxmo's sxmo.noidle) so remote agents can reach it; Power still turns the screen off. Kept across reboots by the flag
+# ~/.config/milux/devmode (sxmo_hook_start.sh takes the wakelock at login when it exists).
+. sxmo_common.sh 2>/dev/null
+case "$1" in
+	on) mkdir -p "$HOME/.config/milux" "${XDG_CACHE_HOME:-$HOME/.cache}/sxmo" && touch "$HOME/.config/milux/devmode" "${XDG_CACHE_HOME:-$HOME/.cache}/sxmo/sxmo.noidle" && sxmo_jobs.sh stop idle_locker; sxmo_wakelock.sh lock milux_devmode infinite && echo "devmode on: no auto-suspend, no idle screen-off" ;;
+	off) rm -f "$HOME/.config/milux/devmode" "${XDG_CACHE_HOME:-$HOME/.cache}/sxmo/sxmo.noidle"; sxmo_wakelock.sh unlock milux_devmode && echo "devmode off: auto-suspend allowed" ;;
+	*) grep -qw milux_devmode /sys/power/wake_lock && echo on || echo off ;;
+esac

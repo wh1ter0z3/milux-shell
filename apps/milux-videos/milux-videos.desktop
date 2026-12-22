@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Videos
+GenericName=Video Player
+Comment=Play videos (hardware H.264 decoding)
+Exec=milux-videos %f
+Icon=video-player
+Terminal=false
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp4;video/x-m4v;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/3gpp;video/ogg;video/x-flv;video/mp2t;video/h264;video/x-ms-wmv;video/vnd.avi;
+Keywords=video;movie;player;film;mp4;

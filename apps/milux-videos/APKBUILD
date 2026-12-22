@@ -1,0 +1,22 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+pkgname=milux-videos
+pkgver=0.1
+pkgrel=4
+pkgdesc="MiLux video player: touch library and player, hardware H.264 through milux-video"
+url="https://postmarketos.org"
+arch="all"
+license="MIT"
+# milux-video: nb12glconvert (Tegra VDE frames -> GL); without it everything decodes in software
+depends="font-dejavu gst-plugins-base gst-plugins-good gst-libav milux-video"
+makedepends="wayland-dev wayland-protocols libxkbcommon-dev stb gstreamer-dev gst-plugins-base-dev"
+options="!check"
+source="milux-videos.c Makefile milux-videos.desktop milux-videos.svg sxmo-mimeapps.list"
+builddir="$srcdir"
+
+build() {
+	make CFLAGS="$CFLAGS"
+}
+
+package() {
+	make DESTDIR="$pkgdir" PREFIX=/usr install
+}

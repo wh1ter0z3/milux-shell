@@ -1,0 +1,7 @@
+[Unit]
+Description=MiLux home screen (wallpaper, clock, app grid)
+
+[Service]
+Type=simple
+Restart=always
+ExecStart=milux-home

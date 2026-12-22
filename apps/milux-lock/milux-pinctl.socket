@@ -1,0 +1,11 @@
+[Unit]
+Description=MiLux PIN changes (milux-settings)
+
+[Socket]
+ListenStream=/run/milux-pinctl.sock
+SocketMode=0666
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target
