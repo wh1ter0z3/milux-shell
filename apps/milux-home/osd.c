@@ -66,14 +66,7 @@ static void osd_fifo_close(void)
 static int backlight_raw(int *pct)
 {
 	static char dir[PATH_MAX];
-	if (!dir[0]) {
-		DIR *d = opendir("/sys/class/backlight");
-		struct dirent *e;
-		if (!d) return -1;
-		while ((e = readdir(d))) if (e->d_name[0] != '.') { snprintf(dir, sizeof dir, "/sys/class/backlight/%s", e->d_name); break; }
-		closedir(d);
-		if (!dir[0]) return -1;
-	}
+	if (!dir[0] && !milux_sysfs_dev("backlight", "MILUX_BACKLIGHT", NULL, NULL, dir, sizeof dir)) return -1;
 	int raw = sysfs_int(dir, "brightness", -1), max = sysfs_int(dir, "max_brightness", 0);
 	*pct = max > 0 && raw >= 0 ? (raw * 100 + max / 2) / max : -1;
 	return raw;

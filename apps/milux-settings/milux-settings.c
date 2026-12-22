@@ -45,6 +45,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include "xdg-shell-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
+#include "milux-device.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_STATIC
@@ -1136,18 +1137,10 @@ static void set_wallpaper(const wpitem *w)
 }
 
 /* ================= display ================= */
+/* MILUX_BACKLIGHT from device.conf, else the first backlight */
 static void find_backlight(void)
 {
-	DIR *d = opendir("/sys/class/backlight");
-	bl_dir[0] = 0;
-	if (!d) return;
-	struct dirent *e;
-	while ((e = readdir(d))) {
-		if (e->d_name[0] == '.') continue;
-		snprintf(bl_dir, sizeof bl_dir, "/sys/class/backlight/%s", e->d_name);
-		break;
-	}
-	closedir(d);
+	milux_sysfs_dev("backlight", "MILUX_BACKLIGHT", NULL, NULL, bl_dir, sizeof bl_dir);
 }
 
 static void read_backlight(void)
@@ -1625,25 +1618,17 @@ static void snd_refresh(void)
 }
 
 /* ================= power ================= */
+/* battery and charger: MILUX_BATTERY / MILUX_CHARGER from device.conf, else the first power supply of type
+ * Battery / USB or Mains. Battery power meter: MILUX_POWER_METER, a directory holding hwmonN/power1_input
+ * (unset: none, the battery's own power_now/current_now is used) */
 static void find_power(void)
 {
-	DIR *d = opendir("/sys/class/power_supply");
-	bat_dir[0] = chg_dir[0] = 0;
-	if (d) {
-		struct dirent *e;
-		while ((e = readdir(d))) {
-			if (e->d_name[0] == '.') continue;
-			char p[PATH_MAX], t[32];
-			snprintf(p, sizeof p, "/sys/class/power_supply/%s/type", e->d_name);
-			read_line(p, t, sizeof t);
-			if (!strcmp(t, "Battery") && !bat_dir[0]) snprintf(bat_dir, sizeof bat_dir, "/sys/class/power_supply/%s", e->d_name);
-			else if ((!strcmp(t, "USB") || !strcmp(t, "Mains")) && !chg_dir[0]) snprintf(chg_dir, sizeof chg_dir, "/sys/class/power_supply/%s", e->d_name);
-		}
-		closedir(d);
-	}
+	milux_sysfs_dev("power_supply", "MILUX_BATTERY", "Battery", NULL, bat_dir, sizeof bat_dir);
+	milux_sysfs_dev("power_supply", "MILUX_CHARGER", "USB", "Mains", chg_dir, sizeof chg_dir);
 	ina_path[0] = 0;
-	const char *base = "/sys/bus/i2c/devices/1-0040/hwmon";
-	d = opendir(base);
+	char base[PATH_MAX - 64];
+	if (!milux_conf("MILUX_POWER_METER", base, sizeof base)) return;
+	DIR *d = opendir(base);
 	if (d) {
 		struct dirent *e;
 		while ((e = readdir(d))) {

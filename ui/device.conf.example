@@ -1,0 +1,57 @@
+# /etc/milux-shell/device.conf: what the MiLux shell needs to know about this device.
+#
+# Shell-sourceable KEY=value lines (no spaces around "=", quote values with blanks). The device package
+# installs this file; without it, or with a key unset, the shell auto-detects or leaves the feature out.
+# The shell scripts read it through /usr/share/milux-shell/device.sh, the C apps (milux-home, milux-settings,
+# milux-camera) through milux-device.h. An environment variable of the same name overrides the file.
+# Other file: MILUX_DEVICE_CONF=/path/to/device.conf.
+
+## Display
+# backlight in /sys/class/backlight (unset: the first one)
+#MILUX_BACKLIGHT=
+# "never start dark" floor for milux-backlight-floor.service: "THRESHOLD VALUE" in raw brightness steps
+# (unset: below 60/255 of max_brightness, set 120/255)
+#MILUX_BACKLIGHT_FLOOR=
+# sway output name of the built-in panel (unset: the first connected DSI, eDP or LVDS connector)
+#MILUX_OUTPUT=
+# sway scale written to the Sxmo profile by milux-shell-setup (unset: Sxmo's default or the device profile's)
+#MILUX_SCALE=
+
+## Input
+# sway input identifier of a touch-key array (Home, Menu, Back below the screen); unset: no navigation keys
+# (the gestures and the Sxmo menu still work). See `swaymsg -t get_inputs`.
+#MILUX_NAVKEYS_INPUT=
+
+## Power
+# battery and charger in /sys/class/power_supply (unset: the first of type Battery / of type USB or Mains)
+#MILUX_BATTERY=
+#MILUX_CHARGER=
+# directory holding hwmonN/power1_input of a battery power meter, shown in Settings > Battery (unset: none)
+#MILUX_POWER_METER=
+
+## Modem
+# 1: start the Sxmo modem, MMS and voicemail daemons; 0: never; auto (default): when ModemManager runs
+#MILUX_MODEM=auto
+
+## FM radio (unset: no FM radio integration; the radio card and FM volume keys are left out)
+# command that takes "vol 0..255" (run through sudo -n) and its state directory (hold.pid, freq, vol, rds-<kHz>)
+#MILUX_FM_CMD=
+#MILUX_FM_RUNDIR=
+
+## Cameras (milux-camera; it needs V4L2 capture nodes that deliver YUV420)
+# capture node names as in /sys/class/video4linux/videoN/name (unset: the first and second capture nodes)
+#MILUX_CAMERA_REAR=
+#MILUX_CAMERA_FRONT=
+# lens (voice coil) subdev name prefix for autofocus and the focus slider (unset: fixed focus)
+#MILUX_CAMERA_LENS=
+# rear sensor subdev name prefix, and 1 to flip it H+V (when the ISP needs the other Bayer order)
+#MILUX_CAMERA_REAR_SENSOR=
+#MILUX_CAMERA_REAR_FLIP=0
+# full still sizes "WxH" (unset: the largest size the node lists)
+#MILUX_CAMERA_REAR_MAX=
+#MILUX_CAMERA_FRONT_MAX=
+# sensor crop "left,top,width,height" for the 720p front preview (unset: no crop)
+#MILUX_CAMERA_FRONT_CROP_720P=
+# sensor mounting angles in degrees, as Android's SENSOR_ORIENTATION
+#MILUX_CAMERA_REAR_ROTATION=90
+#MILUX_CAMERA_FRONT_ROTATION=270

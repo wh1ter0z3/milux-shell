@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-home
 pkgver=0.1
-pkgrel=14
+pkgrel=15
 pkgdesc="MiLux home screen for Sxmo/sway: wallpaper, clock, widgets, app grid, quick settings"
 url="https://postmarketos.org"
 arch="all"
@@ -9,9 +9,10 @@ license="MIT"
 depends="font-dejavu rsvg-convert papirus-icon-theme"
 makedepends="wayland-dev wayland-protocols wlr-protocols stb"
 options="!check"
-source="milux-home.c quick.c osd.c milux-theme Makefile milux_home.service home.conf.example 50-milux-home.conf
-	aurora-portrait.jpg aurora-landscape.jpg aurora-light-portrait.jpg aurora-light-landscape.jpg dunes-portrait.jpg dunes-landscape.jpg
-	orbs-portrait.jpg orbs-landscape.jpg"
+source="milux-home.c quick.c osd.c milux-device.h milux-theme Makefile milux_home.service home.conf.example 50-milux-home.conf
+	wallpapers/aurora-portrait.jpg wallpapers/aurora-landscape.jpg wallpapers/aurora-light-portrait.jpg
+	wallpapers/aurora-light-landscape.jpg wallpapers/dunes-portrait.jpg wallpapers/dunes-landscape.jpg
+	wallpapers/orbs-portrait.jpg wallpapers/orbs-landscape.jpg"
 builddir="$srcdir"
 
 prepare() {
@@ -27,3 +28,22 @@ build() {
 package() {
 	make DESTDIR="$pkgdir" PREFIX=/usr install
 }
+sha512sums="
+3741d39f926cb4e0bc9aecbfc1e841f7d92ea84cbebf8d8f89e324dd4245bbce808bba5df7f43746b2cf83aa5d5bc89188b0bb72ccd3be71ce68c4684b6a6864  milux-home.c
+920a441c09ff9c3c2b930083168544b720761ed2c4bd2f2d67494e6d506bd0383639c04500f893568ae52d877bd2c3933e9410c299eaa16c3f7f954132a9ab74  quick.c
+70d9af2671e75718f92629098cbf09f5612da92223e52eedbb268bb7e3dc680faae5a34dfdcfd02c6eaf25f28004c46fcc93114f1d949e7b61adaf5118a28bfa  osd.c
+b76dcbaf9f463681cd8fc4fe9d9cc16a582b083c6cd9cd2ea86c83754fb8d21e836e11db893cd933ba1c555fdf601f3862d66859d186b3c97ec436b51c8d434e  milux-device.h
+2e76ee85f2667f91aeb861bcdf19f8003b9d98463f54ae95c92912f3e360515a7df448d059129510805ce191d4cf53f258817a54b45d764b153bc9b1263e653e  milux-theme
+68a9fc54be7324196b202f881ad6ef17080bf2c46fee7b0495d74ad265bba49d00a31f1d2cd1a05fbe2eee0b36681f35d7db580af73b4c80d2494f115d55c9bf  Makefile
+27682f9bbc66d4d7c0e9a270e8ad06a329c9de771c55f4ad8ee37c5d7e9235dc1769570b723c8aa51736285e403ca3afe816375132ee913e9314848a24de0551  milux_home.service
+2263c0c7d28936d2823cc79817407f064c37cccd7368b52c48920e5f8c07b4733dd46d2d209045bb94548ab9d5b9689ec4f1641c5afb6bf793ac1498e0bee1b5  home.conf.example
+f316780b7051c7c89bb4de5657c34f0f30c2289625c98e899121601f6b97af6b8b45a94d36361586888be9454447b8d5864a16531147c79bb03bb6fd60596274  50-milux-home.conf
+d541a4419085846ef9ad6646f1ae8cdf847407d82cfa2acaada6dacfb685f242b246fa569dbc2b98665d1e498a8c63d99c90e6b7d541256218ec742124371ee3  aurora-portrait.jpg
+060d088b28f5e5b680a72faf48f45339b83b7d2ce7c866b2734502d7f4aec8b61955c0caae88f0991b98f5f390b4cf9aeb62bc2fb7efdc14ebcc30300a257874  aurora-landscape.jpg
+106f8eea70064c61262b0763fc23296617ccf1d94e739cbfb86f46679d9dda926534dc6c05ea0fbbd5b27eb709ecee9bdff8c4c49fe1fa57a99d9e7338373836  aurora-light-portrait.jpg
+15fab36a389af9a0455b91b838438292fef613c9235e32e5569fadfceccdb1a7263bbbc61c627c968d3e8259ade1a362000427bc380430cefe1ef64231f909b5  aurora-light-landscape.jpg
+eeef7b77964d066a29866b4208650e49f26ee6a9291dd423e559a4a91fc2a7a82c5a653ce0641a11d88d6a162c9c64ec7bd3fb59f72e8f3a220d6578b44adfc8  dunes-portrait.jpg
+37c7dd8dcc99c13657d95c54e8eec7259287819ca59809798184067d5a6398c16dea0e8d814d4f640ce2c69c65a7ce347367b86cfde872dd5f112bd1182e2e5b  dunes-landscape.jpg
+3e3aaf0777260acb242098f1a330df658debed584f5dcde28573c948bf796330c5c686cf35420157564585b26e8af758867e1dd72bd9b7bf4e640266c2f484a3  orbs-portrait.jpg
+d81e08e2d688b0bd3c25b1a569275eda31824338a5141162796362d57a473cae1c01271242bf640f33753f76ce3cc00cfaaf8d859d52d5aae0c12e19324cbbfb  orbs-landscape.jpg
+"

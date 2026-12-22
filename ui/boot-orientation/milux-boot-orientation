@@ -28,5 +28,9 @@ case "$o" in
 	bottom-up) t=180 ;;
 	*) t=0 ;;
 esac
-printf '# written at boot by milux-boot-orientation (accelerometer: %s)\noutput DSI-1 transform %s\n' "${o:-unknown}" "$t" > "$out.tmp"
+# the built-in panel (MILUX_OUTPUT in /etc/milux-shell/device.conf, else the first connected DSI/eDP/LVDS
+# connector, else every output)
+. /usr/share/milux-shell/device.sh
+name=$(milux_output) || name='*'
+printf '# written at boot by milux-boot-orientation (accelerometer: %s)\noutput %s transform %s\n' "${o:-unknown}" "$name" "$t" > "$out.tmp"
 mv "$out.tmp" "$out"

@@ -1,10 +1,20 @@
 #!/bin/sh
-# milux-backlight off|on: workaround for the panel not powering off on this tablet (sway's
+# milux-backlight off|on|floor: workaround for panels that do not power off (on the Mi Pad 1, sway's
 # "output power off" fails on DSI-1). Sxmo's screenoff state disables touch, so without this the
 # screen stayed lit but dead. off saves the brightness and sets 0; on restores it.
+# floor (root, at boot: milux-backlight-floor.service): never start with the backlight (almost) off.
 # Holds $XDG_RUNTIME_DIR/milux-backlight.lock like milux-autobrightness, so an automatic brightness step can
 # never land just after "off" and light the screen again.
-bl=/sys/class/backlight/lcd-backlight
+# The backlight is MILUX_BACKLIGHT from /etc/milux-shell/device.conf, else the first one; none: nothing to do.
+. /usr/share/milux-shell/device.sh
+bl=$(milux_backlight) || exit 0
+if [ "$1" = floor ]; then
+	cur=$(cat "$bl/brightness") max=$(cat "$bl/max_brightness")
+	# shellcheck disable=SC2086
+	set -- ${MILUX_BACKLIGHT_FLOOR:-$((max * 60 / 255)) $((max * 120 / 255))}
+	[ "$cur" -lt "$1" ] && echo "$2" > "$bl/brightness"
+	exit 0
+fi
 save="${XDG_RUNTIME_DIR:-/tmp}/milux-backlight.saved"
 exec 9>>"${XDG_RUNTIME_DIR:-/tmp}/milux-backlight.lock"
 flock -w 2 9 || true

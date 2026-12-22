@@ -61,6 +61,7 @@
 #include <wayland-client.h>
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
+#include "milux-device.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_STATIC
@@ -1542,23 +1543,10 @@ static void launch_app(const app *a)
 }
 
 /* ================= battery ================= */
+/* MILUX_BATTERY from device.conf, else the first power supply of type Battery; none: no battery card */
 static void find_battery(void)
 {
-	bat_dir[0] = 0;
-	if (!access("/sys/class/power_supply/bq27520g4-0/capacity", R_OK)) { snprintf(bat_dir, sizeof bat_dir, "/sys/class/power_supply/bq27520g4-0"); return; }
-	DIR *d = opendir("/sys/class/power_supply");
-	struct dirent *e;
-	char p[PATH_MAX], b[32];
-	if (!d) return;
-	while ((e = readdir(d))) {
-		if (e->d_name[0] == '.') continue;
-		snprintf(p, sizeof p, "/sys/class/power_supply/%s/type", e->d_name);
-		if (read_small(p, b, sizeof b) > 0 && !strncmp(b, "Battery", 7)) {
-			snprintf(bat_dir, sizeof bat_dir, "/sys/class/power_supply/%s", e->d_name);
-			break;
-		}
-	}
-	closedir(d);
+	milux_sysfs_dev("power_supply", "MILUX_BATTERY", "Battery", NULL, bat_dir, sizeof bat_dir);
 }
 
 static int battery(int *charging)
@@ -1581,10 +1569,22 @@ static int sysfs_int(const char *dir, const char *f, int def)
 	return read_small(p, b, sizeof b) > 0 ? atoi(b) : def;
 }
 
+/* FM radio state directory (MILUX_FM_RUNDIR, e.g. /run/mocha-fm: hold.pid, freq, vol, rds-<kHz>);
+ * unset: the device has no FM radio integration */
+static const char *fm_rundir(void)
+{
+	static char d[128];
+	static int done;
+	if (!done) { milux_conf("MILUX_FM_RUNDIR", d, sizeof d); done = 1; }
+	return d;
+}
+
 static int fm_running(void)
 {
-	char b[32], p[64];
-	if (read_small("/run/mocha-fm/hold.pid", b, sizeof b) <= 0 || atoi(b) <= 0) return 0;
+	char b[32], p[PATH_MAX];
+	if (!fm_rundir()[0]) return 0;
+	snprintf(p, sizeof p, "%s/hold.pid", fm_rundir());
+	if (read_small(p, b, sizeof b) <= 0 || atoi(b) <= 0) return 0;
 	snprintf(p, sizeof p, "/proc/%d", atoi(b));
 	return access(p, F_OK) == 0;
 }
@@ -1632,6 +1632,8 @@ static float scroll, vel;
 static int pressed = -1, dock_pressed = -1, radio_pressed, flash = -1;
 static long long flash_until;
 
+static app *find_app(const char *id);
+
 static int cal_height(void) { return 40 * S + 20 * S + 6 * 24 * S + 10 * S; }
 
 static void layout(void)
@@ -1654,6 +1656,7 @@ static void layout(void)
 		L.bat = (rect){ cx, 20 * S, cw, 92 * S };
 		L.radio = (rect){ cx, 20 * S + 92 * S + 12 * S, cw, 92 * S };
 	}
+	if (!find_app("mocha-radio.desktop")) L.radio = (rect){ 0, 0, 0, 0 };   /* FM radio card only with the radio app */
 	L.dock = (rect){ 0, H - dockh, W, dockh };
 	L.gx = L.pane.x + (L.land ? 4 * S : 16 * S);
 	L.gw = L.pane.x + L.pane.w - (L.land ? 24 * S : 16 * S) - L.gx;
@@ -1782,12 +1785,15 @@ static void draw_battery_card(rect r)
  * one mocha-radio saved */
 static void draw_radio_card(rect r)
 {
+	if (!r.w) return;   /* no FM radio app on this device */
 	char f[32] = "", st[96] = "", b[512], line[64];
 	int on = fm_running();
-	if (on && read_small("/run/mocha-fm/freq", f, sizeof f) > 0) {
+	char fp[PATH_MAX];
+	snprintf(fp, sizeof fp, "%s/freq", fm_rundir());
+	if (on && read_small(fp, f, sizeof f) > 0) {
 		trim(f);
-		char p[64];
-		snprintf(p, sizeof p, "/run/mocha-fm/rds-%d", (int)(atof(f) * 1000 + 0.5));
+		char p[PATH_MAX];
+		snprintf(p, sizeof p, "%s/rds-%d", fm_rundir(), (int)(atof(f) * 1000 + 0.5));
 		if (read_small(p, b, sizeof b) > 0)
 			for (char *l = strtok(b, "\n"); l; l = strtok(NULL, "\n")) if (!strncmp(l, "PS=", 3)) { snprintf(line, sizeof line, "%s", l + 3); trim(line); if (*line) snprintf(st, sizeof st, "Playing · %s", line); }
 		if (!st[0]) snprintf(st, sizeof st, "Playing");

@@ -115,8 +115,10 @@ if [ ! -e "$XDG_CACHE_HOME"/sxmo/sxmo.nogesture ]; then
 	superctl start sxmo_hook_lisgd
 fi
 
-# mocha: no modem on the Mi Pad; only when ModemManager actually runs
-if systemctl -q is-active ModemManager 2>/dev/null; then
+# MiLux: modem daemons only on devices with a modem (MILUX_MODEM in /etc/milux-shell/device.conf; default:
+# when ModemManager actually runs). The Mi Pad 1 has none.
+. /usr/share/milux-shell/device.sh
+if milux_has_modem; then
 	# Turn on the dbus-monitors for modem-related tasks
 	superctl start sxmo_modemmonitor
 
@@ -150,13 +152,13 @@ superctl start sxmo_notificationmonitor
 #mpv --quiet --no-video ~/welcome.ogg &
 
 # mmsd and vvmd
-if systemctl -q is-active ModemManager 2>/dev/null && command -v mmsdtng > /dev/null; then
+if milux_has_modem && command -v mmsdtng > /dev/null; then
 	if [ -f "${SXMO_MMS_BASE_DIR:-"$HOME"/.mms/modemmanager}/mms" ]; then
 		superctl start mmsd-tng
 	fi
 fi
 
-if systemctl -q is-active ModemManager 2>/dev/null && command -v vvmd > /dev/null; then
+if milux_has_modem && command -v vvmd > /dev/null; then
 	if [ -f "${SXMO_VVM_BASE_DIR:-"$HOME"/.vvm/modemmanager}/vvm" ]; then
 		superctl start vvmd
 	fi

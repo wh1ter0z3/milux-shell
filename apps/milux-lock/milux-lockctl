@@ -137,10 +137,10 @@ install-hooks)
 		else
 			awk '{ print } END { print "\n# MiLux PIN lock: ask the PIN once the screen has been off for the grace period"; print "milux-lockctl screenoff" }' "$src" > "$dst.tmp"
 		fi
-		# MiLux display: wlopm can't power DSI-1 here (wvkbd holds the output-power object), so the hooks power the
-		# panel through sway (milux-display) and darken the backlight (milux-backlight)
-		sed -i -e 's|^sxmo_wm.sh display off$|~/.local/bin/milux-display off\n~/.local/bin/milux-backlight off|' \
-			-e 's|^sxmo_wm.sh display on$|~/.local/bin/milux-backlight on\n~/.local/bin/milux-display on|' "$dst.tmp"
+		# MiLux display: where wlopm can't power the panel (Mi Pad 1: wvkbd holds the output-power object) the hooks
+		# power it through sway (milux-display, when installed) and darken the backlight (milux-backlight)
+		sed -i -e 's|^sxmo_wm.sh display off$|if [ -x ~/.local/bin/milux-display ]; then ~/.local/bin/milux-display off; else sxmo_wm.sh display off; fi\n~/.local/bin/milux-backlight off|' \
+			-e 's|^sxmo_wm.sh display on$|~/.local/bin/milux-backlight on\nif [ -x ~/.local/bin/milux-display ]; then ~/.local/bin/milux-display on; else sxmo_wm.sh display on; fi|' "$dst.tmp"
 		chmod 755 "$dst.tmp" && mv "$dst.tmp" "$dst"
 		echo "wrote $dst"
 	done

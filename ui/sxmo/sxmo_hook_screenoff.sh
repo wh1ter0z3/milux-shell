@@ -31,8 +31,10 @@ case "$SXMO_WM" in
 		;;
 esac
 
-~/.local/bin/milux-display off # mocha: wlopm fails, wvkbd holds the output-power object
-~/.local/bin/milux-backlight off # mocha: the panel doesn't power off, so at least make it dark
+# MiLux: milux-display powers the panel through sway IPC (on the Mi Pad 1 wlopm fails, wvkbd holds the
+# output-power object); without it, Sxmo's own way
+if [ -x ~/.local/bin/milux-display ]; then ~/.local/bin/milux-display off; else sxmo_wm.sh display off; fi
+~/.local/bin/milux-backlight off # MiLux: a panel that doesn't power off is at least dark
 sxmo_wm.sh inputevent touchscreen off
 if [ ! -e "$XDG_CACHE_HOME"/sxmo/sxmo.nosuspend ]; then
 	sxmo_jobs.sh start periodic_blink \

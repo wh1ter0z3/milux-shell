@@ -1,11 +1,12 @@
 [Unit]
 Description=MiLux: never start with the backlight off
-After=systemd-backlight@backlight:lcd-backlight.service
+# after the restored brightness (systemd-backlight@ runs before sysinit.target); a device package may add
+# a drop-in ordering it after its own backlight's systemd-backlight@ unit
 Before=greetd.service tinydm.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'b=/sys/class/backlight/lcd-backlight/brightness; [ "$(cat $b)" -lt 60 ] && echo 120 > $b || true'
+ExecStart=/usr/libexec/milux-shell/milux-backlight floor
 
 [Install]
 WantedBy=multi-user.target

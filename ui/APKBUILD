@@ -1,0 +1,117 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+pkgname=milux-shell
+pkgver=0.1
+pkgrel=0
+pkgdesc="MiLux shell: a Sxmo (sway) user interface layer for mainline-kernel phones and tablets"
+url="https://postmarketos.org"
+arch="noarch"
+# The Sxmo-derived hooks (sxmo/sxmo_hook_*.sh) are AGPL-3.0-only (their SPDX headers). The other scripts in
+# this package carry no licence header yet: see LICENSES.md in the repository root (open question).
+license="AGPL-3.0-only AND LicenseRef-MiLux-TBD"
+depends="sxmo-utils sway jq flock python3 iio-sensor-proxy wtype"
+options="!check"
+source="
+	milux-device.sh
+	device.conf.example
+	milux-shell-setup
+	90-milux-shell.preset
+	boot-orientation/milux-boot-orientation
+	boot-orientation/milux-boot-orientation.service
+	geoclue/90-milux.conf
+	sxmo/appshook.py
+	sxmo/kbswipe.py
+	sxmo/keyboard.args
+	sxmo/milux-backlight
+	sxmo/milux-backlight-floor.service
+	sxmo/milux-devmode
+	sxmo/milux-kbd
+	sxmo/milux-powermenu
+	sxmo/milux_soundmonitor.service
+	sxmo/milux_soundmonitor.sh
+	sxmo/mocha_back.sh
+	sxmo/mocha_home.sh
+	sxmo/mocha_left.sh
+	sxmo/mocha_recents.sh
+	sxmo/mocha-touchbar
+	sxmo/mocha_vol.sh
+	sxmo/navkeys.sway
+	sxmo/rotpause.py
+	sxmo/sxmo_hook_inputhandler.sh
+	sxmo/sxmo_hook_rotate.sh
+	sxmo/sxmo_hook_screenoff.sh
+	sxmo/sxmo_hook_start.sh
+	sxmo/sxmo_hook_statusbar.sh
+	sxmo/sxmo_hook_unlock.sh
+	sxmo/sxmo_rotate.sh
+	sxmo/sxmo_wm.sh
+	sxmo/touchbar.sway
+	sxmo/volhook.py
+	sxmo/volhook2.py
+	sxmo/volpath.py
+	"
+builddir="$srcdir"
+
+package() {
+	local f
+	install -Dm644 milux-device.sh "$pkgdir"/usr/share/milux-shell/device.sh
+	install -Dm644 device.conf.example -t "$pkgdir"/usr/share/milux-shell/
+	install -Dm755 milux-shell-setup -t "$pkgdir"/usr/bin/
+	# helper scripts; milux-shell-setup links them into ~/.local/bin
+	for f in mocha_back.sh mocha_home.sh mocha_left.sh mocha_recents.sh mocha_vol.sh milux-kbd \
+		milux_soundmonitor.sh milux-backlight milux-devmode milux-powermenu mocha-touchbar \
+		milux-boot-orientation; do
+		install -Dm755 "$f" -t "$pkgdir"/usr/libexec/milux-shell/
+	done
+	# hooks, sway snippets and patch scripts; milux-shell-setup copies them into the user's Sxmo config
+	for f in sxmo_hook_inputhandler.sh sxmo_hook_rotate.sh sxmo_hook_screenoff.sh sxmo_hook_start.sh \
+		sxmo_hook_statusbar.sh sxmo_hook_unlock.sh sxmo_rotate.sh sxmo_wm.sh; do
+		install -Dm755 "$f" -t "$pkgdir"/usr/share/milux-shell/sxmo/
+	done
+	for f in navkeys.sway touchbar.sway keyboard.args milux_soundmonitor.service appshook.py kbswipe.py \
+		rotpause.py volhook.py volhook2.py volpath.py; do
+		install -Dm644 "$f" -t "$pkgdir"/usr/share/milux-shell/sxmo/
+	done
+	install -Dm644 milux-boot-orientation.service milux-backlight-floor.service \
+		-t "$pkgdir"/usr/lib/systemd/system/
+	install -Dm644 90-milux-shell.preset -t "$pkgdir"/usr/lib/systemd/system-preset/
+	install -Dm644 90-milux.conf -t "$pkgdir"/etc/geoclue/conf.d/
+}
+sha512sums="
+6b638aacb910f555f715dd739b751a9bfa006f42c8cb65bf3b56503818bfc480dfb32f30d04a413cc59e879d6dadc147752a70906b1f1e2ec61acb5f2190ea69  milux-device.sh
+ee6cb158c31687bc530eedaf22c926fce044f77c590a922cdabeee60408960ae6f0c22ec34c68df5867e8d974806ab462f4e24588fcf7288dde53bc3ff309203  device.conf.example
+b7c311fb6fd70da09354173d859878a2bbf80f6ab9c0b691247d43650d75bf9a46d25a235fa07e5e56c471df7838529383aff18162b82405ade1b746977c871c  milux-shell-setup
+d0d3173ffcbf688c59570d23c001d57471eb9a09f2d8d789a25c48ecd63c63c87b863bc2f3b12ed01575bef6cbc282b44c4bd8f770eefdf183668b5ec82e606a  90-milux-shell.preset
+161a2eb2e971ada7f0695e041517d8477c1bba5798fd74a2914e9f6535172b35c86f142eb29d9f274d72d9da755c928300009e694dba106ecc0930f24e370d83  milux-boot-orientation
+6bf51b626fe8be7bd616456337580c5251477a4db94de273e3fdedee4c98ae8ab655c5b04f2cd80a0591e542b5d400028816606b8bf549ea3b3262a20138e2fc  milux-boot-orientation.service
+5724ad673acb98073bd8f568e877b9592a6f8a74d6728af0a354b4c3c6fc05aaf9015b832951e3322cb5c840dcf619bfdb432974023773e9622a33440ace852e  90-milux.conf
+a191422b5ae18d2c0df9aa714662e3b76779402971b35da96a7de1953180c1e0a69d3e9ea17e6dba9ae9d800d5d0f7997ddea28ae6cf3b7a0512efc3f51d1e78  appshook.py
+2b6c62ffadc09645ef6d82d7fd31e94d84c637e72e90e8d4646b0ba2ad97b0ff27865213557b88f3bf8aa02eba6171c49825223f499bc63b52580df42f634ebf  kbswipe.py
+4ccb99c8d1ce950e3d099d765bf80b6b1b287a0d87f384aadb1a77c5abde99df7b084a34b3e4d1e7fbd91b758e57ccfc78d07802106700562925d40e5b2b1060  keyboard.args
+a298c83a58f248a0cf93e99a7b14e6d42139049c2832bd2e91811c89026169599ec1d6b88de15d3e5e093e06acbea89588db17c3fb7f4267c8ed0b690684cd56  milux-backlight
+a424f5079a231dbad27f19d33892481aa373bd1cf2a659291709a42f33a4cd8e40dc29a3489a28655590217b9d8af8cd44f9b879db046c610c6e6d8cd4b9ec9a  milux-backlight-floor.service
+c583776bb81ef0ab50f7510f6ffb3659949206858907af30b287b5db6ac13f2b66a8e7ebd2cf261ca6760e7e0f35930d6f1c941b0980c380b02771ac642f81e4  milux-devmode
+54cbffd96274fdd373dc420e211118d49919112d6d950fd6d6bd3dbd6f88007f4f5ba586e0a0519bcbe5b64a9f69bae23d9ca8dfcd706b54fb212635fe4a99c8  milux-kbd
+13139130e9f006d2a901c592960760c4f9abd5bc25d0915e91f38a926f2972df0329bf5e69fc390715ea59fca56596f0d6086a67f3b97f451eed9d4ddfef4667  milux-powermenu
+50193e434108f544656f8a7dbcd64cd00702384c30b0a2b414182b020a716672df9b772d4a4d108385536c935091da91f7734354b56c9b6307bbdee262c6b3d4  milux_soundmonitor.service
+e97a0bbf2a18b18d3d063a8aebfad76a104584439696845f61270aa5ebbfcefe647e0e63dc00f468b3b1590a2f061e7d49e5fda641a93914b40210dcea06903d  milux_soundmonitor.sh
+b1dbc030abffd500d9cdd04d3a4e8a0fd7083079cdbd3e0617bceecb50c2a3f5ece98594d2a52dde2e7c0fd72eab737bc76aca0342903404bc0f36e00c32b7fc  mocha_back.sh
+405b7394aadd7f6d5997bdb5d2558f6db5dd3633d12e95195d0be383c44c2c3a0db88dfb0a6b35c52efc0998a9beb68adc91b4632f6554b089ba83afc45eaae4  mocha_home.sh
+d66dd371155c07885c45633049c12165362194bdd4b12da3ee72b1618bdef8357d076bf5567a4fc283e4e5f7f64562c88ded543212b67a6cf555d5154854fb21  mocha_left.sh
+7c8048315794547c6d8132940f88c4aaf5c199e445defbf75c5edc97987759f4ae115f95160ba7eb73cf218017ad18637698e9a845135c24509b98fccf8b7002  mocha_recents.sh
+3031b7879fb2fe405efb6e3cd82d812d62f60e9f8ec53279bbea9fbf652f644070b1f273688c060586c5034a3c1597d329543b9567f6b316132a1e390c51e1b1  mocha-touchbar
+918cc5113bc1f46494276bb8e2f9c38ce674888bcd2b82a1d7a449af85eb30dce71ce963a0ee0f4587c8cf859ceea89c7993977fa39ad585fbf4530d72ae16e5  mocha_vol.sh
+e5e8b61d2de3b32d6df0c8e4fcd11a2051fbc354f74d2b40f497bc046e4e4e831db874995f237767539a2f9d179e112ac4abcafc3ef618c858d2c737f86386bd  navkeys.sway
+97a3fab606f03ee1705c5f2753482f287f3cbfb59aea8df5cda595432628e6ec5be6c45bfb93556b5f6fb6d14a1d2cb28a84e6cbcde3ba7c4753ff8691829eba  rotpause.py
+10935d76eb12704c8de9df3e384c8b62f5f2f952b8933f46b7af73cf63ab26a86b77c00228ace304b894aac071a7a841fbd58341a84df57fb31736d78cce9c4b  sxmo_hook_inputhandler.sh
+bb6cb482f7e41c51901fa855cf83b15115c02e9a37f320ab93a004ba2600bef0de3e55325a8158a155e366a431ce022abbff7b550ebe74fae88398ebd0f403ec  sxmo_hook_rotate.sh
+aabc495fcfb14e2084c72f08b9fdd29e3b62c77f96cb3bb64f4810c38c41340389297d8daea2dfba0dfc0a77681ae8241440f5b9f7d4d96445bd6a2100b5342a  sxmo_hook_screenoff.sh
+662fd73e7eb7f5e3873fd7119f41af71c9048b79cb255c000ac5815cba10dcfb5bc70913e9d6e2a9b8d7fdef6d56228495c9588ff2c22b71f3dde5171c80217e  sxmo_hook_start.sh
+efb37208cb237d4071f54e97a6212bf7bb4f109f5f3c703c9228f7df7c9764c7c6ce5867c8f76e9c0a182912f9631556331031a64e079fd08736094d235d04cf  sxmo_hook_statusbar.sh
+808c35c1b1a61cd84fe36eda822403ad594118f787ac10fc1e9e5b3186190a9e45cba0be9fe6b05b44c5911e1510c4d97adaa8360bd14b03c9b7b8abd1e53352  sxmo_hook_unlock.sh
+bf554308a2d304f5f2ed5767652adbfc03d2c09a3446e758c3a76516afa8cc892ec05e80307b18a6855795c84d701dbe7b5e08f52052e9e5d13d0dfb0c1df038  sxmo_rotate.sh
+8ab51895b9daade7090d2afb38b1b63ada4958dea97ed3c96491ee926e7af6f62e2bab4c5d6977a0a07871518f12e3f0d500a557f82fd7b963f11f16347a995c  sxmo_wm.sh
+ba9dafeac4e4bfa4f481ea0e84195b0f2d29c24c85fb97bc0e97a0545770bea1f2d304f0fea4c8124281d81d90a67c379bb49806b41237d357404efc97ba643f  touchbar.sway
+b36cfdafdb138e181c11faf8dc77151f47b24ccd463293007934369f8f650308b0d3e5ba25e308fc1b91ea2c9091d1dff1fbeaa78974c2f73d14e0f64f31154b  volhook.py
+4375b0bd2a074133e854e7e52d1fb0481a5681397303ff468851913ab70c0870e075cc9f7583f6292dc79c171a522429ceb7fe3137cb341adb0e9a90a22b8cb1  volhook2.py
+5bcb3aa61d60725438aa3423a4c1934eb6d4513850a60e7a839e3a0b65b7145deeb1f04a7d202700270aee1b977be4dbf8f8bcdd9ca5d84e20a50a357943e8f1  volpath.py
+"

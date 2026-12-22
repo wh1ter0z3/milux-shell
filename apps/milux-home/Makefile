@@ -26,7 +26,7 @@ viewporter-client-protocol.h:
 viewporter-protocol.c:
 	$(WL_SCANNER) private-code $(VP) $@
 
-milux-home: milux-home.c quick.c osd.c $(GEN)
+milux-home: milux-home.c quick.c osd.c milux-device.h $(GEN)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -I. -o $@ milux-home.c wlr-layer-shell-unstable-v1-protocol.c xdg-shell-protocol.c \
 		viewporter-protocol.c $(LDFLAGS) $(LIBS)
 

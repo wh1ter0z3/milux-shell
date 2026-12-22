@@ -1,4 +1,5 @@
-/* milux-camera: fast native Wayland camera app for Xiaomi Mi Pad 1 (mocha).
+/* milux-camera: fast native Wayland camera app for V4L2 cameras that deliver YUV420
+ * (a hardware ISP); written on the Xiaomi Mi Pad 1 (mocha).
  *
  * Pure C + wayland-client (double-buffered wl_shm + xdg-shell + stb_truetype),
  * no GTK/SDL/Python, matching apps/mocha-radio for instant launch and low RSS.
@@ -7,8 +8,20 @@
  *   - Zero memcpy per frame (blits directly from V4L2 MMAP buffer)
  *   - Precomputed sx_lut/sy_lut (no per-pixel 64-bit divisions)
  *   - Zoom (1x..4x), rear 180-deg correction, and front selfie mirror baked into LUTs
- *   - Rear IMX179 sets hflip=1+vflip=1 so the sensor emits BGGR matching ISP-B
- *     (eliminates swapped R/B channels), then rotates 180 deg upright in the LUT.
+ *   - Optionally (MILUX_CAMERA_REAR_FLIP=1) the rear sensor gets hflip=1+vflip=1 so it emits the Bayer order
+ *     the ISP expects (on mocha: IMX179 RGGB -> BGGR for ISP-B), then rotates 180 deg upright in the LUT.
+ *
+ * Device specifics come from /etc/milux-shell/device.conf (or the environment), see milux-device.h:
+ *   MILUX_CAMERA_REAR, MILUX_CAMERA_FRONT    V4L2 capture node names (/sys/class/video4linux/X/name);
+ *                                            unset: the first and second capture nodes
+ *   MILUX_CAMERA_REAR_SENSOR                 sensor subdev name prefix (for MILUX_CAMERA_REAR_FLIP)
+ *   MILUX_CAMERA_REAR_FLIP=1                 flip the rear sensor H+V (default 0)
+ *   MILUX_CAMERA_LENS                        lens (VCM) subdev name prefix; unset: no autofocus
+ *   MILUX_CAMERA_REAR_MAX, _FRONT_MAX        full still size "WxH"; unset: the largest size the node lists
+ *   MILUX_CAMERA_FRONT_CROP_720P             "left,top,width,height" sensor crop for the 720p front preview
+ *                                            (unset: no crop selection at all)
+ *   MILUX_CAMERA_REAR_ROTATION, _FRONT_ROTATION   sensor mounting, degrees (default 90 and 270, like most
+ *                                            portrait phones and tablets)
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -34,6 +47,7 @@
 #include "xdg-shell-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
+#include "milux-device.h"
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #define STBTT_STATIC
@@ -42,6 +56,7 @@
 #define MAX_BUFS 4
 #define PREVIEW_W 1280
 #define PREVIEW_H 720
+/* fallback full still sizes when neither device.conf nor the driver tell (mocha's IMX179 / OV5693) */
 #define REAR_MAX_W 3280
 #define REAR_MAX_H 2464
 #define FRONT_MAX_W 2592
@@ -57,6 +72,10 @@ struct vbuf {
 };
 
 static char dev_rear[64], dev_front[64], dev_vcm[64], dev_imx[64];
+/* device.conf: sensor mounting (degrees), rear flip, full still sizes, front 720p crop */
+static int rot_rear = 90, rot_front = 270, rear_flip;
+static uint32_t max_w[2], max_h[2];
+static int front_crop720[4], have_front_crop;
 static int cur_cam = CAM_REAR;
 static int max_res_still = 0; /* 0 = 720p fast, 1 = 5MP/8MP */
 static int video_mode = 0;    /* 0 = PHOTO, 1 = VIDEO */
@@ -205,12 +224,58 @@ static void show_toast(const char *msg, uint64_t ms)
 }
 
 /* ---------- sysfs V4L2 discovery ---------- */
+static int is_capture_node(const char *dev)
+{
+	int fd = open(dev, O_RDWR | O_NONBLOCK);
+	if (fd < 0) return 0;
+	struct v4l2_capability cap = { 0 };
+	int ok = ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0;
+	close(fd);
+	uint32_t c = ok && (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
+	return ok && (c & V4L2_CAP_VIDEO_CAPTURE) && !(c & V4L2_CAP_VIDEO_M2M);
+}
+
+/* largest discrete YUV420 size the node lists, 0 if none */
+static void node_max_size(const char *dev, uint32_t *w, uint32_t *h)
+{
+	*w = *h = 0;
+	int fd = open(dev, O_RDWR | O_NONBLOCK);
+	if (fd < 0) return;
+	struct v4l2_frmsizeenum fs = { .pixel_format = V4L2_PIX_FMT_YUV420 };
+	for (fs.index = 0; ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &fs) == 0; fs.index++) {
+		if (fs.type == V4L2_FRMSIZE_TYPE_DISCRETE) {
+			if (fs.discrete.width * fs.discrete.height > *w * *h) { *w = fs.discrete.width; *h = fs.discrete.height; }
+		} else { *w = fs.stepwise.max_width; *h = fs.stepwise.max_height; break; }
+	}
+	close(fd);
+}
+
+static void load_device_conf(void)
+{
+	char b[64];
+	rot_rear = ((milux_conf_int("MILUX_CAMERA_REAR_ROTATION", 90) % 360) + 360) % 360;
+	rot_front = ((milux_conf_int("MILUX_CAMERA_FRONT_ROTATION", 270) % 360) + 360) % 360;
+	rear_flip = milux_conf_int("MILUX_CAMERA_REAR_FLIP", 0) != 0;
+	const char *mk[2] = { "MILUX_CAMERA_REAR_MAX", "MILUX_CAMERA_FRONT_MAX" };
+	for (int i = 0; i < 2; i++)
+		if (!milux_conf(mk[i], b, sizeof b) || sscanf(b, "%ux%u", &max_w[i], &max_h[i]) != 2) max_w[i] = max_h[i] = 0;
+	have_front_crop = milux_conf("MILUX_CAMERA_FRONT_CROP_720P", b, sizeof b) &&
+		sscanf(b, "%d,%d,%d,%d", &front_crop720[0], &front_crop720[1], &front_crop720[2], &front_crop720[3]) == 4;
+}
+
 static void discover_devices(void)
 {
+	char want_rear[128], want_front[128], want_lens[64], want_sensor[64];
 	dev_rear[0] = dev_front[0] = dev_vcm[0] = dev_imx[0] = 0;
+	load_device_conf();
+	milux_conf("MILUX_CAMERA_REAR", want_rear, sizeof want_rear);
+	milux_conf("MILUX_CAMERA_FRONT", want_front, sizeof want_front);
+	milux_conf("MILUX_CAMERA_LENS", want_lens, sizeof want_lens);
+	milux_conf("MILUX_CAMERA_REAR_SENSOR", want_sensor, sizeof want_sensor);
 	DIR *d = opendir("/sys/class/video4linux");
 	if (!d) return;
 	struct dirent *e;
+	int first = 1 << 30, second = 1 << 30;   /* the two lowest capture video nodes, for the generic fallback */
 	while ((e = readdir(d))) {
 		if (e->d_name[0] == '.') continue;
 		char p[160], name[128] = "";
@@ -222,23 +287,42 @@ static void discover_devices(void)
 			while (l && (name[l - 1] == '\n' || name[l - 1] == '\r')) name[--l] = 0;
 		}
 		fclose(f);
-		if (!strcmp(name, "54080000.vi-output-0"))
+		if (want_rear[0] && !strcmp(name, want_rear))
 			snprintf(dev_rear, sizeof(dev_rear), "/dev/%s", e->d_name);
-		else if (!strcmp(name, "54080000.vi-output-1"))
+		else if (want_front[0] && !strcmp(name, want_front))
 			snprintf(dev_front, sizeof(dev_front), "/dev/%s", e->d_name);
-		else if (!strncmp(name, "ad5823", 6))
+		else if (want_lens[0] && !strncmp(name, want_lens, strlen(want_lens)))
 			snprintf(dev_vcm, sizeof(dev_vcm), "/dev/%s", e->d_name);
-		else if (!strncmp(name, "imx179", 6))
+		else if (want_sensor[0] && !strncmp(name, want_sensor, strlen(want_sensor)))
 			snprintf(dev_imx, sizeof(dev_imx), "/dev/%s", e->d_name);
+		else if (!want_rear[0] && !strncmp(e->d_name, "video", 5)) {
+			char dev[64];
+			int n = atoi(e->d_name + 5);
+			snprintf(dev, sizeof dev, "/dev/%s", e->d_name);
+			if (n < second && is_capture_node(dev)) {
+				if (n < first) { second = first; first = n; }
+				else second = n;
+			}
+		}
 	}
 	closedir(d);
+	if (!want_rear[0] && first < (1 << 30)) snprintf(dev_rear, sizeof(dev_rear), "/dev/video%d", first);
+	if (!want_front[0] && !want_rear[0] && second < (1 << 30)) snprintf(dev_front, sizeof(dev_front), "/dev/video%d", second);
+	const char *devs[2] = { dev_rear, dev_front };
+	uint32_t dw[2] = { REAR_MAX_W, FRONT_MAX_W }, dh[2] = { REAR_MAX_H, FRONT_MAX_H };
+	for (int i = 0; i < 2; i++) {
+		if (max_w[i]) continue;
+		if (devs[i][0]) node_max_size(devs[i], &max_w[i], &max_h[i]);
+		if (!max_w[i]) { max_w[i] = dw[i]; max_h[i] = dh[i]; }
+	}
 }
 
-/* Flip IMX179 H+V (180 deg) so its native RGGB array outputs true BGGR to ISP-B */
+/* Flip the rear sensor H+V (180 deg) when device.conf asks for it (mocha: so the IMX179's native RGGB array
+ * outputs true BGGR to ISP-B) */
 static void set_imx179_bggr(int enable)
 {
 	rear_bggr_flipped = 0;
-	if (!dev_imx[0]) return;
+	if (!dev_imx[0] || !rear_flip) return;
 	int fd = open(dev_imx, O_RDWR);
 	if (fd < 0) return;
 	struct v4l2_control c1 = { .id = V4L2_CID_HFLIP, .value = enable ? 1 : 0 };
@@ -320,17 +404,17 @@ static int cam_start(int cam, uint32_t req_w, uint32_t req_h)
 		return -1;
 	}
 
-	if (cam == CAM_FRONT) {
+	if (cam == CAM_FRONT && have_front_crop) {
 		struct v4l2_selection sel = {
 			.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
 			.target = V4L2_SEL_TGT_CROP,
 		};
 		if (req_w == 1280 && req_h == 720) {
-			sel.r.left = 32; sel.r.top = 258;
-			sel.r.width = 2560; sel.r.height = 1440;
+			sel.r.left = front_crop720[0]; sel.r.top = front_crop720[1];
+			sel.r.width = front_crop720[2]; sel.r.height = front_crop720[3];
 		} else {
 			sel.r.left = 0; sel.r.top = 0;
-			sel.r.width = FRONT_MAX_W; sel.r.height = FRONT_MAX_H;
+			sel.r.width = max_w[CAM_FRONT]; sel.r.height = max_h[CAM_FRONT];
 		}
 		xioctl(vfd, VIDIOC_S_SELECTION, &sel);
 	}
@@ -832,8 +916,8 @@ static void save_i420_to_jpeg(const uint8_t *data, size_t len, uint32_t w, uint3
 
 static void capture_photo_maxres(void)
 {
-	uint32_t rw = (cur_cam == CAM_FRONT) ? FRONT_MAX_W : REAR_MAX_W;
-	uint32_t rh = (cur_cam == CAM_FRONT) ? FRONT_MAX_H : REAR_MAX_H;
+	uint32_t rw = max_w[cur_cam];
+	uint32_t rh = max_h[cur_cam];
 	int saved_cam = cur_cam;
 	if (cam_start(saved_cam, rw, rh) == 0) {
 		struct pollfd pfd = { .fd = vfd, .events = POLLIN };
@@ -1059,15 +1143,17 @@ static int preview_rot(void)
 	 * 90 degree turn counter-clockwise, i.e. 270 clockwise); the rear and
 	 * the saved files turn the other way (no mirror).
 	 */
+	/* the mounting angles come from device.conf (mocha: rear 90, front 270) */
 	if (cur_cam == CAM_FRONT)
-		return (270 - disp_rot + 360) % 360;
-	return (disp_rot + 90) % 360;
+		return (rot_front - disp_rot + 360) % 360;
+	return (disp_rot + rot_rear) % 360;
 }
 
 /* ffmpeg filter that turns a saved (unmirrored) frame upright, or "" */
 static const char *save_rot_filter(void)
 {
-	switch ((disp_rot + 90) % 360) {
+	/* unmirrored: the front turns like a rear camera mounted at 360 - its angle */
+	switch ((disp_rot + (cur_cam == CAM_FRONT ? 360 - rot_front : rot_rear)) % 360) {
 	case 90: return "transpose=1";
 	case 180: return "hflip,vflip";
 	case 270: return "transpose=2";

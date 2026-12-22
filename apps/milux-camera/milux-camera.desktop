@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Camera
-Comment=Fast native camera for Mi Pad 1 (Tegra124 ISP)
+Comment=Fast native V4L2 camera
 Exec=milux-camera
 Icon=camera-photo
 Terminal=false

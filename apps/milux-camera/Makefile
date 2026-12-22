@@ -26,7 +26,7 @@ viewporter-protocol.c:
 PROTO_H := xdg-shell-client-protocol.h linux-dmabuf-v1-client-protocol.h viewporter-client-protocol.h
 PROTO_C := xdg-shell-protocol.c linux-dmabuf-v1-protocol.c viewporter-protocol.c
 
-milux-camera: milux-camera.c $(PROTO_H) $(PROTO_C)
+milux-camera: milux-camera.c milux-device.h $(PROTO_H) $(PROTO_C)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -I. -o $@ milux-camera.c $(PROTO_C) $(LDFLAGS) $(LIBS)
 
 install: milux-camera

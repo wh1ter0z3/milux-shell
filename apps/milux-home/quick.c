@@ -145,7 +145,8 @@ static void q_set_volume(void)
 	if (qj[QK_SETV].fd >= 0 || Q.set_v_want == Q.set_v_sent) return;
 	char c[256];
 	int v = Q.set_v_want;
-	if (Q.fm) snprintf(c, sizeof c, "sudo -n mocha-fm vol %d >/dev/null", v * 255 / 100);
+	char fmc[64];
+	if (Q.fm && milux_conf("MILUX_FM_CMD", fmc, sizeof fmc)) snprintf(c, sizeof c, "sudo -n %s vol %d >/dev/null", fmc, v * 255 / 100);
 	else snprintf(c, sizeof c, "pactl set-sink-volume @DEFAULT_SINK@ %d%%%s", v, Q.muted ? "; pactl set-sink-mute @DEFAULT_SINK@ 0" : "");
 	Q.muted = 0;
 	Q.set_v_sent = v;
@@ -153,15 +154,13 @@ static void q_set_volume(void)
 }
 
 /* ---------- state ---------- */
+/* MILUX_BACKLIGHT from device.conf, else the first backlight */
 static void q_find_backlight(void)
 {
-	DIR *d = opendir("/sys/class/backlight");
-	struct dirent *e;
+	char d[PATH_MAX];
 	Q.bl_name[0] = 0;
-	if (!d) return;
-	while ((e = readdir(d)))
-		if (e->d_name[0] != '.') { snprintf(Q.bl_name, sizeof Q.bl_name, "%s", e->d_name); break; }
-	closedir(d);
+	if (milux_sysfs_dev("backlight", "MILUX_BACKLIGHT", NULL, NULL, d, sizeof d))
+		snprintf(Q.bl_name, sizeof Q.bl_name, "%s", strrchr(d, '/') + 1);
 }
 
 static int rfkill_on(const char *type)        /* 1 on, 0 soft/hard blocked, -1 no such radio */
@@ -204,7 +203,8 @@ static void q_read_state(void)
 	Q.fm = Q.fm_playing = fm_running();
 	if (Q.fm) {
 		char b[32];
-		Q.vol = read_small("/run/mocha-fm/vol", b, sizeof b) > 0 ? atoi(b) * 100 / 255 : 100;
+		snprintf(p, sizeof p, "%s/vol", fm_rundir());
+		Q.vol = read_small(p, b, sizeof b) > 0 ? atoi(b) * 100 / 255 : 100;
 		Q.vol_known = 1;
 		Q.muted = 0;
 	} else {

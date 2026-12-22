@@ -6,7 +6,7 @@ Before=tinydm.service greetd.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/milux-boot-orientation
+ExecStart=/usr/libexec/milux-shell/milux-boot-orientation
 
 [Install]
 WantedBy=multi-user.target

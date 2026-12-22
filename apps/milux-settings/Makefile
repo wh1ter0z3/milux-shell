@@ -21,7 +21,7 @@ text-input-unstable-v3-client-protocol.h:
 text-input-unstable-v3-protocol.c:
 	$(WL_SCANNER) private-code $(TI) $@
 
-milux-settings: milux-settings.c $(GEN)
+milux-settings: milux-settings.c milux-device.h $(GEN)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -I. -o $@ milux-settings.c xdg-shell-protocol.c text-input-unstable-v3-protocol.c $(LDFLAGS) $(LIBS)
 
 install: milux-settings

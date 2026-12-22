@@ -1,8 +1,11 @@
 
-# mocha: navigation keys below the screen (Atmel maXTouch T15 key array). Only the touch panel's keys, so a USB
-# keyboard's Home/Menu keep their usual meaning. Android style: Home = home screen / hold: fullscreen (mocha_home.sh),
-# left key = app menu / hold: recent apps (mocha_left.sh), Back = the app's back (browser back) unless a menu is open.
-set $navkeys --input-device=0:0:Atmel_maXTouch_Touchscreen --no-repeat
+# MiLux: navigation keys below the screen (a touch-key array; on the Mi Pad 1 the Atmel maXTouch T15 keys). Only the
+# touch panel's keys, so a USB keyboard's Home/Menu keep their usual meaning. Android style: Home = home screen /
+# hold: fullscreen (mocha_home.sh), left key = app menu / hold: recent apps (mocha_left.sh), Back = the app's back
+# (browser back) unless a menu is open.
+# milux-shell-setup appends this file to ~/.config/sxmo/sway only when MILUX_NAVKEYS_INPUT is set in
+# /etc/milux-shell/device.conf, after the line
+#   set $navkeys --input-device=<MILUX_NAVKEYS_INPUT> --no-repeat
 # Home: tap = home screen, hold = fullscreen on/off
 bindsym $navkeys Home exec ~/.local/bin/mocha_home.sh press
 bindsym --release $navkeys Home exec ~/.local/bin/mocha_home.sh release

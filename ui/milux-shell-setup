@@ -1,0 +1,102 @@
+#!/bin/sh
+# milux-shell-setup [--rootfs DIR --user NAME]: set up a user's Sxmo session as the MiLux shell.
+#
+# Run it as the user (no arguments) after installing milux-shell, or as root on an image rootfs that is not
+# running (--rootfs /path/to/rootfs --user NAME). Safe to run again: it rewrites the files it owns and keeps
+# your own hooks for Sxmo states it does not touch. Afterwards log out and in again (or reboot).
+#
+# What it does (see ui/sxmo/README.md for each piece):
+#   ~/.local/bin                 links to the MiLux helper scripts in /usr/libexec/milux-shell
+#   ~/.config/sxmo/hooks         the MiLux hooks (start, rotate, input, status bar, screen off, unlock, wm) and
+#                                Sxmo's lock/screenoff/unlock with the autorotate pause, the apps menu with ours
+#   ~/.config/services           the quiet sound monitor (superd)
+#   ~/.config/sxmo/userscripts   userscripts the device package puts in /usr/share/milux-shell/userscripts
+#   ~/.config/sxmo/sway          Sxmo's template + the navigation keys (MILUX_NAVKEYS_INPUT) + the boot orientation
+#   ~/.config/sxmo/profile       Sxmo's template + MILUX_SCALE + the MiLux keyboard
+# Device specifics come from /etc/milux-shell/device.conf (see /usr/share/milux-shell/device.conf.example).
+set -eu
+
+R=
+U=$(id -un)
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--rootfs) R=${2%/}; shift 2 ;;
+		--user) U=$2; shift 2 ;;
+		-h|--help) sed -n '2,/^set -eu/{/^set -eu/d;s/^# \{0,1\}//p}' "$0"; exit 0 ;;
+		*) echo "milux-shell-setup: unknown argument $1" >&2; exit 2 ;;
+	esac
+done
+
+if [ -n "$R" ]; then
+	H=$(awk -F: -v u="$U" '$1 == u { print $6 }' "$R/etc/passwd")
+	[ -n "$H" ] || { echo "milux-shell-setup: no user $U in $R/etc/passwd" >&2; exit 1; }
+	H=$R$H
+	UG=$(awk -F: -v u="$U" '$1 == u { print $3 ":" $4 }' "$R/etc/passwd")
+else
+	H=$HOME
+	UG=
+fi
+
+SH=$R/usr/share/milux-shell
+S=$SH/sxmo
+LX=/usr/libexec/milux-shell
+D=$R/usr/share/sxmo
+[ -d "$D" ] || { echo "milux-shell-setup: Sxmo is not installed ($D missing)" >&2; exit 1; }
+[ -d "$S" ] || { echo "milux-shell-setup: milux-shell is not installed ($S missing)" >&2; exit 1; }
+
+# device settings (of the target rootfs)
+MILUX_DEVICE_CONF=$R/etc/milux-shell/device.conf
+export MILUX_DEVICE_CONF
+. "$SH/device.sh"
+
+install -d "$H/.config/sxmo/hooks" "$H/.config/sxmo/userscripts" "$H/.config/services" "$H/.local/bin" \
+	"$H/.config/milux" "$H/.cache/sxmo"
+
+# helper scripts: links, so package upgrades reach them (they must not live in ~/.config/sxmo/hooks: Sxmo renames
+# every file there to sxmo_hook_*.sh at login)
+for f in mocha_back.sh mocha_home.sh mocha_left.sh mocha_recents.sh mocha_vol.sh milux-kbd milux_soundmonitor.sh \
+	milux-backlight milux-devmode milux-powermenu mocha-touchbar; do
+	ln -sfn "$LX/$f" "$H/.local/bin/$f"
+done
+install -m 644 "$S/milux_soundmonitor.service" "$H/.config/services/milux_soundmonitor.service"
+# Sxmo userscripts a device package ships (e.g. the Mi Pad's FM radio menu)
+for f in "$SH"/userscripts/*; do
+	[ -f "$f" ] || continue
+	install -m 755 "$f" "$H/.config/sxmo/userscripts/${f##*/}"
+done
+
+# hooks: autorotate pause for lock (rotpause.py writes lock/screenoff/unlock; ours replace the last two), the
+# apps menu with our apps (appshook.py), then our own hooks
+python3 "$S/rotpause.py" "$D/default_hooks" "$H/.config/sxmo/hooks"
+python3 "$S/appshook.py" "$D/default_hooks/sxmo_hook_apps.sh" "$H/.config/sxmo/hooks/sxmo_hook_apps.sh"
+for f in sxmo_hook_start.sh sxmo_hook_rotate.sh sxmo_hook_inputhandler.sh sxmo_hook_statusbar.sh \
+	sxmo_hook_screenoff.sh sxmo_hook_unlock.sh sxmo_wm.sh; do
+	install -m 755 "$S/$f" "$H/.config/sxmo/hooks/$f"
+done
+chmod 755 "$H"/.config/sxmo/hooks/*
+
+# sway: Sxmo's template + navigation keys (only with a touch-key array) + the boot orientation include
+{
+	cat "$D/appcfg/sway_template"
+	if [ -n "${MILUX_NAVKEYS_INPUT:-}" ]; then
+		printf '\n# MiLux: navigation keys (MILUX_NAVKEYS_INPUT in /etc/milux-shell/device.conf)\n'
+		printf 'set $navkeys --input-device=%s --no-repeat\n' "$MILUX_NAVKEYS_INPUT"
+		cat "$S/navkeys.sway"
+	fi
+	printf '\n# MiLux: start in the orientation the device is held in (milux-boot-orientation.service)\n'
+	printf 'include /run/milux/sway-output*.conf\n'
+} > "$H/.config/sxmo/sway"
+
+# profile: Sxmo's template + scale + our keyboard (milux-theme's day/night colours win when present)
+{
+	cat "$D/appcfg/profile_template"
+	printf '\n# MiLux shell\n'
+	[ -n "${MILUX_SCALE:-}" ] && printf 'export SXMO_SWAY_SCALE=%s\n' "$MILUX_SCALE"
+	printf "export SXMO_KEYBOARD_ARGS='--hidden --auto %s'\n" "$(cat "$S/keyboard.args")"
+	printf 'if [ -r ~/.config/milux/keyboard.args ]; then export SXMO_KEYBOARD_ARGS="$(cat ~/.config/milux/keyboard.args)"; fi\n'
+} > "$H/.config/sxmo/profile"
+
+if [ -n "$UG" ]; then
+	chown -R "$UG" "$H/.config" "$H/.local" "$H/.cache"
+fi
+echo "milux-shell-setup: done for $U ($H); log in again to start the MiLux shell"

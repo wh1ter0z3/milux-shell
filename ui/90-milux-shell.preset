@@ -1,0 +1,3 @@
+# MiLux shell: start the desktop in the held orientation, never start with the backlight off
+enable milux-boot-orientation.service
+enable milux-backlight-floor.service
