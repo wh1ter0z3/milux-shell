@@ -19,15 +19,21 @@ device details come from one configuration file (see [Device configuration](#dev
 | `apps/milux-lock/` | `milux-lock` | PIN lock screen, greetd greeter, PIN changes, fscrypt home encryption |
 | `apps/milux-settings/` | `milux-settings` | settings: wallpaper, display, Wi-Fi, Bluetooth, sound, battery, PIN and encryption, about |
 | `apps/milux-videos/` | `milux-videos` | touch video library and player (GStreamer); `wip-online-tab/` is a parked online tab, reference only |
-| `apps/milux-camera/` | (no APKBUILD yet) | V4L2 camera app for devices whose capture nodes deliver YUV420 (hardware ISP) |
+| `apps/milux-camera/` | `milux-camera` | V4L2 camera app for devices whose capture nodes deliver YUV420 (hardware ISP) |
 | `apps/wvkbd/` | `wvkbd` | the wvkbd on-screen keyboard with MiLux patches: movable floating keyboard, per-app auto show/hide, a hide key |
 
 ## Built on Sxmo
 
-The hooks in `ui/sxmo/sxmo_hook_*.sh` are modified copies of Sxmo's default hooks. They stay under Sxmo's licence,
-**AGPL-3.0-only**, and keep their `SPDX-License-Identifier` and copyright headers. The patch scripts
-(`appshook.py`, `rotpause.py`, `volhook*.py`, `volpath.py`, `kbswipe.py`) produce modified Sxmo hooks at setup time,
-which are AGPL-3.0-only as well. See [LICENSES.md](LICENSES.md) for every component and the open licence questions.
+The hooks in `ui/sxmo/sxmo_hook_*.sh` and `ui/sxmo/milux_soundmonitor.sh` are modified copies of Sxmo's files. They
+stay under Sxmo's licence, **AGPL-3.0-only**, and keep their `SPDX-License-Identifier` and copyright headers. The
+patch scripts (`appshook.py`, `rotpause.py`, `volhook*.py`, `volpath.py`, `kbswipe.py`) are ours, but the hooks
+they write at setup time are modified Sxmo hooks and so AGPL-3.0-only as well.
+
+## Licence
+
+Our own code (the apps, the `ui/` scripts, the C headers, the build files) is **GPL-3.0-or-later**, see
+[LICENSE](LICENSE) and the SPDX header in each file. The Sxmo-derived files are AGPL-3.0-only (above) and the wvkbd
+fork keeps wvkbd's GPL-3.0-or-later. [LICENSES.md](LICENSES.md) lists every component and what is still open.
 
 ## Install on postmarketOS
 
@@ -35,8 +41,8 @@ The shell targets postmarketOS edge with the `sxmo-de-sway` UI and systemd.
 
 1. Build the packages with pmbootstrap: copy `ui/` (as `milux-shell`) and the `apps/*` directories into your
    pmaports checkout (for example under `temp/`), then
-   `pmbootstrap build milux-shell milux-home milux-lock milux-settings milux-videos wvkbd --arch <arch>`.
-2. Install them on the device, e.g. `pmbootstrap install --add milux-shell,milux-home,milux-lock,milux-settings,milux-videos,wvkbd-mobintl`,
+   `pmbootstrap build milux-shell milux-home milux-lock milux-settings milux-videos milux-camera wvkbd --arch <arch>`.
+2. Install them on the device, e.g. `pmbootstrap install --add milux-shell,milux-home,milux-lock,milux-settings,milux-videos,milux-camera,wvkbd-mobintl`,
    or `apk add` them on a running system.
 3. Describe the device: copy `/usr/share/milux-shell/device.conf.example` to `/etc/milux-shell/device.conf` and set
    what auto-detection gets wrong (a device package can ship this file; the Mi Pad 1's is in milux-pmaports).

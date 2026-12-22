@@ -7,6 +7,9 @@ All notable changes to the MiLux shell. Dates are UTC.
 First version as its own repository, split from the MiLux workbench on 2026-12-22.
 
 ### Added
+- Licence: our own code is GPL-3.0-or-later (`LICENSE`, SPDX headers on every own source file and script); the
+  Sxmo-derived hooks and `milux_soundmonitor.sh` are AGPL-3.0-only with Sxmo's header.
+- `milux-camera` package (APKBUILD).
 - `milux-shell` package (`ui/APKBUILD`): installs the Sxmo hooks, helper scripts, sway snippets, systemd units and
   the GeoClue config system-wide.
 - `milux-shell-setup`: the per-user Sxmo setup (links, hooks, sway config, profile), for a running system or an

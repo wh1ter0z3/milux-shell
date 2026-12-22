@@ -1,0 +1,28 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+pkgname=milux-camera
+pkgver=0.1
+pkgrel=0
+pkgdesc="MiLux camera: fast native Wayland camera for V4L2 capture nodes that deliver YUV420"
+url="https://postmarketos.org"
+arch="all"
+license="GPL-3.0-or-later"
+# ffmpeg encodes the photos (JPEG) and videos (H.264 + AAC)
+depends="ffmpeg font-dejavu"
+makedepends="wayland-dev wayland-protocols linux-headers stb"
+options="!check"
+source="milux-camera.c milux-device.h Makefile milux-camera.desktop"
+builddir="$srcdir"
+
+build() {
+	make CFLAGS="$CFLAGS"
+}
+
+package() {
+	make DESTDIR="$pkgdir" PREFIX=/usr install
+}
+sha512sums="
+2d3a3af14ff7a96b8bf724cb5de3b1151383b966c15f63226f427807e20f1d396dbbc384a618287cc8cc21e67b77171bd249ed3b0ae674c9e537e1165ab85b08  milux-camera.c
+a8abd32227e2cea0ddb490f049c51861f914e604beca0075632812c5f0999974b749a819451e9ae62362d6412dea8a206164ec6795d07ac9ff6e588b9f8de757  milux-device.h
+af27fc651e2df93e7d898b8941a1397f0e140e7f488a81c5f0239694a68d90656a54d2d88c86a7fe7d6dbfa2af06ebbec83211238217f2b02981330869e4f668  Makefile
+217d8c6d962a7b63e8a0a5fe3b9db28d7ae71b75b4f96eb98661dde04dc3293f3fbe7dc7256dee212e61acc27faa6b0364a6073771eb2d911f1123f7fe86d7af  milux-camera.desktop
+"
