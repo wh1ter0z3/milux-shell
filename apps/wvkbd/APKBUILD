@@ -1,5 +1,5 @@
-# Contributor: Maarten van Gompel (upstream wvkbd author)
-# Contributor: Willow Barraco (Alpine wvkbd aport maintainer)
+# Contributor: Maarten van Gompel <proycon@anaproy.nl>
+# Contributor: Willow Barraco <contact@willowbarraco.fr>
 # Maintainer: psigod <@psigod:tchncs.de>
 # mocha fork: wvkbd-movable.patch adds --movable (drag/resize a floating keyboard, remembered per orientation),
 # $XDG_RUNTIME_DIR/wvkbd.visible (1/0) and applies input-method (de)activate on done;
