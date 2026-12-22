@@ -1895,7 +1895,7 @@ static void lockset_done(int tag, int arg, int status, char *out)
 }
 
 /* ================= privacy & location ================= */
-static void milux_conf(const char *f, char *p, size_t n)
+static void milux_cfg_path(const char *f, char *p, size_t n)   /* ~/.config/milux/<f> */
 {
 	const char *x = getenv("XDG_CONFIG_HOME");
 	if (x && *x) snprintf(p, n, "%s/milux/%s", x, f);
@@ -1905,10 +1905,10 @@ static void milux_conf(const char *f, char *p, size_t n)
 static void loc_read(void)
 {
 	char p[PATH_MAX], b[16];
-	milux_conf("location", p, sizeof p);
+	milux_cfg_path("location", p, sizeof p);
 	read_line(p, b, sizeof b);
 	loc.on = !strcmp(b, "on");
-	milux_conf("weather", p, sizeof p);
+	milux_cfg_path("weather", p, sizeof p);
 	loc.have = 0; loc.place[0] = 0;
 	FILE *f = fopen(p, "re");
 	if (!f) return;
@@ -1929,7 +1929,7 @@ static void locset_done(int tag, int arg, int status, char *out) { (void)tag; (v
 static void loc_set(int on)
 {
 	char p[PATH_MAX];
-	milux_conf("location", p, sizeof p);
+	milux_cfg_path("location", p, sizeof p);
 	char dir[PATH_MAX];
 	snprintf(dir, sizeof dir, "%s", p);
 	char *sl = strrchr(dir, '/');
@@ -1984,7 +1984,7 @@ static void geo_done(int tag, int arg, int status, char *out)
 	json_str(r, "admin1", adm, sizeof adm);
 	json_str(r, "country", ctry, sizeof ctry);
 	snprintf(place, sizeof place, "%s%s%s", name[0] ? name : cityq, ctry[0] ? ", " : "", ctry[0] ? ctry : adm);
-	milux_conf("weather", p, sizeof p);
+	milux_cfg_path("weather", p, sizeof p);
 	char tmp[PATH_MAX + 8];
 	snprintf(tmp, sizeof tmp, "%s.tmp", p);
 	FILE *f = fopen(tmp, "we");
@@ -3468,7 +3468,7 @@ static void activate(row *r, float lx, float ly)
 	case A_GEOFIND: field_focus = 0; ti_update(); geo_lookup(); break;
 	case A_WXCLEAR: {
 		char p[PATH_MAX];
-		milux_conf("weather", p, sizeof p);
+		milux_cfg_path("weather", p, sizeof p);
 		unlink(p);
 		loc_read();
 		snprintf(loc.status, sizeof loc.status, "The city was removed.");
