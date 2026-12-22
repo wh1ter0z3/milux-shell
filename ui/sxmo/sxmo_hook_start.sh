@@ -43,6 +43,11 @@ if [ -z "$SXMO_NO_AUDIO" ]; then
 	superctl start milux_soundmonitor
 fi
 
+# MiLux: tell systemd the graphical session is up, so xdg-desktop-portal (file pickers, screenshots, dark-mode
+# preference for GTK apps and Firefox) can start; it requires graphical-session.target
+systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK 2>/dev/null
+systemctl --user start milux-session.target 2>/dev/null
+
 # Periodically update some status bar components
 sxmo_hook_statusbar.sh all
 sxmo_jobs.sh start statusbar_periodics sxmo_run_aligned.sh 60 \
@@ -135,6 +140,10 @@ fi
 # swaybg and the conky clock; fall back to Sxmo's own when it isn't installed
 if command -v milux-home >/dev/null; then
 	superctl start milux_home
+	# first login on a fresh image: the setup steps (Wi-Fi, PIN, look, wallpaper)
+	if [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/milux/welcome-pending" ] && command -v milux-settings >/dev/null; then
+		(sleep 2; swaymsg -q exec "milux-settings welcome") &
+	fi
 else
 	# Start the desktop wallpaper
 	superctl start sxmo_bg

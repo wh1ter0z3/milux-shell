@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Started by the MiLux start hook once sway runs: binds graphical-session.target, which xdg-desktop-portal and
+# other session services require (Sxmo itself does not start it).
+[Unit]
+Description=MiLux graphical session (Sxmo/sway)
+Documentation=man:systemd.special(7)
+BindsTo=graphical-session.target
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target

@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-settings
 pkgver=0.1
-pkgrel=12
+pkgrel=13
 pkgdesc="MiLux settings app: wallpaper, display, Wi-Fi, Bluetooth, sound, battery, PIN & encryption, about"
 url="https://postmarketos.org"
 arch="all"
@@ -20,7 +20,7 @@ package() {
 	make DESTDIR="$pkgdir" PREFIX=/usr install
 }
 sha512sums="
-9753ac911e07acf54bdeb50a641a0add1456dac18c6be1bc0e7549595932b06c9aa00306e63c3fabeb82a3c3afa532f1b74a4998db54adfb94a0514e19283a9a  milux-settings.c
+ef2669836fe70119519862bf2f89a053e6db842cebf3789072a4996b8799d25f7b4df4dfc6a609dcba387c8fd25ebf90d2fc287de03f26d1bf493eacf1385855  milux-settings.c
 a8abd32227e2cea0ddb490f049c51861f914e604beca0075632812c5f0999974b749a819451e9ae62362d6412dea8a206164ec6795d07ac9ff6e588b9f8de757  milux-device.h
 1d6d32f858c71a624e30aeff0dffb9406b34994da88b375fc635ddfe1d866ae577ec68c42a583df92bdb1f7712d42bf20eb46f89c5e855767202dbebb608820d  Makefile
 00a75edae4a45bcf0db085f625ee5232340504444ae451257f172fed28e3c3307fc8eee27e2f923ce03b7457b144addb8c546d981936a30024b8351ce3213e2d  milux-settings.desktop

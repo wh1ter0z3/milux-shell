@@ -98,6 +98,9 @@ chmod 755 "$H"/.config/sxmo/hooks/*
 	printf 'if [ -r ~/.config/milux/keyboard.args ]; then export SXMO_KEYBOARD_ARGS="$(cat ~/.config/milux/keyboard.args)"; fi\n'
 } > "$H/.config/sxmo/profile"
 
+# a fresh image: the first-run setup (milux-settings welcome) opens at the first login and removes this file
+if [ -n "$R" ] && [ ! -e "$H/.config/milux/welcome-done" ]; then : > "$H/.config/milux/welcome-pending"; fi
+
 if [ -n "$UG" ]; then
 	chown -R "$UG" "$H/.config" "$H/.local" "$H/.cache"
 fi

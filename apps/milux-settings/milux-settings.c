@@ -818,9 +818,15 @@ static void reap(void)
 
 /* ================= pages & state ================= */
 enum { PG_MAIN, PG_WALL, PG_DISPLAY, PG_WIFI, PG_WIFI_NET, PG_WIFI_PASS, PG_BT, PG_BT_DEV, PG_SOUND, PG_POWER, PG_ABOUT, PG_PIN, PG_PINPAD,
-	PG_PRIV, PG_N };
+	PG_PRIV, PG_WELCOME, PG_DONE, PG_N };
 static const char *page_title[PG_N] = { "Settings", "Wallpaper", "Display", "Wi‑Fi", "Network", "Password", "Bluetooth", "Device",
-	"Sound", "Battery & power", "About", "PIN & encryption", "PIN", "Privacy & location" };
+	"Sound", "Battery & power", "About", "PIN & encryption", "PIN", "Privacy & location", "Welcome", "All set" };
+/* First-run setup (`milux-settings welcome`): the pages below in order, each with Next; no split view. Started
+ * by the session for a new user (~/.config/milux/welcome-pending, written at image build); "Start using MiLux"
+ * removes that file. Closing the window early leaves it, so the setup comes back at the next login. */
+static int wz;
+static const int wz_steps[] = { PG_WELCOME, PG_WIFI, PG_PIN, PG_DISPLAY, PG_WALL, PG_DONE };
+#define WZ_N ((int)(sizeof wz_steps / sizeof wz_steps[0]))
 static int stack[8], depth;
 static float sstk[8];                    /* the scroll position of each page under the top one */
 /* Landscape split view (iPadOS-style): the page list in a floating sidebar (SBW wide, with a search
@@ -2013,7 +2019,7 @@ static void geo_lookup(void)
 enum { R_SECTION, R_NAV, R_TOGGLE, R_SLIDER, R_INFO, R_BUTTON, R_RADIO, R_NOTE, R_THUMBS, R_LOGO, R_FIELD, R_KEYPAD };
 enum { A_NONE, A_PAGE, A_WALL, A_BL, A_ROT, A_NOIDLE, A_NOSUSP, A_WRADIO, A_WSCAN, A_WNET, A_WCONNECT, A_WDISC, A_WFORGET, A_PWSHOW,
 	A_PWCONNECT, A_FIELD, A_BTPOWER, A_BTSCAN, A_BTDEV, A_BTCONNECT, A_BTDISC, A_BTREMOVE, A_BTPAIR, A_VOL, A_MUTE, A_MIC, A_MICMUTE, A_PROF,
-	A_PINCHANGE, A_PINSETUP, A_LOCK, A_PINKEY, A_THEME, A_LOC, A_GEOFIND, A_WXCLEAR, A_AUTOBL };
+	A_PINCHANGE, A_PINSETUP, A_LOCK, A_PINKEY, A_THEME, A_LOC, A_GEOFIND, A_WXCLEAR, A_AUTOBL, A_WZNEXT, A_WZDONE };
 typedef struct {
 	int type, act, arg, icon, on, val, dis, style, sig, lock;
 	char t[128], s[200], v[200];
@@ -2163,9 +2169,12 @@ static void build_pin(void)
 	add_toggle(A_LOCK, "Ask for the PIN on wake", "When the screen was off for more than 30 s", pn.lock_on, job_running(T_LOCKSET));
 	add_section(NULL);
 	if (pn.known == 1 && !pn.encrypted) {
+		add_button(A_PINCHANGE, 0, "Change PIN", 1, 0);           /* the login PIN works without encryption too */
+		add_note("The new PIN unlocks the tablet and the lock screen.");
+		add_section("Encryption");
 		int staged = !strcmp(pn.setup, "staged") || !strcmp(pn.setup, "failed");
 		int running = !strcmp(pn.setup, "running");
-		add_button(A_PINSETUP, 0, running ? "Encrypting…" : "Choose a PIN and encrypt my files", 1, !staged || running);
+		add_button(A_PINSETUP, 0, running ? "Encrypting…" : "Choose a PIN and encrypt my files", 0, !staged || running);
 		add_note("Encrypts your home folder with your PIN. The PIN is then asked when the tablet starts.");
 		add_note("Takes a few minutes and closes your session once.");
 		if (!staged && !running) add_note("Not ready yet: a recovery passphrase has to be prepared first (milux-encrypt-home --stage).");
@@ -2175,6 +2184,52 @@ static void build_pin(void)
 		add_note("The new PIN unlocks the tablet, the lock screen and your encrypted files.");
 	}
 	if (pn.known < 0) add_note(pn.msg);
+}
+
+static int wz_step(int pg)
+{
+	for (int i = 0; i < WZ_N; i++) if (wz_steps[i] == pg) return i;
+	return -1;
+}
+
+static void build_welcome(void)
+{
+	add(R_LOGO, 0, 0, NULL);
+	snprintf(rows[nrows - 1].t, sizeof rows[0].t, "Welcome to MiLux");
+	snprintf(rows[nrows - 1].s, sizeof rows[0].s, "Linux for the Xiaomi Mi Pad 1");
+	add_section(NULL);
+	add_note("A few steps to get the tablet ready: Wi‑Fi, your PIN, light or dark look and a wallpaper. "
+		"Every step can be skipped and changed later in Settings.");
+	add_section(NULL);
+	add_button(A_WZNEXT, 0, "Get started", 1, 0);
+}
+
+static void build_done(void)
+{
+	add(R_LOGO, 0, 0, NULL);
+	snprintf(rows[nrows - 1].t, sizeof rows[0].t, "You're all set");
+	snprintf(rows[nrows - 1].s, sizeof rows[0].s, "Enjoy MiLux");
+	add_section(NULL);
+	add_note("Swipe down from the top edge for quick settings (Wi‑Fi, brightness, EasyEye night light). "
+		"Settings is on the home screen whenever you want to change something.");
+	add_section(NULL);
+	add_button(A_WZDONE, 0, "Start using MiLux", 1, 0);
+}
+
+static void wz_next(void)
+{
+	int i = wz_step(PAGE);
+	if (i >= 0 && i + 1 < WZ_N) push_page(wz_steps[i + 1]);
+}
+
+static void wz_finish(void)
+{
+	char p[PATH_MAX];
+	const char *x = getenv("XDG_CONFIG_HOME");
+	if (x && *x) snprintf(p, sizeof p, "%s/milux/welcome-pending", x);
+	else snprintf(p, sizeof p, "%s/.config/milux/welcome-pending", homedir);
+	unlink(p);
+	quit = 1;
 }
 
 static void build_priv(void)
@@ -2578,6 +2633,14 @@ static void build_rows(void)
 	case PG_PIN: build_pin(); break;
 	case PG_PINPAD: build_pinpad(); break;
 	case PG_PRIV: build_priv(); break;
+	case PG_WELCOME: build_welcome(); break;
+	case PG_DONE: build_done(); break;
+	}
+	if (wz && PAGE != PG_WELCOME && PAGE != PG_DONE && wz_step(PAGE) > 0) {     /* a setup step: Next / Skip */
+		char t[64];
+		add_section(NULL);
+		snprintf(t, sizeof t, "Step %d of %d · Next is at the top right · you can change this later in Settings", wz_step(PAGE), WZ_N - 2);
+		add_note(t);
 	}
 	regions();
 	colw = CW - 32 > 680 ? 680 : CW - 32;
@@ -2865,7 +2928,7 @@ static int keypad_at(row *r, float lx, float ly)
 	return -1;
 }
 
-static int pressed = -1, pressed_sub = -1, back_pressed;
+static int pressed = -1, pressed_sub = -1, back_pressed, next_pressed;
 
 static void note_line(const char *l, int i, void *ctx)
 {
@@ -3109,6 +3172,9 @@ static void draw_row(int idx, int ry)
 }
 
 static int back_shown(void) { return split ? depth > 1 : depth > 0; }
+static int wz_step(int pg);
+static int wz_next_shown(void) { int i = wz ? wz_step(PAGE) : -1; return i > 0 && i + 1 < WZ_N; }
+static void wz_next(void);
 
 static void draw_header(void)
 {
@@ -3119,6 +3185,11 @@ static void draw_header(void)
 		sd_line(L(bx + 21), L(HDR / 2), L(bx + 39), L(HDR / 2), L(1.6f), C_TEXT, 255);
 		sd_line(L(bx + 21), L(HDR / 2), L(bx + 29), L(HDR / 2 - 8), L(1.6f), C_TEXT, 255);
 		sd_line(L(bx + 21), L(HDR / 2), L(bx + 29), L(HDR / 2 + 8), L(1.6f), C_TEXT, 255);
+	}
+	if (wz_next_shown()) {                     /* first-run setup: Next, always in reach */
+		int nw = text_width_b("Next", L(18), 1), nx = L(PX0 + CW - 20) - nw;
+		if (next_pressed) sd_disc(nx + nw / 2, L(HDR / 2), L(26), C_PRESS, 255);
+		draw_text_b("Next", nx, L(HDR / 2), L(18), C_ACCENT, 1);
 	}
 	int maxw = CW - 2 * 72, tw = text_width_b(page_title[PAGE], L(22), 1);       /* centred, M3 title large */
 	if (tw > L(maxw)) tw = L(maxw);
@@ -3238,7 +3309,7 @@ static const struct wl_callback_listener frame_l = { frame_done };
 
 static void regions(void)
 {
-	split = W > H && W >= 820;
+	split = !wz && W > H && W >= 820;
 	SBW = split ? (W * 30 / 100 < 280 ? 280 : W * 30 / 100) : 0;
 	CX0 = split ? SBW + 20 : 0;
 	CW = W - CX0 - (split ? 4 : 0);
@@ -3350,6 +3421,7 @@ static void refresh_page(int pg)
 	case PG_ABOUT: load_logo(); break;
 	case PG_PIN: pin_refresh(); break;
 	case PG_PRIV: loc_read(); break;
+	case PG_WELCOME: case PG_DONE: load_logo(); break;
 	}
 	if (pg == PG_MAIN) { pin_refresh(); loc_read(); }
 	dirty = 1;
@@ -3428,6 +3500,8 @@ static void activate(row *r, float lx, float ly)
 		break;
 	case A_NOSUSP: nosuspend = !nosuspend; sxmo_flag("sxmo.nosuspend", nosuspend); break;
 	case A_AUTOBL: autobl = !(autobl > 0); write_autobl(autobl); break;
+	case A_WZNEXT: wz_next(); break;
+	case A_WZDONE: wz_finish(); break;
 	case A_THEME:                       /* milux-theme writes the files; the inotify watch repaints us */
 		th.mode = r->arg;
 		run(NULL, 0, 0, 0, "milux-theme", r->arg == 1 ? "light" : r->arg == 2 ? "auto" : "dark", NULL);
@@ -3573,7 +3647,7 @@ static void press(float lx, float ly)
 	if (dbg) fprintf(stderr, "milux-settings: press %.0f,%.0f page %d\n", lx, ly, PAGE);
 	down = 1; dragging = 0; slider_row = -1; fling = 0;
 	down_x = lx; down_y = last_y = ly; down_scroll = scroll_y; vel = 0; last_t = now_ms();
-	pressed = -1; pressed_sub = -1; back_pressed = 0; sb_pressed = -1;
+	pressed = -1; pressed_sub = -1; back_pressed = 0; next_pressed = 0; sb_pressed = -1;
 	regions();
 	sb_touch = split && lx < SBW + 14;
 	if (sb_touch) {                                  /* the sidebar: the search field or an entry */
@@ -3585,7 +3659,11 @@ static void press(float lx, float ly)
 		return;
 	}
 	if (field_focus == 2) { field_focus = 0; ti_update(); dirty = 1; }
-	if (ly < HDR) { if (back_shown() && lx >= CX0 && lx < CX0 + 72) back_pressed = 1; dirty = 1; return; }
+	if (ly < HDR) {
+		if (back_shown() && lx >= CX0 && lx < CX0 + 72) back_pressed = 1;
+		else if (wz_next_shown() && lx >= CX0 + CW - 120) next_pressed = 1;
+		dirty = 1; return;
+	}
 	int i = row_at(ly);
 	if (i < 0) return;
 	row *r = &rows[i];
@@ -3601,7 +3679,7 @@ static void motion(float lx, float ly)
 	if (!down) return;
 	if (sb_touch) { if (sb_pressed >= 0 && sb_hit(lx, ly) != sb_pressed) { sb_pressed = -1; dirty = 1; } return; }
 	if (slider_row >= 0) { slider_set(&rows[slider_row], lx); return; }
-	if (!dragging && PAGE != PG_PINPAD && fabsf(ly - down_y) > 12) { dragging = 1; pressed = -1; pressed_sub = -1; back_pressed = 0; dirty = 1; }
+	if (!dragging && PAGE != PG_PINPAD && fabsf(ly - down_y) > 12) { dragging = 1; pressed = -1; pressed_sub = -1; back_pressed = 0; next_pressed = 0; dirty = 1; }
 	if (dragging) {
 		long long t = now_ms();
 		float dt = t - last_t;
@@ -3629,6 +3707,7 @@ static void release(float lx, float ly)
 	}
 	if (slider_row >= 0) { slider_row = -1; dirty = 1; return; }
 	if (back_pressed) { back_pressed = 0; if (ly < HDR && lx >= CX0 && lx < CX0 + 72) pop_page(); dirty = 1; return; }
+	if (next_pressed) { next_pressed = 0; if (ly < HDR && lx >= CX0 + CW - 120) wz_next(); dirty = 1; return; }
 	if (dragging) {
 		dragging = 0;
 		if (now_ms() - last_t < 80 && fabsf(vel) > 0.3f) { fling = 1; fling_t = now_ms(); }
@@ -3647,7 +3726,7 @@ static void release(float lx, float ly)
 	}
 }
 
-static void cancel_input(void) { down = dragging = 0; slider_row = -1; pressed = pressed_sub = -1; back_pressed = 0; sb_pressed = -1; sb_touch = 0; dirty = 1; }
+static void cancel_input(void) { down = dragging = 0; slider_row = -1; pressed = pressed_sub = -1; back_pressed = next_pressed = 0; sb_pressed = -1; sb_touch = 0; dirty = 1; }
 
 static void fling_step(void)
 {
@@ -3998,12 +4077,13 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--version")) { puts("milux-settings " VERSION); return 0; }
 		if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-			puts("usage: milux-settings [wallpaper|display|wifi|bluetooth|sound|power|privacy|pin|about]");
+			puts("usage: milux-settings [wallpaper|display|wifi|bluetooth|sound|power|privacy|pin|about|welcome]");
 			return 0;
 		}
+		if (!strcmp(argv[i], "welcome")) { wz = 1; continue; }
 		start_page = argv[i];
 	}
-	if (other_instance(start_page)) return 0;
+	if (!wz && other_instance(start_page)) return 0;
 
 	static const char *const main_fonts[] = {
 		"/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
@@ -4060,13 +4140,14 @@ int main(int argc, char **argv)
 	xdg_surface_add_listener(xsurf, &xs_l, NULL);
 	top = xdg_surface_get_toplevel(xsurf);
 	xdg_toplevel_add_listener(top, &top_l, NULL);
-	xdg_toplevel_set_title(top, "Settings");
+	xdg_toplevel_set_title(top, wz ? "Welcome to MiLux" : "Settings");
 	xdg_toplevel_set_app_id(top, "milux-settings");
 	wl_surface_commit(surf);
 
 	find_power();
-	refresh_page(PG_MAIN);
-	if (start_page) { int pg = page_by_name(start_page); if (pg > 0) go_page(pg); }
+	if (wz) stack[0] = PG_WELCOME;
+	refresh_page(PAGE);
+	if (start_page && !wz) { int pg = page_by_name(start_page); if (pg > 0) go_page(pg); }
 
 	int wfd = wl_display_get_fd(dpy);
 	long long bat_tick = now_ms() + 2000;
