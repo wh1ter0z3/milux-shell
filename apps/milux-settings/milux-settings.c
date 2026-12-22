@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 psigod
 /* milux-settings: the MiLux settings app (Sxmo on sway, Xiaomi Mi Pad 1).
  *
  * Plain Wayland client: wl_shm + xdg-shell, no toolkit, no GL. Text by stb_truetype (with a glyph

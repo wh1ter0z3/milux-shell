@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 psigod
 /* milux-lock: MiLux PIN lock screen and greetd greeter (Sxmo on sway, Xiaomi Mi Pad 1).
  *
  * One small Wayland client for two jobs:

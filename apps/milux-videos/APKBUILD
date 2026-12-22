@@ -1,11 +1,11 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-videos
 pkgver=0.1
-pkgrel=5
+pkgrel=6
 pkgdesc="MiLux video player: touch library and player, hardware H.264 through milux-video"
 url="https://postmarketos.org"
 arch="all"
-license="MIT"
+license="GPL-3.0-or-later"
 # hardware H.264 needs a device's GStreamer path, e.g. milux-video (nb12glconvert: Tegra VDE frames -> GL) in
 # milux-pmaports, pulled in by the device meta-package; without it everything decodes in software
 depends="font-dejavu gst-plugins-base gst-plugins-good gst-libav"
@@ -22,8 +22,8 @@ package() {
 	make DESTDIR="$pkgdir" PREFIX=/usr install
 }
 sha512sums="
-f9cae17e1f139664b502ca6e1a9c8d391eafc954de43c35a2e97eed8d659b5258b98f5680d36f3853b7010cf51ebc52f7426cfb1fc391d116deba9c773cfa755  milux-videos.c
-3806f40a656d71481cf0c8ecb7edce0fd9f8cf1b2f2ec2905ae52b8e7a95e0e71594b4abc1a69b8fe15337d9a3cf1eb5160a892f3bbf0bc6d4c9e3a3ffcc3fdf  Makefile
+46d4e87153fff5afd89509896f3d763b61aeb78f2120ce47d82d2f96895a2eebdf0f4bab3fea2878e3b20fa395c2cbd0a27ebf579c47ac35b644aff0af5f9f02  milux-videos.c
+b291e7cbf6824794cbef7a159956c0c653c41907d31443dcaf2dea4bd5a114b9f64e8e414acf35d412b131dad31ca15c80b411dbc9c02aee7476e7241cab2e5a  Makefile
 74fd5c526c3a4a1c2129c1621b844862ba5bb82341dfc4a1a902cba06794d777b6e83dddd7116a2933d2ae4e9a0ab48b324e250df12c13863ebd8cb5dd79933e  milux-videos.desktop
 56ab10f04bf82280b0fc1e876ef60aa7d25683d1d46b1a40d56adbf7aa63458bbc1b1ec828f0247869a3f51b91a323b6600ec51e489646669e17d205cbb5d842  milux-videos.svg
 332b6e2d3f425dffeb6b7c4998b9194ac2ce4a7b66ab91224f7282cd79959319d86247c9d24707214bf1225d15a798691f9a661f41e5442c9f622c37aa5f5f39  sxmo-mimeapps.list

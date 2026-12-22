@@ -1,5 +1,8 @@
 #!/bin/sh
 # configversion: 70b9e11c69ccd120bda1e1aebcc7f9cd
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2022 Sxmo Contributors
+# Copyright (C) 2026 psigod
 # mocha: after a rotation, restart the on-screen keyboard with the layout for the new orientation: floating (over the
 # apps, 60 % wide on the right, rounded, slightly see-through) in landscape, docked full width in portrait.
 # Landscape: --movable (our wvkbd patch) adds a handle bar on top: drag its middle to move, its ends to resize;

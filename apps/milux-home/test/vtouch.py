@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # vtouch.py: a virtual uinput touchscreen for testing milux-home without touching the tablet. Coordinates are
 # logical screen px (W x H). ROT=<sway output transform> undoes the transform wlroots applies to touch input; run
 # `swaymsg input 1:1:milux-vtouch events enabled` once it exists (Sxmo disables new touch devices).

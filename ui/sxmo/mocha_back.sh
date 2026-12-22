@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # mocha_back.sh press|release: the Back key. Short press = the app's back (passed on as XF86Back; closes an open
 # menu or the MiLux quick settings, or hides the on-screen keyboard if it is showing - wvkbd (our fork) keeps
 # $XDG_RUNTIME_DIR/wvkbd.visible up to date); long press (>= 0.5 s) = close the app, like Android.

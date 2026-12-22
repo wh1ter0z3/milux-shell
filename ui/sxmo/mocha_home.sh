@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # mocha_home.sh press|release: the Home key, Android style.
 #   tap:  closes an open menu or the quick settings; leaves fullscreen; otherwise keeps the current app running on its workspace and goes
 #         to the first empty workspace ("home screen": just the wallpaper)

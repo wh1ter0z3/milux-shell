@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 """Generates the stock MiLux wallpapers (original abstract artwork, CC0).
 
 Each design is rendered natively for both orientations of the Mi Pad 1 panel

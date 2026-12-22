@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # milux-kbd start|restart|show|hide|toggle -- the only way to run the on-screen keyboard (wvkbd-mobintl), so there is
 # never more than one: every call holds $XDG_RUNTIME_DIR/milux-kbd.lock; restart (and start when none runs) kills every
 # instance, waits until they are gone and starts exactly one; any call finding several keeps the newest.

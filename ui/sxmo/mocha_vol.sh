@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # mocha_vol.sh up|down STEP: the volume keys. While the FM radio plays (on the Mi Pad 1 its audio goes from the
 # radio chip straight to the codec, past PulseAudio) they set the radio volume; otherwise the PulseAudio volume.
 # FM radio: MILUX_FM_CMD / MILUX_FM_RUNDIR in /etc/milux-shell/device.conf (unset: no FM radio).

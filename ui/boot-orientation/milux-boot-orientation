@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # milux-boot-orientation: read the accelerometer once before the session starts and write the sway output
 # transform to /run/milux/sway-output.conf, which the Sxmo sway config includes. The desktop then comes up in
 # the orientation the tablet is held in, instead of portrait first and rotating a second later.

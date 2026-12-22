@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # mocha: pause autorotate (monitor-sensor keeps the accelerometer running) while the screen is off or locked.
 # usage: python3 rotpause.py /usr/share/sxmo/default_hooks ~/.config/sxmo/hooks
 # Copies the default lock/screenoff/unlock hooks (same configversion, so sxmo_migrate leaves them alone) and adds:

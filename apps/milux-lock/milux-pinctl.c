@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 psigod
 /* milux-pinctl: root helper behind milux-settings' "PIN" page (socket-activated, one instance per connection,
  * the connection on stdin/stdout; the caller is identified by SO_PEERCRED, never by what it sends).
  *

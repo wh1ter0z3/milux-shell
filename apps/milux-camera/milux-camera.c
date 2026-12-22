@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 psigod
 /* milux-camera: fast native Wayland camera app for V4L2 cameras that deliver YUV420
  * (a hardware ISP); written on the Xiaomi Mi Pad 1 (mocha).
  *

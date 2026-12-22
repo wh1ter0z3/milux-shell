@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 psigod
 /* quick.c -- MiLux quick settings panel. Part of milux-home: #included by milux-home.c, shares its statics
  * (drawing primitives, text, buffers, launcher).
  *

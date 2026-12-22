@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # mocha_left.sh press|release: the left key. Short press = the app menu (launcher), long press (>= 0.5 s) = recent
 # apps (all open windows). Either closes an open menu.
 # a mild haptic tick on each key press

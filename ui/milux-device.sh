@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # milux-device.sh: the per-device settings of the MiLux shell, for its shell scripts.
 # Installed as /usr/share/milux-shell/device.sh; scripts source it:
 #     . /usr/share/milux-shell/device.sh

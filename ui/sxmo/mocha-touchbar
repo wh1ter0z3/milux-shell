@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # mocha-touchbar: a tappable bottom bar for Sxmo (swaybar status_command, i3bar protocol with click events).
 # Each block is a button; swaybar sends a JSON line with its "name" when tapped. The buttons share the output's
 # logical width and are re-laid out when the output changes (rotation). Costs two idle shells.

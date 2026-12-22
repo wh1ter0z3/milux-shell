@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # milux-backlight off|on|floor: workaround for panels that do not power off (on the Mi Pad 1, sway's
 # "output power off" fails on DSI-1). Sxmo's screenoff state disables touch, so without this the
 # screen stayed lit but dead. off saves the brightness and sets 0; on restores it.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 psigod
 /* milux-ext4-encrypt: turn on the ext4 'encrypt' feature of a MOUNTED filesystem (needed by fscrypt).
  * tune2fs -O encrypt on a mounted root fs is lost: the kernel rewrites the superblock from its own copy.
  * Linux >= 6.17 can do it itself: EXT4_IOC_SET_TUNE_SB_PARAM with EXT4_TUNE_FL_EDIT_FEATURES.

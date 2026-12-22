@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2022 Sxmo Contributors
+# Copyright (C) 2026 psigod
 # milux_soundmonitor.sh: Sxmo's sxmo_soundmonitor.sh, except that volume changes made from the MiLux quick panel
 # (its slider shows the level itself; $XDG_RUNTIME_DIR/milux-quick.open exists while it is open) only update the
 # status bar and skip the wob bar / notification. Started by the superd service milux_soundmonitor (sxmo_hook_start.sh starts it instead of sxmo_soundmonitor).

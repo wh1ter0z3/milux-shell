@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # milux-lockctl: when the MiLux PIN lock (milux-lock) comes up in a Sxmo session.
 #
 #   milux-lockctl screenoff     the screen went off: lock once it has stayed off for the grace period. While the

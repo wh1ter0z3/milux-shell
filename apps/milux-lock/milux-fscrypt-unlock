@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # milux-fscrypt-unlock: pam_exec helper (auth, expose_authtok) for greetd's PAM stack.
 # Unlocks the fscrypt-encrypted home of $PAM_USER with the PIN that pam_unix has just accepted.
 #   /etc/milux/fscrypt/<user>.conf (root, 0600): DIR=/home/<user>  PIN_PROTECTOR=<id>  [RECOVERY_PROTECTOR=<id>]

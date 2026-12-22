@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 import sys
 src, dst = sys.argv[1], sys.argv[2]
 s = open(src).read()

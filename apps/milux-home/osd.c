@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 psigod
 /* osd.c -- the MiLux volume / brightness OSD, replacing Sxmo's wob bar. Part of milux-home: #included by
  * milux-home.c after quick.c, shares their statics.
  *

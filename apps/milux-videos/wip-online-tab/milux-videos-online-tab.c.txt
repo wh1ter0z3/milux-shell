@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 psigod
 /* milux-videos: the MiLux video player (Sxmo on sway, Xiaomi Mi Pad 1).
  *
  * Plain Wayland client like milux-settings / milux-home (wl_shm + xdg-shell, stb_truetype text, no

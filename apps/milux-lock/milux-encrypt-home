@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # milux-encrypt-home: move a user's home into an fscrypt-encrypted directory unlocked by their PIN.
 #
 #   milux-encrypt-home --check   --user U            what would happen: sizes, free space, kernel/fs support, sessions

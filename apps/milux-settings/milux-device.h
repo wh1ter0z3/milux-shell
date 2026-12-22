@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 psigod
 /* milux-device.h: the per-device settings of the MiLux shell, for the C apps.
  *
  * A setting is looked up in the environment first (MILUX_BACKLIGHT=... milux-home), then in the

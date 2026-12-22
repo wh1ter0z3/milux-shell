@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 psigod
 /* milux-home: the MiLux home screen (wallpaper + clock + app grid) for Sxmo on sway.
  *
  * Plain Wayland client: wl_shm + wlr-layer-shell, no toolkit, no GL; text by stb_truetype,

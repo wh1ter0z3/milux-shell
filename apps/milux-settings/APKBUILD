@@ -1,11 +1,11 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-settings
 pkgver=0.1
-pkgrel=11
+pkgrel=12
 pkgdesc="MiLux settings app: wallpaper, display, Wi-Fi, Bluetooth, sound, battery, PIN & encryption, about"
 url="https://postmarketos.org"
 arch="all"
-license="MIT"
+license="GPL-3.0-or-later"
 depends="font-dejavu"
 makedepends="wayland-dev wayland-protocols libxkbcommon-dev stb"
 options="!check"
@@ -20,9 +20,9 @@ package() {
 	make DESTDIR="$pkgdir" PREFIX=/usr install
 }
 sha512sums="
-bc5dc84638daa1f842814814d42fb114757a94804249e28dec97979f23ba79099f9270bc95713d7caa6f08663ff9056f7c9edd09c7efa9e08c2a23031f2c4634  milux-settings.c
-b76dcbaf9f463681cd8fc4fe9d9cc16a582b083c6cd9cd2ea86c83754fb8d21e836e11db893cd933ba1c555fdf601f3862d66859d186b3c97ec436b51c8d434e  milux-device.h
-91a1b5c849ae0c94a266352f2b23442335be793589aa0271a8524012b4f5cc9619be88e4e68dbd8bd72d60815d02f3b5960c625e4654356c4b691586e4e8791b  Makefile
+817c746fcd081b141efb1252b1da5f9f7c11978860838c59d8f44ca0f2fd038eb2317cb7b31594a64df2caa643938cec4e57b68b78cfa71f841aacde3b958739  milux-settings.c
+a8abd32227e2cea0ddb490f049c51861f914e604beca0075632812c5f0999974b749a819451e9ae62362d6412dea8a206164ec6795d07ac9ff6e588b9f8de757  milux-device.h
+1d6d32f858c71a624e30aeff0dffb9406b34994da88b375fc635ddfe1d866ae577ec68c42a583df92bdb1f7712d42bf20eb46f89c5e855767202dbebb608820d  Makefile
 00a75edae4a45bcf0db085f625ee5232340504444ae451257f172fed28e3c3307fc8eee27e2f923ce03b7457b144addb8c546d981936a30024b8351ce3213e2d  milux-settings.desktop
 ddfd2a268c2e35dd278a567ab69da8adf07081962af398dcdbabb6dd962b7fb1b1b2ddcefc31d412386fa5a673cac87342046d7f7e2ee5ac5ede9d83b1ee2146  milux-settings.svg
 191c27c8fffd0a1ea9e227e15e647fb82c4efe364898f032f4fec53684ffffa8cfee5498ec43ab6e1680bb3ccb2e7b7fd5aeda079b3216e9a2b61d312788f777  milux-logo.png

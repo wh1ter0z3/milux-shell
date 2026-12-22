@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 psigod
 /* recents.c -- MiLux Recents: the recent apps screen, Android style. Part of milux-home: #included by
  * milux-home.c after osd.c, shares its statics (drawing primitives, text, icons, M3 colours, buffers).
  *

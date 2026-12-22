@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # milux-shell-setup [--rootfs DIR --user NAME]: set up a user's Sxmo session as the MiLux shell.
 #
 # Run it as the user (no arguments) after installing milux-shell, or as root on an image rootfs that is not

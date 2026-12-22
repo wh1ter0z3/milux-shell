@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # milux-devmode on|off|status: while developing, keep the tablet awake (no auto-suspend) and the screen on
 # (no idle screen-off; Sxmo's sxmo.noidle) so remote agents can reach it; Power still turns the screen off. Kept across reboots by the flag
 # ~/.config/milux/devmode (sxmo_hook_start.sh takes the wakelock at login when it exists).

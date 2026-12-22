@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # milux-theme: the MiLux day (light) / night (dark) scheme.
 #
 #   milux-theme [dark|light|auto|toggle|cycle]   set the mode (cycle: dark -> light -> auto), then apply

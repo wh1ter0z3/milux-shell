@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # milux-powermenu: the power menu (Power pressed three times): lock, reboot, reboot to the stock
 # bootloader's fastboot (for recovery/flashing), power off. Each destructive choice asks to confirm.
 . sxmo_common.sh
