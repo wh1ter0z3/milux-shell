@@ -25,8 +25,15 @@ viewporter-client-protocol.h:
 viewporter-protocol.c:
 	$(WL_SCANNER) private-code $(WL_PROTO)/stable/viewporter/viewporter.xml $@
 
-PROTO_H := xdg-shell-client-protocol.h linux-dmabuf-v1-client-protocol.h viewporter-client-protocol.h
-PROTO_C := xdg-shell-protocol.c linux-dmabuf-v1-protocol.c viewporter-protocol.c
+idle-inhibit-unstable-v1-client-protocol.h:
+	$(WL_SCANNER) client-header $(WL_PROTO)/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml $@
+idle-inhibit-unstable-v1-protocol.c:
+	$(WL_SCANNER) private-code $(WL_PROTO)/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml $@
+
+PROTO_H := xdg-shell-client-protocol.h linux-dmabuf-v1-client-protocol.h viewporter-client-protocol.h \
+	   idle-inhibit-unstable-v1-client-protocol.h
+PROTO_C := xdg-shell-protocol.c linux-dmabuf-v1-protocol.c viewporter-protocol.c \
+	   idle-inhibit-unstable-v1-protocol.c
 
 milux-camera: milux-camera.c milux-device.h $(PROTO_H) $(PROTO_C)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -I. -o $@ milux-camera.c $(PROTO_C) $(LDFLAGS) $(LIBS)

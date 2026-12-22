@@ -42,6 +42,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -49,6 +50,7 @@
 #include "xdg-shell-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
+#include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "milux-device.h"
 
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -151,6 +153,13 @@ static char enc_out_name[128];
 /* background MP4 video recording (non-blocking pthread pipe writer -> ffmpeg libx264 + AAC) */
 static int rec_active = 0;
 static pid_t rec_pid = -1;
+static pid_t rec_venc_pid = -1;	/* milux-venc (hardware H.264) when used */
+static int rec_hw = 0;
+static void rec_exposure_cap(int on);
+static char last_media[512];		/* last photo/video (thumbnail tap opens it) */
+static int rec_thumb_pending;
+static void make_thumb(const uint8_t *yuv, uint32_t w, uint32_t h, uint32_t stride);
+static void settings_save(void);
 static int rec_fd = -1;
 static uint64_t rec_start_ms = 0;
 static char rec_out_name[128];
@@ -159,7 +168,8 @@ static pthread_mutex_t rec_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rec_cv = PTHREAD_COND_INITIALIZER;
 static uint8_t *rec_slot = NULL;
 static size_t rec_slot_cap = 0, rec_slot_len = 0;
-static int rec_has_frame = 0, rec_stop_flag = 0;
+static int rec_has_frame = 0;
+static volatile int rec_stop_flag = 0;
 static uint32_t rec_w = 0, rec_h = 0, rec_stride = 0;
 
 /* precomputed scaling LUTs */
@@ -325,7 +335,7 @@ static void set_imx179_bggr(int enable)
 {
 	rear_bggr_flipped = 0;
 	if (!dev_imx[0] || !rear_flip) return;
-	int fd = open(dev_imx, O_RDWR);
+	int fd = open(dev_imx, O_RDWR | O_CLOEXEC);
 	if (fd < 0) return;
 	struct v4l2_control c1 = { .id = V4L2_CID_HFLIP, .value = enable ? 1 : 0 };
 	struct v4l2_control c2 = { .id = V4L2_CID_VFLIP, .value = enable ? 1 : 0 };
@@ -338,7 +348,7 @@ static void set_imx179_bggr(int enable)
 static void vcm_open(void)
 {
 	if (vcm_fd >= 0 || !dev_vcm[0]) return;
-	vcm_fd = open(dev_vcm, O_RDWR);
+	vcm_fd = open(dev_vcm, O_RDWR | O_CLOEXEC);
 }
 
 static void vcm_close(void)
@@ -387,7 +397,20 @@ static void cam_stop(void)
 	}
 }
 
+static int cam_busy;		/* inside cam_start: ignore input that arrives meanwhile */
+static int cam_no_gpu;		/* full-res still: CPU frames only, keep GPU preview usable */
+static int cam_start_inner(int cam, uint32_t req_w, uint32_t req_h);
 static int cam_start(int cam, uint32_t req_w, uint32_t req_h)
+{
+	if (cam_busy)
+		return -1;
+	cam_busy = 1;
+	int r = cam_start_inner(cam, req_w, req_h);
+	cam_busy = 0;
+	return r;
+}
+
+static int cam_start_inner(int cam, uint32_t req_w, uint32_t req_h)
 {
 	cam_stop();
 	const char *path = (cam == CAM_FRONT) ? dev_front : dev_rear;
@@ -400,7 +423,7 @@ static int cam_start(int cam, uint32_t req_w, uint32_t req_h)
 	if (cam == CAM_REAR)
 		set_imx179_bggr(1);
 
-	vfd = open(path, O_RDWR | O_NONBLOCK);
+	vfd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 	if (vfd < 0) {
 		show_toast("Failed to open camera", 2500);
 		return -1;
@@ -467,7 +490,7 @@ static int cam_start(int cam, uint32_t req_w, uint32_t req_h)
 		if (xioctl(vfd, VIDIOC_QBUF, &buf) < 0) { cam_stop(); return -1; }
 	}
 
-	if (gpu_preview && gpu_make_buffers() < 0) {
+	if (gpu_preview && !cam_no_gpu && gpu_make_buffers() < 0) {
 		gpu_drop_buffers();
 		gpu_preview = 0;
 		fprintf(stderr, "milux-camera: GPU preview unavailable, using the CPU blit\n");
@@ -623,18 +646,138 @@ static void af_feed_frame(const uint8_t *yplane)
 	}
 }
 
-/* ---------- video recording (non-blocking pipe -> ffmpeg H.264 + AAC) ---------- */
-static ssize_t write_all(int fd, const void *buf, size_t n)
+/* ---------- video recording ---------- */
+/*
+ * Camera frames -> paced writer thread (exactly 30 fps: repeats the last
+ * frame when the camera is late, skips when it is early, so the video stays
+ * in step with the audio) -> pipe -> milux-venc (Tegra MSENC H.264) ->
+ * ffmpeg (stream copy + AAC), or ffmpeg libx264 when the hardware encoder is
+ * not available. The MP4 is fragmented: a killed recording keeps everything
+ * up to the last 2 s fragment. Stopping never blocks the UI: the pipe is
+ * closed and the children are reaped from the main loop (rec_poll()).
+ */
+#define REC_FPS 30
+#define REC_MIN_FREE_START (200ULL << 20)	/* refuse to start below this */
+#define REC_MIN_FREE_RUN (150ULL << 20)		/* stop and save below this */
+#define REC_STALL_MS 3000			/* encoder not reading -> error */
+#define REC_FINISH_TIMEOUT_MS 30000
+
+enum { REC_IDLE = 0, REC_RUNNING, REC_FINISHING };
+static int rec_state = REC_IDLE;
+static volatile int rec_error;		/* writer: pipe broken or stalled */
+static uint64_t rec_finish_start_ms, rec_last_space_check_ms;
+static uint32_t rec_frames_written, rec_frames_dup;
+static char rec_out_dir[256];
+static int rec_no_audio;
+
+static int in_path(const char *name)
 {
-	const uint8_t *p = buf;
+	const char *path = getenv("PATH");
+	char buf[512];
+
+	if (!path || !*path)
+		path = "/usr/local/bin:/usr/bin:/bin";
+	while (*path) {
+		const char *e = strchr(path, ':');
+		size_t n = e ? (size_t)(e - path) : strlen(path);
+
+		if (n && n + strlen(name) + 2 < sizeof(buf)) {
+			memcpy(buf, path, n);
+			snprintf(buf + n, sizeof(buf) - n, "/%s", name);
+			if (access(buf, X_OK) == 0)
+				return 1;
+		}
+		if (!e)
+			break;
+		path = e + 1;
+	}
+	return 0;
+}
+
+static unsigned long long free_bytes(const char *dir)
+{
+	struct statvfs sv;
+
+	if (statvfs(dir, &sv) < 0)
+		return ~0ULL;		/* unknown: don't block */
+	return (unsigned long long)sv.f_bavail * sv.f_frsize;
+}
+
+/* dir/PREFIX_YYYYmmdd_HHMMSS[_n].ext that does not exist yet */
+static void unique_name(char *name, size_t name_sz, const char *dir,
+			const char *prefix, const char *ext)
+{
+	time_t t = time(NULL);
+	struct tm tm;
+	char base[64], path[512];
+
+	localtime_r(&t, &tm);
+	snprintf(base, sizeof(base), "%s_%04d%02d%02d_%02d%02d%02d", prefix,
+		 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+		 tm.tm_hour, tm.tm_min, tm.tm_sec);
+	for (int i = 1; i < 1000; i++) {
+		if (i == 1)
+			snprintf(name, name_sz, "%s.%s", base, ext);
+		else
+			snprintf(name, name_sz, "%s_%d.%s", base, i, ext);
+		snprintf(path, sizeof(path), "%s/%s", dir, name);
+		if (access(path, F_OK) != 0)
+			return;
+	}
+}
+
+/* $HOME/<sub>/Camera, created if needed; 0 on success */
+static int media_dir(char *out, size_t out_sz, const char *sub)
+{
+	const char *home = getenv("HOME");
+	char p[256];
+
+	if (!home)
+		home = "/tmp";
+	snprintf(p, sizeof(p), "%s/%s", home, sub);
+	if (mkdir(p, 0755) < 0 && errno != EEXIST)
+		return -1;
+	snprintf(out, out_sz, "%s/%s/Camera", home, sub);
+	if (mkdir(out, 0755) < 0 && errno != EEXIST)
+		return -1;
+	return 0;
+}
+
+/* children: default signals, no inherited camera fds beyond stdio */
+static void child_setup(void)
+{
+	signal(SIGPIPE, SIG_DFL);
+	signal(SIGINT, SIG_DFL);
+	signal(SIGTERM, SIG_DFL);
+	setpgid(0, 0);
+}
+
+/* write n bytes to a non-blocking fd; gives up on stop or a long stall */
+static int rec_write_frame(int fd, const uint8_t *p, size_t n)
+{
+	uint64_t stall_from = 0;
+
 	while (n > 0) {
 		ssize_t r = write(fd, p, n);
-		if (r < 0) {
-			if (errno == EINTR) continue;
-			return -1;
+
+		if (r > 0) {
+			p += r;
+			n -= (size_t)r;
+			stall_from = 0;
+			continue;
 		}
-		p += r;
-		n -= (size_t)r;
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0 && errno != EAGAIN)
+			return -1;			/* EPIPE: the encoder is gone */
+		if (!stall_from)
+			stall_from = now_ms();
+		else if (now_ms() - stall_from > REC_STALL_MS)
+			return -1;
+		struct pollfd pf = { .fd = fd, .events = POLLOUT };
+		poll(&pf, 1, 100);
+		if (rec_stop_flag && now_ms() - stall_from > 500)
+			return -1;
 	}
 	return 0;
 }
@@ -644,38 +787,81 @@ static void *rec_writer_thread(void *arg)
 	(void)arg;
 	size_t local_cap = (size_t)rec_w * rec_h * 3 / 2;
 	uint8_t *local = malloc(local_cap);
-	if (!local) return NULL;
+	int have = 0;
+	uint64_t t0 = 0, tick = 0;
 
+	if (!local) {
+		rec_error = 1;
+		return NULL;
+	}
 	for (;;) {
 		pthread_mutex_lock(&rec_mtx);
-		while (!rec_has_frame && !rec_stop_flag)
-			pthread_cond_wait(&rec_cv, &rec_mtx);
-		if (rec_stop_flag && !rec_has_frame) {
+		if (!have) {			/* wait for the first frame */
+			while (!rec_has_frame && !rec_stop_flag)
+				pthread_cond_wait(&rec_cv, &rec_mtx);
+		} else {			/* wait for the next 1/30 s tick */
+			uint64_t due = t0 + (tick * 1000) / REC_FPS;
+			struct timespec ts;
+
+			clock_gettime(CLOCK_REALTIME, &ts);
+			int64_t wait_ms = (int64_t)due - (int64_t)now_ms();
+			if (wait_ms > 0) {
+				ts.tv_sec += wait_ms / 1000;
+				ts.tv_nsec += (wait_ms % 1000) * 1000000L;
+				if (ts.tv_nsec >= 1000000000L) {
+					ts.tv_sec++;
+					ts.tv_nsec -= 1000000000L;
+				}
+				while (!rec_stop_flag &&
+				       pthread_cond_timedwait(&rec_cv, &rec_mtx, &ts) == 0 &&
+				       now_ms() < due)
+					;
+			}
+		}
+		if (rec_stop_flag) {
 			pthread_mutex_unlock(&rec_mtx);
 			break;
 		}
-		uint32_t w = rec_w, h = rec_h, s = rec_stride;
-		if (s == w) {
-			size_t need = (size_t)w * h * 3 / 2;
-			if (need > rec_slot_len) need = rec_slot_len;
-			memcpy(local, rec_slot, need);
-		} else {
-			uint8_t *dst = local;
-			for (uint32_t y = 0; y < h; y++) {
-				memcpy(dst, rec_slot + (size_t)y * s, w);
-				dst += w;
+		int fresh = rec_has_frame;
+		if (fresh) {
+			uint32_t w = rec_w, h = rec_h, s = rec_stride;
+			if (s == w) {
+				size_t need = (size_t)w * h * 3 / 2;
+				if (need > rec_slot_len) need = rec_slot_len;
+				memcpy(local, rec_slot, need);
+			} else {
+				uint8_t *dst = local;
+				for (uint32_t y = 0; y < h; y++) {
+					memcpy(dst, rec_slot + (size_t)y * s, w);
+					dst += w;
+				}
+				uint32_t cw = w / 2, ch = h / 2, cs = s / 2;
+				const uint8_t *u = rec_slot + (size_t)s * h;
+				const uint8_t *v = u + (size_t)cs * ch;
+				for (uint32_t y = 0; y < ch; y++) { memcpy(dst, u + (size_t)y * cs, cw); dst += cw; }
+				for (uint32_t y = 0; y < ch; y++) { memcpy(dst, v + (size_t)y * cs, cw); dst += cw; }
 			}
-			uint32_t cw = w / 2, ch = h / 2, cs = s / 2;
-			const uint8_t *u = rec_slot + (size_t)s * h;
-			const uint8_t *v = u + (size_t)cs * ch;
-			for (uint32_t y = 0; y < ch; y++) { memcpy(dst, u + (size_t)y * cs, cw); dst += cw; }
-			for (uint32_t y = 0; y < ch; y++) { memcpy(dst, v + (size_t)y * cs, cw); dst += cw; }
+			rec_has_frame = 0;
 		}
-		rec_has_frame = 0;
 		pthread_mutex_unlock(&rec_mtx);
 
-		if (rec_fd >= 0 && write_all(rec_fd, local, local_cap) < 0)
+		if (!have) {
+			have = 1;
+			t0 = now_ms();
+			tick = 0;
+		}
+		if (!fresh)
+			rec_frames_dup++;
+		if (rec_write_frame(rec_fd, local, local_cap) < 0) {
+			rec_error = 1;
 			break;
+		}
+		rec_frames_written++;
+		tick++;
+		/* far behind (encoder slower than real time): skip ticks, keep the clock */
+		uint64_t now = now_ms();
+		if (now > t0 + (tick * 1000) / REC_FPS + 500)
+			tick = ((now - t0) * REC_FPS) / 1000;
 	}
 	free(local);
 	return NULL;
@@ -683,9 +869,9 @@ static void *rec_writer_thread(void *arg)
 
 static void rec_feed_frame(const uint8_t *yuv, size_t len)
 {
-	if (!rec_active) return;
-	if (pthread_mutex_trylock(&rec_mtx) != 0) return; /* drop frame rather than stall preview */
-	if (!rec_has_frame && rec_slot && len > 0) {
+	if (rec_state != REC_RUNNING) return;
+	if (pthread_mutex_trylock(&rec_mtx) != 0) return; /* never stall the preview */
+	if (rec_slot && len > 0) {
 		size_t cp = len < rec_slot_cap ? len : rec_slot_cap;
 		memcpy(rec_slot, yuv, cp);
 		rec_slot_len = cp;
@@ -695,62 +881,363 @@ static void rec_feed_frame(const uint8_t *yuv, size_t len)
 	pthread_mutex_unlock(&rec_mtx);
 }
 
+/*
+ * Shorter shutter while recording: motion stays sharp in dim light (more
+ * gain/noise instead). The kernel AE parameter is made writable for the
+ * video group by a udev rule; without it this silently does nothing.
+ */
+#define AE_MAX_EXP_PARAM "/sys/module/tegra_video/parameters/isp_ae_max_exp_us"
+#define REC_MAX_EXP_US 10000	/* 1/100 s */
+static long rec_saved_max_exp = -1;
+
+static long ae_max_exp_get(void)
+{
+	FILE *f = fopen(AE_MAX_EXP_PARAM, "r");
+	long v = -1;
+
+	if (!f)
+		return -1;
+	if (fscanf(f, "%ld", &v) != 1)
+		v = -1;
+	fclose(f);
+	return v;
+}
+
+static void ae_max_exp_set(long v)
+{
+	FILE *f = fopen(AE_MAX_EXP_PARAM, "w");
+
+	if (f) {
+		fprintf(f, "%ld\n", v);
+		fclose(f);
+	}
+}
+
+static void rec_exposure_cap(int on)
+{
+	if (on) {
+		rec_saved_max_exp = ae_max_exp_get();
+		if (rec_saved_max_exp == REC_MAX_EXP_US)	/* left over from a crash */
+			rec_saved_max_exp = 0;
+		if (rec_saved_max_exp >= 0)
+			ae_max_exp_set(REC_MAX_EXP_US);
+	} else if (rec_saved_max_exp >= 0) {
+		ae_max_exp_set(rec_saved_max_exp);
+		rec_saved_max_exp = -1;
+	}
+}
+
+/* the idle inhibitor (keeps the screen on while recording) lives with the Wayland code */
+static void rec_idle_inhibit(int on);
+
+/* argv prefix that blocks system sleep while the child runs (if available) */
+static int sleep_inhibit_argv(const char **argv)
+{
+	if (!in_path("systemd-inhibit"))
+		return 0;
+	argv[0] = "systemd-inhibit";
+	argv[1] = "--what=sleep:handle-lid-switch";
+	argv[2] = "--who=Camera";
+	argv[3] = "--why=Recording a video";
+	argv[4] = "--mode=block";
+	return 5;
+}
+
+static int audio_available(void)
+{
+	const char *rt = getenv("XDG_RUNTIME_DIR");
+	char p[256];
+
+	if (getenv("PULSE_SERVER"))
+		return 1;
+	if (!rt)
+		return 0;
+	snprintf(p, sizeof(p), "%s/pulse/native", rt);
+	return access(p, F_OK) == 0;
+}
+
+/* common ffmpeg output options: fragmented MP4 that survives a kill */
+#define FFMPEG_MP4_OUT "-movflags", "+frag_keyframe+empty_moov+default_base_moof"
+
+/*
+ * Hardware path: raw I420 -> milux-venc -> ffmpeg (copy + AAC). The picture is
+ * turned upright by the encoder (180 degrees, incl. the rear sensor's
+ * mounting) or by MP4 rotation metadata (90/270). Returns 0 and consumes
+ * pfd[0] on success; on failure pfd[0] is still open.
+ */
+static int rec_start_hw(int pfd[2], const char *size, const char *outpath)
+{
+	int mid[2];
+	int rot_cw = (disp_rot + 90) % 360;	/* same convention as save_rot_filter() */
+	int flip = (cur_cam == CAM_REAR && rear_bggr_flipped) ? 1 : 0;
+	char rot[16], rate[32], fps[8];
+
+	if (rot_cw == 180) {
+		flip ^= 1;
+		rot_cw = 0;
+	}
+	snprintf(rot, sizeof(rot), "%d", (360 - rot_cw) % 360);	/* counter-clockwise */
+	snprintf(rate, sizeof(rate), "%d", rec_w * rec_h > 1280 * 720 ? 24000000 : 12000000);
+	snprintf(fps, sizeof(fps), "%d", REC_FPS);
+
+	if (pipe2(mid, O_CLOEXEC) < 0)
+		return -1;
+
+	pid_t vpid = fork();
+	if (vpid == 0) {
+		child_setup();
+		dup2(pfd[0], 0);
+		dup2(mid[1], 1);
+		int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0) { dup2(devnull, 2); close(devnull); }
+		const char *argv[] = { "milux-venc", "-s", size, "-r", fps, "-b", rate,
+				       flip ? "-f" : NULL, NULL };
+		execvp("milux-venc", (char *const *)argv);
+		_exit(127);
+	}
+	if (vpid < 0) {
+		close(mid[0]); close(mid[1]);
+		return -1;
+	}
+
+	char setts[48];
+	snprintf(setts, sizeof(setts), "setts=ts=N/(%d*TB)", REC_FPS);
+	pid_t pid = fork();
+	if (pid == 0) {
+		child_setup();
+		dup2(mid[0], 0);
+		int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0) { dup2(devnull, 1); dup2(devnull, 2); close(devnull); }
+		const char *argv[64];
+		int i = sleep_inhibit_argv(argv);
+		const char *base[] = {
+			"ffmpeg", "-y", "-loglevel", "error",
+			"-display_rotation:v:0", rot,
+			"-f", "h264", "-framerate", fps, "-i", "-",
+			NULL };
+		for (int k = 0; base[k]; k++) argv[i++] = base[k];
+		if (!rec_no_audio) {
+			const char *a[] = { "-f", "pulse", "-i", "default",
+					    "-map", "0:v", "-map", "1:a",
+					    "-af", "asetpts=PTS-STARTPTS",
+					    "-c:a", "aac", "-b:a", "96k", "-ac", "1",
+					    "-shortest", NULL };
+			for (int k = 0; a[k]; k++) argv[i++] = a[k];
+		}
+		/* raw H.264 has no timestamps: frame N at N/30 s */
+		const char *v[] = { "-c:v", "copy", "-bsf:v", setts, FFMPEG_MP4_OUT, outpath, NULL };
+		for (int k = 0; v[k]; k++) argv[i++] = v[k];
+		argv[i] = NULL;
+		execvp(argv[0], (char *const *)argv);
+		_exit(127);
+	}
+	close(mid[0]);
+	close(mid[1]);
+	if (pid < 0) {
+		kill(-vpid, SIGTERM);
+		waitpid(vpid, NULL, 0);
+		return -1;
+	}
+	close(pfd[0]);
+	rec_venc_pid = vpid;
+	rec_pid = pid;
+	return 0;
+}
+
+/* CPU path: ffmpeg libx264 (zoom crop, rotation and flips as filters) */
+static int rec_start_x264(int pfd[2], const char *size, const char *outpath, const char *vf)
+{
+	char fps[8];
+
+	snprintf(fps, sizeof(fps), "%d", REC_FPS);
+	pid_t pid = fork();
+	if (pid == 0) {
+		child_setup();
+		dup2(pfd[0], 0);
+		int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0) { dup2(devnull, 1); dup2(devnull, 2); close(devnull); }
+		const char *argv[80];
+		int i = sleep_inhibit_argv(argv);
+		const char *base[] = { "ffmpeg", "-y", "-loglevel", "error",
+				       "-f", "rawvideo", "-pix_fmt", "yuv420p",
+				       "-s", size, "-r", fps, "-i", "-", NULL };
+		for (int k = 0; base[k]; k++) argv[i++] = base[k];
+		if (!rec_no_audio) {
+			const char *a[] = { "-f", "pulse", "-i", "default",
+					    "-map", "0:v", "-map", "1:a",
+					    "-af", "asetpts=PTS-STARTPTS",
+					    "-c:a", "aac", "-b:a", "96k", "-ac", "1",
+					    "-shortest", NULL };
+			for (int k = 0; a[k]; k++) argv[i++] = a[k];
+		}
+		if (vf[0]) { argv[i++] = "-vf"; argv[i++] = vf; }
+		const char *v[] = { "-c:v", "libx264", "-preset", "ultrafast",
+				    "-tune", "zerolatency", "-crf", "24", "-threads", "2",
+				    FFMPEG_MP4_OUT, outpath, NULL };
+		for (int k = 0; v[k]; k++) argv[i++] = v[k];
+		argv[i] = NULL;
+		execvp(argv[0], (char *const *)argv);
+		_exit(127);
+	}
+	if (pid < 0)
+		return -1;
+	close(pfd[0]);
+	rec_venc_pid = -1;
+	rec_pid = pid;
+	return 0;
+}
+
+static void rec_finish(int ok);
+
+/* stop feeding; the encoders finish in the background (rec_poll) */
 static void rec_stop(void)
 {
-	if (!rec_active) return;
-	rec_active = 0;
+	if (rec_state != REC_RUNNING) return;
 	pthread_mutex_lock(&rec_mtx);
 	rec_stop_flag = 1;
 	pthread_cond_signal(&rec_cv);
 	pthread_mutex_unlock(&rec_mtx);
-	pthread_join(rec_thr, NULL);
-	if (rec_fd >= 0) { close(rec_fd); rec_fd = -1; }
-	int st = 0;
-	if (rec_pid > 0) {
-		waitpid(rec_pid, &st, 0);
+	pthread_join(rec_thr, NULL);		/* bounded: the writer polls with timeouts */
+	if (rec_fd >= 0) { close(rec_fd); rec_fd = -1; }	/* EOF -> encoders finish */
+	rec_exposure_cap(0);
+	rec_idle_inhibit(0);
+	rec_active = 0;
+	rec_state = REC_FINISHING;
+	rec_finish_start_ms = now_ms();
+	show_toast("Saving video...", REC_FINISH_TIMEOUT_MS);
+}
+
+static void rec_finish(int ok)
+{
+	char msg[200];
+
+	settings_save();
+	rec_state = REC_IDLE;
+	rec_active = 0;
+	if (ok) {
+		snprintf(msg, sizeof(msg), "Saved %s%s", rec_out_name,
+			 rec_no_audio ? " (no sound)" : "");
+		show_toast(msg, 2600);
+	} else {
+		snprintf(msg, sizeof(msg), "Video may be incomplete: %s", rec_out_name);
+		show_toast(msg, 4000);
+	}
+}
+
+/* called every main-loop iteration */
+static void rec_poll(void)
+{
+	int st;
+
+	if (rec_state == REC_RUNNING) {
+		int died = 0;
+
+		if (rec_venc_pid > 0 && waitpid(rec_venc_pid, &st, WNOHANG) == rec_venc_pid) {
+			rec_venc_pid = -1;
+			died = 1;
+		}
+		if (rec_pid > 0 && waitpid(rec_pid, &st, WNOHANG) == rec_pid) {
+			rec_pid = -1;
+			died = 1;
+		}
+		uint64_t t = now_ms();
+		if (t - rec_last_space_check_ms > 2000) {
+			rec_last_space_check_ms = t;
+			if (free_bytes(rec_out_dir) < REC_MIN_FREE_RUN) {
+				rec_stop();
+				show_toast("Storage almost full: recording stopped", 4000);
+				return;
+			}
+		}
+		if (died || rec_error) {
+			rec_stop();
+			show_toast(died ? "Recording stopped: the encoder exited"
+					: "Recording stopped: the encoder stalled", 4000);
+		}
+		return;
+	}
+	if (rec_state != REC_FINISHING)
+		return;
+
+	static int venc_ok = 1, ff_ok = 1;
+	if (rec_venc_pid > 0 && waitpid(rec_venc_pid, &st, WNOHANG) == rec_venc_pid) {
+		venc_ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+		rec_venc_pid = -1;
+	}
+	if (rec_pid > 0 && waitpid(rec_pid, &st, WNOHANG) == rec_pid) {
+		ff_ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
 		rec_pid = -1;
 	}
-	if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
-		char msg[160];
-		snprintf(msg, sizeof(msg), "Saved %s", rec_out_name);
-		show_toast(msg, 2400);
-	} else {
-		show_toast("Video encode failed", 2400);
+	if (rec_venc_pid <= 0 && rec_pid <= 0) {
+		rec_finish(venc_ok && ff_ok && !rec_error);
+		venc_ok = ff_ok = 1;
+		return;
 	}
+	if (now_ms() - rec_finish_start_ms > REC_FINISH_TIMEOUT_MS) {
+		/* fragments already on disk stay playable */
+		if (rec_venc_pid > 0) kill(-rec_venc_pid, SIGKILL);
+		if (rec_pid > 0) kill(-rec_pid, SIGTERM);
+	}
+}
+
+/* exit path: finish any recording synchronously (bounded) */
+static void rec_shutdown(void)
+{
+	rec_stop();
+	for (int i = 0; i < 100 && rec_state == REC_FINISHING; i++) {
+		rec_poll();
+		usleep(50000);
+	}
+	if (rec_state == REC_FINISHING) {
+		if (rec_venc_pid > 0) kill(-rec_venc_pid, SIGKILL);
+		if (rec_pid > 0) kill(-rec_pid, SIGTERM);
+	}
+	rec_exposure_cap(0);
 }
 
 static void rec_start(void)
 {
-	if (rec_active || !streaming) return;
-	const char *home = getenv("HOME");
-	if (!home) home = "/tmp";
-	char pdir[256], outdir[256];
-	snprintf(pdir, sizeof(pdir), "%s/Videos", home);
-	mkdir(pdir, 0755);
-	snprintf(outdir, sizeof(outdir), "%s/Videos/Camera", home);
-	mkdir(outdir, 0755);
-
-	time_t t = time(NULL);
-	struct tm tm;
-	localtime_r(&t, &tm);
-	snprintf(rec_out_name, sizeof(rec_out_name), "VID_%04d%02d%02d_%02d%02d%02d.mp4",
-		 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-		 tm.tm_hour, tm.tm_min, tm.tm_sec);
 	char outpath[512];
-	snprintf(outpath, sizeof(outpath), "%s/%s", outdir, rec_out_name);
+
+	if (rec_state != REC_IDLE) {
+		if (rec_state == REC_FINISHING)
+			show_toast("Still saving the last video...", 1500);
+		return;
+	}
+	if (!streaming) {
+		show_toast("Camera not ready", 1500);
+		return;
+	}
+	if (!in_path("ffmpeg")) {
+		show_toast("Can't record: ffmpeg is not installed", 3000);
+		return;
+	}
+	if (media_dir(rec_out_dir, sizeof(rec_out_dir), "Videos") < 0) {
+		show_toast("Can't create ~/Videos/Camera", 3000);
+		return;
+	}
+	if (free_bytes(rec_out_dir) < REC_MIN_FREE_START) {
+		show_toast("Not enough free storage to record", 3000);
+		return;
+	}
+	unique_name(rec_out_name, sizeof(rec_out_name), rec_out_dir, "VID", "mp4");
+	snprintf(outpath, sizeof(outpath), "%s/%s", rec_out_dir, rec_out_name);
 
 	size_t need = (size_t)cam_stride * cam_h * 3 / 2;
 	if (need > rec_slot_cap) {
 		uint8_t *ns = realloc(rec_slot, need);
-		if (!ns) { show_toast("OOM for video", 2000); return; }
+		if (!ns) { show_toast("Out of memory", 2000); return; }
 		rec_slot = ns;
 		rec_slot_cap = need;
 	}
 
 	int pfd[2];
-	if (pipe2(pfd, O_CLOEXEC) < 0) { show_toast("Pipe failed", 2000); return; }
+	if (pipe2(pfd, O_CLOEXEC) < 0) { show_toast("Can't start recording", 2000); return; }
+	fcntl(pfd[1], F_SETFL, fcntl(pfd[1], F_GETFL) | O_NONBLOCK);
+	fcntl(pfd[1], F_SETPIPE_SZ, 1 << 20);
 
 	rec_w = cam_w; rec_h = cam_h; rec_stride = cam_stride;
+	rec_no_audio = !audio_available();
 	char szbuf[32], vf[160] = "";
 	snprintf(szbuf, sizeof(szbuf), "%ux%u", rec_w, rec_h);
 	float z = zoom_val;
@@ -759,63 +1246,51 @@ static void rec_start(void)
 	int cx = ((int)rec_w - cw) / 2;
 	int cy = ((int)rec_h - ch) / 2;
 	if (cur_cam == CAM_REAR && rear_bggr_flipped && z > 1.01f)
-		snprintf(vf, sizeof(vf), "hflip,vflip,crop=%d:%d:%d:%d,scale=1280:720", cw, ch, cx, cy);
+		snprintf(vf, sizeof(vf), "hflip,vflip,crop=%d:%d:%d:%d,scale=%u:%u", cw, ch, cx, cy, rec_w, rec_h);
 	else if (cur_cam == CAM_REAR && rear_bggr_flipped)
 		snprintf(vf, sizeof(vf), "hflip,vflip");
 	else if (z > 1.01f)
-		snprintf(vf, sizeof(vf), "crop=%d:%d:%d:%d,scale=1280:720", cw, ch, cx, cy);
+		snprintf(vf, sizeof(vf), "crop=%d:%d:%d:%d,scale=%u:%u", cw, ch, cx, cy, rec_w, rec_h);
 	if (save_rot_filter()[0]) {
 		size_t n = strlen(vf);
 		snprintf(vf + n, sizeof(vf) - n, "%s%s", n ? "," : "", save_rot_filter());
 	}
 
-	pid_t pid = fork();
-	if (pid == 0) {
-		dup2(pfd[0], 0);
+	rec_hw = 0;
+	if (z <= 1.01f && rec_w % 16 == 0 && rec_w <= 1920 && rec_h <= 1088 &&
+	    !getenv("MILUX_CAMERA_X264") && access("/dev/tegra-msenc", R_OK | W_OK) == 0 &&
+	    in_path("milux-venc") && rec_start_hw(pfd, szbuf, outpath) == 0) {
+		rec_hw = 1;
+	} else if (rec_start_x264(pfd, szbuf, outpath, vf) < 0) {
 		close(pfd[0]);
 		close(pfd[1]);
-		int devnull = open("/dev/null", O_RDWR);
-		if (devnull >= 0) { dup2(devnull, 1); dup2(devnull, 2); close(devnull); }
-		/* Build argv: rawvideo from stdin + PulseAudio mic -> libx264 ultrafast + AAC MP4 */
-		const char *argv[64];
-		int i = 0;
-		argv[i++] = "ffmpeg";
-		argv[i++] = "-y";
-		argv[i++] = "-use_wallclock_as_timestamps"; argv[i++] = "1";
-		argv[i++] = "-f"; argv[i++] = "rawvideo";
-		argv[i++] = "-pix_fmt"; argv[i++] = "yuv420p";
-		argv[i++] = "-s"; argv[i++] = szbuf;
-		argv[i++] = "-r"; argv[i++] = "30";
-		argv[i++] = "-i"; argv[i++] = "-";
-		argv[i++] = "-f"; argv[i++] = "pulse";
-		argv[i++] = "-i"; argv[i++] = "default";
-		argv[i++] = "-map"; argv[i++] = "0:v";
-		argv[i++] = "-map"; argv[i++] = "1:a";
-		if (vf[0]) { argv[i++] = "-vf"; argv[i++] = vf; }
-		argv[i++] = "-c:v"; argv[i++] = "libx264";
-		argv[i++] = "-preset"; argv[i++] = "ultrafast";
-		argv[i++] = "-tune"; argv[i++] = "zerolatency";
-		argv[i++] = "-crf"; argv[i++] = "24";
-		argv[i++] = "-threads"; argv[i++] = "2";
-		argv[i++] = "-c:a"; argv[i++] = "aac";
-		argv[i++] = "-b:a"; argv[i++] = "96k";
-		argv[i++] = "-ac"; argv[i++] = "1";
-		argv[i++] = "-shortest";
-		argv[i++] = "-movflags"; argv[i++] = "+faststart";
-		argv[i++] = outpath;
-		argv[i++] = NULL;
-		execvp("ffmpeg", (char *const *)argv);
-		_exit(127);
+		show_toast("Can't start the video encoder", 2500);
+		return;
 	}
-	close(pfd[0]);
-	if (pid < 0) { close(pfd[1]); show_toast("Failed to start ffmpeg", 2000); return; }
-	rec_pid = pid;
+
 	rec_fd = pfd[1];
 	rec_has_frame = 0;
 	rec_stop_flag = 0;
+	rec_error = 0;
+	rec_frames_written = rec_frames_dup = 0;
+	if (pthread_create(&rec_thr, NULL, rec_writer_thread, NULL) != 0) {
+		close(rec_fd);
+		rec_fd = -1;
+		rec_state = REC_FINISHING;
+		rec_finish_start_ms = now_ms();
+		show_toast("Can't start recording", 2500);
+		return;
+	}
 	rec_start_ms = now_ms();
+	rec_last_space_check_ms = rec_start_ms;
+	rec_state = REC_RUNNING;
 	rec_active = 1;
-	pthread_create(&rec_thr, NULL, rec_writer_thread, NULL);
+	snprintf(last_media, sizeof(last_media), "%s", outpath);
+	rec_thumb_pending = 1;
+	rec_exposure_cap(1);
+	rec_idle_inhibit(1);
+	if (rec_no_audio)
+		show_toast("No microphone: recording without sound", 2500);
 }
 
 /* ---------- photo saving (non-blocking ffmpeg) ---------- */
@@ -843,44 +1318,51 @@ static void save_i420_to_jpeg(const uint8_t *data, size_t len, uint32_t w, uint3
 		show_toast("Saving previous photo...", 1200);
 		return;
 	}
+	char outdir[256], cachedir[256], pdir[256];
 	const char *home = getenv("HOME");
 	if (!home) home = "/tmp";
-	char pdir[256], outdir[256], cachedir[256];
-	snprintf(pdir, sizeof(pdir), "%s/Pictures", home);
-	mkdir(pdir, 0755);
-	snprintf(outdir, sizeof(outdir), "%s/Pictures/Camera", home);
-	mkdir(outdir, 0755);
+	if (media_dir(outdir, sizeof(outdir), "Pictures") < 0) {
+		show_toast("Can't create ~/Pictures/Camera", 3000);
+		return;
+	}
+	if (free_bytes(outdir) < (64ULL << 20)) {
+		show_toast("Storage full: photo not saved", 3000);
+		return;
+	}
 	snprintf(pdir, sizeof(pdir), "%s/.cache", home);
 	mkdir(pdir, 0755);
 	snprintf(cachedir, sizeof(cachedir), "%s/.cache/milux-camera", home);
 	mkdir(cachedir, 0755);
 
-	time_t t = time(NULL);
-	struct tm tm;
-	localtime_r(&t, &tm);
-	snprintf(enc_out_name, sizeof(enc_out_name), "IMG_%04d%02d%02d_%02d%02d%02d.jpg",
-		 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-		 tm.tm_hour, tm.tm_min, tm.tm_sec);
+	unique_name(enc_out_name, sizeof(enc_out_name), outdir, "IMG", "jpg");
 	char outpath[512];
 	snprintf(outpath, sizeof(outpath), "%s/%s", outdir, enc_out_name);
-	snprintf(enc_raw_path, sizeof(enc_raw_path), "%s/cap.yuv", cachedir);
+	snprintf(enc_raw_path, sizeof(enc_raw_path), "%s/cap-%d.yuv", cachedir, (int)getpid());
 
 	FILE *f = fopen(enc_raw_path, "wb");
-	if (!f) { show_toast("Write error", 2000); return; }
+	if (!f) { show_toast("Can't write the photo", 2000); return; }
+	size_t want = 0, wrote = 0;
 	if (stride == w) {
 		size_t need = (size_t)w * h * 3 / 2;
 		if (need > len) need = len;
-		fwrite(data, 1, need, f);
+		want += need;
+		wrote += fwrite(data, 1, need, f);
 	} else {
-		for (uint32_t y = 0; y < h; y++)
-			fwrite(data + (size_t)y * stride, 1, w, f);
+		for (uint32_t y = 0; y < h; y++) {
+			want += w;
+			wrote += fwrite(data + (size_t)y * stride, 1, w, f);
+		}
 		uint32_t cw = w / 2, ch = h / 2, cs = stride / 2;
 		const uint8_t *u = data + (size_t)stride * h;
 		const uint8_t *v = u + (size_t)cs * ch;
-		for (uint32_t y = 0; y < ch; y++) fwrite(u + (size_t)y * cs, 1, cw, f);
-		for (uint32_t y = 0; y < ch; y++) fwrite(v + (size_t)y * cs, 1, cw, f);
+		for (uint32_t y = 0; y < ch; y++) { want += cw; wrote += fwrite(u + (size_t)y * cs, 1, cw, f); }
+		for (uint32_t y = 0; y < ch; y++) { want += cw; wrote += fwrite(v + (size_t)y * cs, 1, cw, f); }
 	}
-	fclose(f);
+	if (fclose(f) != 0 || wrote != want) {
+		unlink(enc_raw_path);
+		show_toast("Storage error: photo not saved", 3000);
+		return;
+	}
 
 	char szbuf[32], vf[160] = "";
 	snprintf(szbuf, sizeof(szbuf), "%ux%u", w, h);
@@ -902,6 +1384,7 @@ static void save_i420_to_jpeg(const uint8_t *data, size_t len, uint32_t w, uint3
 
 	pid_t pid = fork();
 	if (pid == 0) {
+		child_setup();
 		int devnull = open("/dev/null", O_RDWR);
 		if (devnull >= 0) { dup2(devnull, 0); dup2(devnull, 1); dup2(devnull, 2); close(devnull); }
 		if (vf[0])
@@ -913,6 +1396,12 @@ static void save_i420_to_jpeg(const uint8_t *data, size_t len, uint32_t w, uint3
 		_exit(127);
 	} else if (pid > 0) {
 		enc_pid = pid;
+		snprintf(last_media, sizeof(last_media), "%s", outpath);
+		make_thumb(data, w, h, stride);
+		settings_save();
+	} else {
+		unlink(enc_raw_path);
+		show_toast("Can't start the photo encoder", 2500);
 	}
 }
 
@@ -921,7 +1410,10 @@ static void capture_photo_maxres(void)
 	uint32_t rw = max_w[cur_cam];
 	uint32_t rh = max_h[cur_cam];
 	int saved_cam = cur_cam;
-	if (cam_start(saved_cam, rw, rh) == 0) {
+	cam_no_gpu = 1;
+	int full_ok = cam_start(saved_cam, rw, rh) == 0;
+	cam_no_gpu = 0;
+	if (full_ok) {
 		struct pollfd pfd = { .fd = vfd, .events = POLLIN };
 		int got = 0;
 		for (int i = 0; i < 8; i++) {
@@ -939,8 +1431,11 @@ static void capture_photo_maxres(void)
 			if (got) break;
 		}
 		if (!got) show_toast("Full-res capture failed", 2000);
+	} else {
+		show_toast("Full-res capture failed", 2000);
 	}
-	cam_start(saved_cam, PREVIEW_W, PREVIEW_H);
+	if (cam_start(saved_cam, PREVIEW_W, PREVIEW_H) < 0)
+		show_toast("Camera unavailable - retrying", 2500);	/* the watchdog retries */
 }
 
 /* ---------- double-buffered Wayland shm ---------- */
@@ -962,9 +1457,23 @@ static struct wp_viewport *vport;
 static struct { int x, y, w, h, tr; float z; int sw, sh; } vgeo = { -1, -1, -1, -1, -1, -1.0f, -1, -1 };
 static struct xdg_surface *xdg_surf;
 static struct xdg_toplevel *toplevel;
+static struct zwp_idle_inhibit_manager_v1 *idle_mgr;
+static struct zwp_idle_inhibitor_v1 *idle_inh;
+
+/* keep the screen on while recording */
+static void rec_idle_inhibit(int on)
+{
+	if (on && idle_mgr && surf && !idle_inh) {
+		idle_inh = zwp_idle_inhibit_manager_v1_create_inhibitor(idle_mgr, surf);
+	} else if (!on && idle_inh) {
+		zwp_idle_inhibitor_v1_destroy(idle_inh);
+		idle_inh = NULL;
+	}
+}
 
 static int win_w = 1024, win_h = 768;
-static int configured, quit_flag;
+static int configured;
+static volatile sig_atomic_t quit_flag;
 
 struct shm_slot {
 	struct wl_buffer *buf;
@@ -1393,6 +1902,7 @@ static void blit_preview(const uint8_t *yuv, uint32_t sw, uint32_t sh, uint32_t 
 	uint32_t uv_stride = sstride >> 1;
 
 	if (rot % 180) {
+		if (!rx_lut || !ry_lut) return;
 		/* turned 90/270: each display row is one source column */
 		for (int dy = 0; dy < dh; dy++) {
 			int sx = rx_lut[dy], cx = sx >> 1;
@@ -1435,6 +1945,251 @@ static void blit_preview(const uint8_t *yuv, uint32_t sw, uint32_t sh, uint32_t 
 	}
 }
 
+/* ---------- camera-app features: settings, thumbnail, timer, grid, sound ---------- */
+#define THUMB 88
+static int grid_on = 0;
+static int timer_s = 0;			/* self-timer: 0, 3, 10 */
+static int sound_on = 1;
+static uint64_t countdown_end_ms = 0;
+static uint32_t thumb_px[THUMB * THUMB];
+static int thumb_valid = 0;
+static struct rect btn_timer, btn_grid, btn_thumb;
+static unsigned long long storage_free_cache = ~0ULL;
+static uint64_t storage_checked_ms = 0;
+
+static void settings_path(char *out, size_t n)
+{
+	const char *cfg = getenv("XDG_CONFIG_HOME");
+	const char *home = getenv("HOME");
+
+	if (cfg && *cfg)
+		snprintf(out, n, "%s/milux-camera/settings", cfg);
+	else
+		snprintf(out, n, "%s/.config/milux-camera/settings", home ? home : "/tmp");
+}
+
+static void settings_save(void)
+{
+	char p[300], tmp[310], dir[300];
+
+	settings_path(p, sizeof(p));
+	snprintf(dir, sizeof(dir), "%s", p);
+	char *sl = strrchr(dir, '/');
+	if (sl) {
+		*sl = 0;
+		char *s2 = strrchr(dir, '/');
+		if (s2) { *s2 = 0; mkdir(dir, 0755); *s2 = '/'; }
+		mkdir(dir, 0755);
+	}
+	snprintf(tmp, sizeof(tmp), "%s.tmp", p);
+	FILE *f = fopen(tmp, "w");
+	if (!f)
+		return;
+	fprintf(f, "camera=%s\nmode=%s\nstill=%s\ngrid=%d\ntimer=%d\nsound=%d\nlast=%s\n",
+		cur_cam == CAM_FRONT ? "front" : "rear", video_mode ? "video" : "photo",
+		max_res_still ? "max" : "720p", grid_on, timer_s, sound_on, last_media);
+	if (fclose(f) == 0)
+		rename(tmp, p);
+	else
+		unlink(tmp);
+}
+
+static void settings_load(void)
+{
+	char p[300], line[600];
+
+	settings_path(p, sizeof(p));
+	FILE *f = fopen(p, "r");
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		char *v = strchr(line, '=');
+		if (!v)
+			continue;
+		*v++ = 0;
+		v[strcspn(v, "\n")] = 0;
+		if (!strcmp(line, "camera")) cur_cam = strcmp(v, "front") ? CAM_REAR : CAM_FRONT;
+		else if (!strcmp(line, "mode")) video_mode = !strcmp(v, "video");
+		else if (!strcmp(line, "still")) max_res_still = !strcmp(v, "max");
+		else if (!strcmp(line, "grid")) grid_on = atoi(v) ? 1 : 0;
+		else if (!strcmp(line, "timer")) { timer_s = atoi(v); if (timer_s != 3 && timer_s != 10) timer_s = 0; }
+		else if (!strcmp(line, "sound")) sound_on = atoi(v) ? 1 : 0;
+		else if (!strcmp(line, "last") && access(v, R_OK) == 0) snprintf(last_media, sizeof(last_media), "%s", v);
+	}
+	fclose(f);
+}
+
+/* newest IMG_* / VID_* in ~/Pictures/Camera and ~/Videos/Camera (first run) */
+static void find_last_media(void)
+{
+	const char *home = getenv("HOME");
+	const char *subs[] = { "Pictures/Camera", "Videos/Camera" };
+	time_t best = 0;
+
+	if (last_media[0] || !home)
+		return;
+	for (int k = 0; k < 2; k++) {
+		char dir[300];
+		snprintf(dir, sizeof(dir), "%s/%s", home, subs[k]);
+		DIR *d = opendir(dir);
+		struct dirent *e;
+		if (!d)
+			continue;
+		while ((e = readdir(d))) {
+			char p[600];
+			struct stat st;
+			if (strncmp(e->d_name, "IMG_", 4) && strncmp(e->d_name, "VID_", 4))
+				continue;
+			snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+			if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_mtime > best) {
+				best = st.st_mtime;
+				snprintf(last_media, sizeof(last_media), "%s", p);
+			}
+		}
+		closedir(d);
+	}
+}
+
+static void spawn_detached(const char *const *argv)
+{
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		/* grandchild: nobody has to reap it */
+		if (fork() != 0)
+			_exit(0);
+		child_setup();
+		setsid();
+		int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0) { dup2(devnull, 0); dup2(devnull, 1); dup2(devnull, 2); close(devnull); }
+		execvp(argv[0], (char *const *)argv);
+		_exit(127);
+	}
+	if (pid > 0)
+		waitpid(pid, NULL, 0);
+}
+
+static void play_shutter(void)
+{
+	static const char snd[] = "/usr/share/sounds/freedesktop/stereo/camera-shutter.oga";
+
+	if (!sound_on || access(snd, R_OK) != 0 || !in_path("paplay"))
+		return;
+	const char *argv[] = { "paplay", snd, NULL };
+	spawn_detached(argv);
+}
+
+static void open_last_media(void)
+{
+	if (!last_media[0]) {
+		show_toast("No photos or videos yet", 1500);
+		return;
+	}
+	if (rec_state != REC_IDLE && strstr(last_media, rec_out_name)) {
+		show_toast("Still saving the video...", 1500);
+		return;
+	}
+	if (access(last_media, R_OK) != 0) {
+		show_toast("The last file is gone", 1500);
+		last_media[0] = 0;
+		thumb_valid = 0;
+		return;
+	}
+	const char *argv[] = { "xdg-open", last_media, NULL };
+	spawn_detached(argv);
+}
+
+/*
+ * THUMB x THUMB centre square of the frame as it will be saved: the rear
+ * sensor's 180 degree mounting, the screen rotation and the zoom crop.
+ */
+static void make_thumb(const uint8_t *yuv, uint32_t w, uint32_t h, uint32_t stride)
+{
+	int rot = (disp_rot + 90) % 360;	/* same as save_rot_filter() */
+	int flip = cur_cam == CAM_REAR && rear_bggr_flipped;
+	uint32_t uw = (rot % 180) ? h : w, uh = (rot % 180) ? w : h;
+	uint32_t side = uw < uh ? uw : uh;
+	float z = zoom_val > 1.0f ? zoom_val : 1.0f;
+	const uint8_t *U = yuv + (size_t)stride * h, *V = U + (size_t)(stride / 2) * (h / 2);
+
+	for (int ty = 0; ty < THUMB; ty++) {
+		for (int tx = 0; tx < THUMB; tx++) {
+			/* point in the upright, zoom-cropped image */
+			float X = uw / 2.0f + ((tx + 0.5f) / THUMB - 0.5f) * side / z;
+			float Y = uh / 2.0f + ((ty + 0.5f) / THUMB - 0.5f) * side / z;
+			int ix, iy, X_ = (int)X, Y_ = (int)Y;
+
+			switch (rot) {	/* undo the clockwise turn */
+			case 90:  ix = Y_;                iy = (int)h - 1 - X_; break;
+			case 180: ix = (int)w - 1 - X_;   iy = (int)h - 1 - Y_; break;
+			case 270: ix = (int)w - 1 - Y_;   iy = X_; break;
+			default:  ix = X_;                iy = Y_; break;
+			}
+			if (flip) { ix = (int)w - 1 - ix; iy = (int)h - 1 - iy; }
+			if (ix < 0) ix = 0;
+			if (iy < 0) iy = 0;
+			if (ix >= (int)w) ix = w - 1;
+			if (iy >= (int)h) iy = h - 1;
+			int yy = yuv[(size_t)iy * stride + ix];
+			int u = U[(size_t)(iy / 2) * (stride / 2) + ix / 2] - 128;
+			int v = V[(size_t)(iy / 2) * (stride / 2) + ix / 2] - 128;
+			thumb_px[ty * THUMB + tx] = 0xff000000u |
+				(clamp8(yy + ((359 * v) >> 8)) << 16) |
+				(clamp8(yy - ((88 * u + 183 * v) >> 8)) << 8) |
+				clamp8(yy + ((454 * u) >> 8));
+		}
+	}
+	thumb_valid = 1;
+}
+
+static void draw_thumb(struct rect r)
+{
+	if (thumb_valid) {
+		for (int y = 0; y < THUMB && r.y + y < fb_h; y++) {
+			if (r.y + y < 0) continue;
+			uint32_t *row = fb + (size_t)(r.y + y) * fb_w + r.x;
+			for (int x = 0; x < THUMB && r.x + x < fb_w; x++)
+				row[x] = thumb_px[y * THUMB + x];
+		}
+		draw_rect_outline(r.x - 2, r.y - 2, THUMB + 4, THUMB + 4, 2, 0xf2f2f5);
+	} else if (last_media[0]) {
+		fill_round(r, 14, 0x2c2e36, 230);
+		draw_text_centered(r, strstr(last_media, ".mp4") ? "VIDEO" : "PHOTO", 16, 0xf2f2f5);
+	}
+}
+
+static void start_countdown(void)
+{
+	countdown_end_ms = now_ms() + (uint64_t)timer_s * 1000;
+}
+
+static void storage_text(char *out, size_t n)
+{
+	uint64_t t = now_ms();
+
+	out[0] = 0;
+	if (t - storage_checked_ms > 5000 || storage_free_cache == ~0ULL) {
+		char dir[256];
+		storage_checked_ms = t;
+		if (media_dir(dir, sizeof(dir), "Videos") == 0)
+			storage_free_cache = free_bytes(dir);
+	}
+	if (storage_free_cache == ~0ULL)
+		return;
+	if (video_mode) {
+		double bps = (cam_w * cam_h > 1280 * 720 ? 24e6 : 12e6) + 96e3;
+		double secs = (double)(storage_free_cache > REC_MIN_FREE_RUN ?
+				       storage_free_cache - REC_MIN_FREE_RUN : 0) * 8 / bps;
+		unsigned long m = (unsigned long)(secs / 60);
+		if (m >= 60)
+			snprintf(out, n, "%luh %02lum left", m / 60, m % 60);
+		else
+			snprintf(out, n, "%lu min left", m);
+	} else {
+		snprintf(out, n, "%.1f GB free", storage_free_cache / 1e9);
+	}
+}
+
 static void render_ui(const uint8_t *frame_yuv)
 {
 	if (!configured) return;
@@ -1464,16 +2219,63 @@ static void render_ui(const uint8_t *frame_yuv)
 		fill_round(badge, 12, ((t / 500) & 1) ? 0xc0202b : 0x6e141a, 220);
 		draw_text_centered(badge, info, 20, 0xffffff);
 	} else {
-		snprintf(info, sizeof(info), "%s  %ux%u  %.0f fps",
-			 cur_cam == CAM_FRONT ? "FRONT" : "REAR", cam_w, cam_h, cur_fps);
-		struct rect badge = { 16, 16, 268, 38 };
+		char st[40];
+		storage_text(st, sizeof(st));
+		snprintf(info, sizeof(info), "%s  %ux%u  %.0f fps%s%s",
+			 cur_cam == CAM_FRONT ? "FRONT" : "REAR", cam_w, cam_h, cur_fps,
+			 st[0] ? "  |  " : "", st);
+		struct rect badge = { 16, 16, st[0] ? 430 : 268, 38 };
+		if (badge.x + badge.w > fb_w / 2 - 74)
+			badge.w = fb_w / 2 - 74 - badge.x;
 		fill_round(badge, 12, 0x000000, 145);
-		draw_text_centered(badge, info, 20, 0xf2f2f5);
+		draw_text_centered(badge, info, st[0] ? 17 : 20, 0xf2f2f5);
 	}
 
 	btn_close = (struct rect){ fb_w - 64, 16, 48, 38 };
 	fill_round(btn_close, 12, 0x000000, 155);
 	draw_text_centered(btn_close, "X", 22, 0xf2f2f5);
+
+	/* rule-of-thirds grid over the picture */
+	if (grid_on && prev_rect.w > 0) {
+		for (int k = 1; k < 3; k++) {
+			struct rect vl = { prev_rect.x + prev_rect.w * k / 3 - 1, prev_rect.y, 2, prev_rect.h };
+			struct rect hl = { prev_rect.x, prev_rect.y + prev_rect.h * k / 3 - 1, prev_rect.w, 2 };
+			fill_round(vl, 0, 0xffffff, 110);
+			fill_round(hl, 0, 0xffffff, 110);
+		}
+	}
+
+	/* timer and grid toggles next to the mode button */
+	{
+		int tx0 = fb_w / 2 + 76, ty0 = 16;
+		if (tx0 + 212 > fb_w - 72) { tx0 = fb_w - 72 - 212; ty0 = 62; }
+		btn_timer = (struct rect){ tx0, ty0, 104, 38 };
+		btn_grid = (struct rect){ tx0 + 110, ty0, 100, 38 };
+		char tt[16];
+		snprintf(tt, sizeof(tt), timer_s ? "TIMER %ds" : "TIMER", timer_s);
+		fill_round(btn_timer, 12, timer_s ? 0x4f7cff : 0x000000, timer_s ? 230 : 155);
+		draw_text_centered(btn_timer, tt, 17, 0xf2f2f5);
+		fill_round(btn_grid, 12, grid_on ? 0x4f7cff : 0x000000, grid_on ? 230 : 155);
+		draw_text_centered(btn_grid, "GRID", 17, 0xf2f2f5);
+	}
+
+	/* last photo/video: tap to open */
+	btn_thumb = (struct rect){ fb_w - 16 - THUMB, 108, THUMB, THUMB };
+	if (thumb_valid || last_media[0])
+		draw_thumb(btn_thumb);
+	else
+		btn_thumb = (struct rect){ 0, 0, 0, 0 };
+
+	/* self-timer countdown */
+	if (countdown_end_ms) {
+		int left = (int)((countdown_end_ms - t + 999) / 1000);
+		if (countdown_end_ms <= t) left = 0;
+		char ct[8];
+		snprintf(ct, sizeof(ct), "%d", left);
+		struct rect cr = { prev_rect.x + prev_rect.w / 2 - 70, prev_rect.y + prev_rect.h / 2 - 70, 140, 140 };
+		fill_round(cr, 70, 0x000000, 150);
+		draw_text_centered(cr, ct, 80, 0xffffff);
+	}
 
 	/* Bottom control strip */
 	int by = fb_h - 102;
@@ -1612,35 +2414,98 @@ static void zoom_step(float d)
 	lut_zoom_val = -1.0f;
 }
 
+static void do_shutter_now(void);
+static void do_shutter(void)
+{
+	if (countdown_end_ms) {			/* second tap cancels the self-timer */
+		countdown_end_ms = 0;
+		show_toast("Timer cancelled", 1000);
+		return;
+	}
+	if (timer_s && !rec_active && !(video_mode && rec_state == REC_FINISHING) &&
+	    !(!video_mode && enc_pid > 0) && streaming) {
+		start_countdown();
+		return;
+	}
+	do_shutter_now();
+}
+
+static void do_shutter_now(void)
+{
+	if (video_mode) {
+		if (rec_active) rec_stop();
+		else rec_start();
+		return;
+	}
+	if (enc_pid > 0) {
+		show_toast("Saving the previous photo...", 1200);
+		return;
+	}
+	if (!streaming) {
+		show_toast("Camera not ready", 1200);
+		return;
+	}
+	flash_until_ms = now_ms() + 100;
+	play_shutter();
+	if (max_res_still)
+		capture_photo_maxres();
+	else
+		capture_pending = 1;
+}
+
+static void do_mode_toggle(void)
+{
+	if (rec_active) {
+		show_toast("Stop the recording first", 1500);
+		return;
+	}
+	video_mode = !video_mode;
+	show_toast(video_mode ? "Mode: Video (720p30 MP4)" : "Mode: Photo", 1200);
+	settings_save();
+}
+
+static void do_flip(void)
+{
+	int prev = cur_cam, next = cur_cam == CAM_FRONT ? CAM_REAR : CAM_FRONT;
+
+	if (rec_active) {
+		show_toast("Stop the recording first", 1500);
+		return;
+	}
+	af_state = AF_IDLE;
+	zoom_val = 1.0f;
+	lut_zoom_val = -1.0f;
+	if (cam_start(next, PREVIEW_W, PREVIEW_H) < 0) {
+		if (cam_start(prev, PREVIEW_W, PREVIEW_H) == 0)
+			show_toast(next == CAM_FRONT ? "Front camera unavailable" : "Rear camera unavailable", 2500);
+	}	settings_save();
+}
+
 static void handle_tap(int x, int y)
 {
+	if (cam_busy) return;
 	if (hit(btn_close, x, y)) {
-		rec_stop();
 		quit_flag = 1;
 	} else if (hit(btn_shutter, x, y)) {
-		if (video_mode) {
-			if (rec_active) rec_stop();
-			else rec_start();
-		} else {
-			flash_until_ms = now_ms() + 100;
-			if (max_res_still)
-				capture_photo_maxres();
-			else
-				capture_pending = 1;
-		}
+		do_shutter();
 	} else if (hit(btn_mode, x, y)) {
-		if (rec_active) rec_stop();
-		video_mode = !video_mode;
-		show_toast(video_mode ? "Mode: Video (720p30 MP4)" : "Mode: Photo", 1200);
+		do_mode_toggle();
 	} else if (hit(btn_flip, x, y)) {
-		if (rec_active) rec_stop();
-		af_state = AF_IDLE;
-		zoom_val = 1.0f;
-		lut_zoom_val = -1.0f;
-		cam_start(cur_cam == CAM_FRONT ? CAM_REAR : CAM_FRONT, PREVIEW_W, PREVIEW_H);
+		do_flip();
+	} else if (hit(btn_timer, x, y)) {
+		timer_s = timer_s == 0 ? 3 : timer_s == 3 ? 10 : 0;
+		countdown_end_ms = 0;
+		show_toast(timer_s ? (timer_s == 3 ? "Self-timer: 3 s" : "Self-timer: 10 s") : "Self-timer off", 1000);
+		settings_save();
+	} else if (hit(btn_grid, x, y)) {
+		grid_on = !grid_on;
+		settings_save();
+	} else if (btn_thumb.w && hit(btn_thumb, x, y)) {
+		open_last_media();
 	} else if (!video_mode && hit(btn_res, x, y)) {
 		max_res_still = !max_res_still;
 		show_toast(max_res_still ? "Still: MAX resolution" : "Still: 720p fast", 1200);
+		settings_save();
 	} else if (hit(btn_zoom, x, y)) {
 		/* tap zoom badge to reset to 1.0x (or bump to 2.0x if already at 1.0x) */
 		zoom_val = (zoom_val > 1.05f) ? 1.0f : 2.0f;
@@ -1767,23 +2632,26 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t tm, uin
 {
 	(void)d;(void)k;(void)s;(void)tm;
 	if (st != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+	if (cam_busy) return;
 	if (key == KEY_ESC || key == KEY_Q) quit_flag = 1;
-	else if (key == KEY_SPACE || key == KEY_ENTER) {
-		if (video_mode) { if (rec_active) rec_stop(); else rec_start(); }
-		else {
-			flash_until_ms = now_ms() + 100;
-			if (max_res_still) capture_photo_maxres();
-			else capture_pending = 1;
-		}
+	else if (key == KEY_SPACE || key == KEY_ENTER || key == KEY_CAMERA ||
+		 key == KEY_VOLUMEUP || key == KEY_VOLUMEDOWN) {
+		do_shutter();
 	} else if (key == KEY_V) {
-		if (rec_active) rec_stop();
-		video_mode = !video_mode;
-		show_toast(video_mode ? "Mode: Video (720p30 MP4)" : "Mode: Photo", 1200);
+		do_mode_toggle();
 	} else if (key == KEY_F) {
-		if (rec_active) rec_stop();
-		af_state = AF_IDLE; zoom_val = 1.0f; lut_zoom_val = -1.0f;
-		cam_start(cur_cam == CAM_FRONT ? CAM_REAR : CAM_FRONT, PREVIEW_W, PREVIEW_H);
-	} else if (key == KEY_R) max_res_still = !max_res_still;
+		do_flip();
+	} else if (key == KEY_R && !video_mode) {
+		max_res_still = !max_res_still;
+		show_toast(max_res_still ? "Still: MAX resolution" : "Still: 720p fast", 1200);
+		settings_save();
+	} else if (key == KEY_G) {
+		grid_on = !grid_on;
+		settings_save();
+	} else if (key == KEY_T) {
+		timer_s = timer_s == 0 ? 3 : timer_s == 3 ? 10 : 0;
+		settings_save();
+	}
 	else if (key == KEY_EQUAL || key == KEY_KPPLUS) { zoom_val += 0.2f; if (zoom_val > ZOOM_MAX) zoom_val = ZOOM_MAX; lut_zoom_val = -1.0f; }
 	else if (key == KEY_MINUS || key == KEY_KPMINUS) { zoom_val -= 0.2f; if (zoom_val < ZOOM_MIN) zoom_val = ZOOM_MIN; lut_zoom_val = -1.0f; }
 	else if (key == KEY_A && cur_cam == CAM_REAR) af_start(0, 0);
@@ -1849,6 +2717,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
 		viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface, 1);
 	} else if (!strcmp(iface, zwp_linux_dmabuf_v1_interface.name)) {
 		dmabuf = wl_registry_bind(reg, name, &zwp_linux_dmabuf_v1_interface, ver < 3 ? ver : 3);
+	} else if (!strcmp(iface, zwp_idle_inhibit_manager_v1_interface.name)) {
+		idle_mgr = wl_registry_bind(reg, name, &zwp_idle_inhibit_manager_v1_interface, 1);
 	} else if (!strcmp(iface, wl_output_interface.name) && !output) {
 		output = wl_registry_bind(reg, name, &wl_output_interface, ver < 2 ? ver : 2);
 		wl_output_add_listener(output, &out_l, NULL);
@@ -1862,14 +2732,21 @@ static void on_sig(int s) { (void)s; quit_flag = 1; }
 int main(int argc, char **argv)
 {
 	int print_fps = 0;
+	settings_load();
+	find_last_media();
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--front")) cur_cam = CAM_FRONT;
 		else if (!strcmp(argv[i], "--rear")) cur_cam = CAM_REAR;
 		else if (!strcmp(argv[i], "--fps")) print_fps = 1;
 	}
-	signal(SIGINT, on_sig);
-	signal(SIGTERM, on_sig);
+	struct sigaction sa = { .sa_handler = on_sig };	/* no SA_RESTART: wake the loop */
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGHUP, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
+	if (ae_max_exp_get() == REC_MAX_EXP_US)	/* left over from a crash */
+		ae_max_exp_set(0);
 
 	font_init();
 	discover_devices();
@@ -1907,11 +2784,24 @@ int main(int argc, char **argv)
 	if (cur_cam == CAM_REAR) af_start(0, 0);
 
 	int wl_fd = wl_display_get_fd(dpy);
+	uint64_t last_frame_ms = now_ms(), restart_at_ms = 0;
+	int restarts = 0, have_frame = 0;
+	if (!streaming)
+		restart_at_ms = now_ms() + 2000;	/* camera failed to open: retry */
 	while (!quit_flag) {
 		check_encoder();
-		while (wl_display_prepare_read(dpy) != 0)
-			wl_display_dispatch_pending(dpy);
-		wl_display_flush(dpy);
+		rec_poll();
+
+		/* Wayland: a broken connection ends the app (cleanly) */
+		int wl_dead = 0;
+		while (wl_display_prepare_read(dpy) != 0) {
+			if (wl_display_dispatch_pending(dpy) < 0) { wl_dead = 1; break; }
+		}
+		if (wl_dead) break;
+		if (wl_display_flush(dpy) < 0 && errno != EAGAIN) {
+			wl_display_cancel_read(dpy);
+			break;
+		}
 
 		struct pollfd pfds[2] = {
 			{ .fd = wl_fd, .events = POLLIN },
@@ -1919,11 +2809,45 @@ int main(int argc, char **argv)
 		};
 		int nfds = (vfd >= 0) ? 2 : 1;
 		int r = poll(pfds, nfds, 33);
-		if (r > 0 && (pfds[0].revents & POLLIN)) {
-			wl_display_read_events(dpy);
-			wl_display_dispatch_pending(dpy);
+		if (r > 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
+			if (wl_display_read_events(dpy) < 0 || wl_display_dispatch_pending(dpy) < 0)
+				break;
 		} else {
 			wl_display_cancel_read(dpy);
+		}
+		uint64_t tnow = now_ms();
+		if (countdown_end_ms && tnow >= countdown_end_ms) {
+			countdown_end_ms = 0;
+			do_shutter_now();
+		}
+
+		/* camera watchdog: no frames for 2.5 s, or a device error -> restart */
+		int cam_err = vfd >= 0 && (pfds[1].revents & (POLLERR | POLLHUP)) &&
+			      !(pfds[1].revents & POLLIN);
+		if (streaming && !cam_busy && (cam_err || tnow - last_frame_ms > 2500) && !restart_at_ms) {
+			fprintf(stderr, "milux-camera: camera %s, restarting\n",
+				cam_err ? "error" : "stalled");
+			cam_stop();
+			restart_at_ms = tnow + (restarts < 3 ? 300 : 3000);
+			show_toast("Camera not responding, restarting...", 2500);
+		}
+		if (!streaming && !restart_at_ms && !cam_busy)
+			restart_at_ms = tnow + 1500;
+		if (restart_at_ms && tnow >= restart_at_ms && !cam_busy) {
+			restart_at_ms = 0;
+			restarts++;
+			if (cam_start(cur_cam, PREVIEW_W, PREVIEW_H) == 0) {
+				last_frame_ms = now_ms();
+			} else {
+				restart_at_ms = tnow + (restarts < 5 ? 1000 : 5000);
+				show_toast("Camera unavailable - retrying", 2500);
+			}
+		}
+
+		/* keep the UI alive (toasts, REC timer, errors) when frames don't come */
+		if (tnow - last_ui_ms >= 250 && (tnow - last_frame_ms > 300 || !streaming)) {
+			last_ui_ms = tnow;
+			render_ui(gpu_preview ? NULL : (have_frame ? cached_frame : NULL));
 		}
 
 		if (vfd >= 0 && (pfds[1].revents & POLLIN)) {
@@ -1933,6 +2857,15 @@ int main(int argc, char **argv)
 			};
 			if (xioctl(vfd, VIDIOC_DQBUF, &buf) == 0) {
 				int held = 0;
+				if (buf.index >= n_vbufs) {
+					continue;
+				}
+				if (buf.flags & V4L2_BUF_FLAG_ERROR)
+					buf.bytesused = 0;	/* corrupt frame: drop, requeue */
+				if (buf.bytesused > 0) {
+					last_frame_ms = now_ms();
+					restarts = 0;
+				}
 				if (buf.bytesused > 0 && gpu_preview) {
 					const uint8_t *src = vbufs[buf.index].ptr;
 					int caf = caf_wants_frame();
@@ -1948,6 +2881,10 @@ int main(int argc, char **argv)
 						if (caf)
 							caf_feed_frame(src);
 						rec_feed_frame(src, buf.bytesused);
+						if (rec_thumb_pending) {
+							rec_thumb_pending = 0;
+							make_thumb(src, cam_w, cam_h, cam_stride);
+						}
 					}
 					if (capture_pending) {
 						capture_pending = 0;
@@ -1957,7 +2894,8 @@ int main(int argc, char **argv)
 					uint64_t tn = now_ms();
 					int busy_ui = af_state == AF_COARSE || af_state == AF_FINE ||
 						      tn < af_lock_until_ms || tn < toast_until_ms ||
-						      tn < flash_until_ms || zoom_dragging || focus_dragging;
+						      tn < flash_until_ms || zoom_dragging || focus_dragging ||
+						      rec_active || countdown_end_ms;
 					if (tn - last_ui_ms >= (busy_ui ? 66u : 500u)) {
 						last_ui_ms = tn;
 						render_ui(NULL);
@@ -1968,19 +2906,25 @@ int main(int argc, char **argv)
 						size_t cp = buf.bytesused < cached_frame_cap ? buf.bytesused : cached_frame_cap;
 						memcpy(cached_frame, src, cp);
 						src = cached_frame;
+						have_frame = 1;
 					}
 					af_feed_frame(src);
 					if (caf_wants_frame())
 						caf_feed_frame(src);
 					rec_feed_frame(src, buf.bytesused);
+					if (rec_thumb_pending) {
+						rec_thumb_pending = 0;
+						make_thumb(src, cam_w, cam_h, cam_stride);
+					}
 					if (capture_pending) {
 						capture_pending = 0;
 						save_i420_to_jpeg(src, buf.bytesused, cam_w, cam_h, cam_stride);
 					}
+					last_ui_ms = now_ms();
 					render_ui(src);
 				}
-				if (!held)
-					xioctl(vfd, VIDIOC_QBUF, &buf);
+				if (!held && xioctl(vfd, VIDIOC_QBUF, &buf) < 0)
+					fprintf(stderr, "milux-camera: QBUF failed: %s\n", strerror(errno));
 				frame_count++;
 				uint64_t t = now_ms();
 				if (t - fps_t0_ms >= 500) {
@@ -1991,14 +2935,22 @@ int main(int argc, char **argv)
 					frame_count = 0;
 					fps_t0_ms = t;
 				}
+			} else if (errno != EAGAIN) {
+				fprintf(stderr, "milux-camera: DQBUF failed: %s\n", strerror(errno));
+				last_frame_ms = 0;		/* let the watchdog restart it */
 			}
 		}
 	}
 
-	rec_stop();
+	rec_shutdown();
+	settings_save();
 	cam_stop();
 	vcm_close();
-	if (enc_pid > 0) waitpid(enc_pid, NULL, 0);
+	if (enc_pid > 0) {
+		waitpid(enc_pid, NULL, 0);	/* a JPEG takes well under a second */
+		unlink(enc_raw_path);
+	}
+	rec_idle_inhibit(0);
 	shm_destroy();
 	free(cached_frame);
 	free(rec_slot);
