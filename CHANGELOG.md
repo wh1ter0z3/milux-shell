@@ -7,6 +7,9 @@ All notable changes to the MiLux shell. Dates are UTC.
 First version as its own repository, split from the MiLux workbench on 2026-12-22.
 
 ### Added
+- EasyEye night light: `milux-easyeye` (milux-home r17) warms the screen through wlr-gamma-control and fades in
+  and out; an EasyEye tile in the quick panel (tap: on/off, long press: Warm, Warmer, Warmest); the start hook
+  (milux-shell r2) turns it back on at login. Needs a kernel with display gamma support (milux-kernel r193).
 - Licence: our own code is GPL-3.0-or-later (`LICENSE`, SPDX headers on every own source file and script); the
   Sxmo-derived hooks and `milux_soundmonitor.sh` are AGPL-3.0-only with Sxmo's header.
 - `milux-camera` package (APKBUILD).

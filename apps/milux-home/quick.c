@@ -31,9 +31,10 @@
 #define A_SCRIM TH.scrim_a           /* dim over windows */
 #define D_BLUR  TH.blur_d            /* brightness of the blurred wallpaper backdrop, /255 */
 
-#define QT_N 8                       /* tiles, 4 per row */
+#define QT_N 9                       /* tiles, 4 per row */
+#define QT_ROWS ((QT_N + 3) / 4)
 enum { QE_BRIGHT, QE_VOL, QE_T0, QE_P0 = QE_T0 + QT_N, QE_N = QE_P0 + 4, QE_HDR = QE_N, QE_HANDLE, QE_ALL };
-enum { T_WIFI, T_BT, T_ROT, T_KBD, T_RADIO, T_SHOT, T_THEME, T_SETTINGS };
+enum { T_WIFI, T_BT, T_ROT, T_KBD, T_RADIO, T_SHOT, T_THEME, T_SETTINGS, T_EYE };
 enum { P_LOCK, P_SLEEP, P_REBOOT, P_OFF };
 enum { I_BRIGHT, I_VOL, I_MUTE, I_WIFI, I_WIFI_OFF, I_BT, I_BT_OFF, I_ROTLOCK, I_ROT, I_KBD, I_RADIO, I_SHOT,
 	I_LOCK, I_SLEEP, I_REBOOT, I_OFF, I_SUN, I_AUTO, I_SETTINGS, I_VOL_LO, I_VOL_MID, I_N };
@@ -63,6 +64,7 @@ static struct {
 	long long pf_last, pf_max; int pf_n;  /* MILUX_DEBUG: frames while following the finger */
 	/* state */
 	int bright, bmax, vol, vol_known, muted, fm, wifi, wifi_known, bt, bt_known, rot_locked, fm_playing;
+	int ee_on, ee_k;                     /* EasyEye night light: milux-easyeye running, its temperature */
 	char ssid[64], bl_name[64];
 	int set_b_want, set_b_sent, set_v_want, set_v_sent;
 	int confirm;
@@ -184,6 +186,61 @@ static int rfkill_on(const char *type)        /* 1 on, 0 soft/hard blocked, -1 n
 	return r;
 }
 
+/* ---------- EasyEye (night light): milux-easyeye holds the warm gamma ramp while it runs ---------- */
+static const int ee_levels[] = { 4500, 3500, 2700 };
+static const char *const ee_names[] = { "Warm", "Warmer", "Warmest" };
+
+static void ee_path(char *p, size_t n)
+{
+	const char *cfg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+	if (cfg && *cfg) snprintf(p, n, "%s/milux/easyeye", cfg);
+	else snprintf(p, n, "%s/.config/milux/easyeye", home ? home : "");
+}
+
+static int ee_level(int k)               /* the nearest of ee_levels */
+{
+	int best = 1;
+	for (int i = 0; i < 3; i++) if (abs(ee_levels[i] - k) < abs(ee_levels[best] - k)) best = i;
+	return best;
+}
+
+static int ee_read_k(void)
+{
+	char p[PATH_MAX], b[64], st[8];
+	int k = 0;
+	ee_path(p, sizeof p);
+	if (read_small(p, b, sizeof b) <= 0 || sscanf(b, "%7s %d", st, &k) != 2) k = 0;
+	return k > 0 ? k : ee_levels[1];
+}
+
+static void ee_write(int on, int k)      /* "on|off KELVIN", also read by milux-easyeye and the start hook */
+{
+	char p[PATH_MAX];
+	ee_path(p, sizeof p);
+	char *sl = strrchr(p, '/');
+	if (sl) { *sl = 0; mkdir(p, 0755); *sl = '/'; }
+	FILE *f = fopen(p, "we");
+	if (!f) return;
+	fprintf(f, "%s %d\n", on ? "on" : "off", k);
+	fclose(f);
+}
+
+static int ee_running(void)
+{
+	DIR *d = opendir("/proc");
+	struct dirent *de;
+	int found = 0;
+	if (!d) return 0;
+	while (!found && (de = readdir(d))) {
+		char p[64], b[32];
+		if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+		snprintf(p, sizeof p, "/proc/%s/comm", de->d_name);
+		if (read_small(p, b, sizeof b) > 0 && !strncmp(b, "milux-easyeye", 13)) found = 1;
+	}
+	closedir(d);
+	return found;
+}
+
 static void q_read_state(void)
 {
 	char p[PATH_MAX];
@@ -203,6 +260,8 @@ static void q_read_state(void)
 	snprintf(p, sizeof p, "%s/sxmo_jobs/autorotate", rd ? rd : "/tmp");
 	Q.rot_locked = access(p, F_OK) != 0;
 	Q.fm = Q.fm_playing = fm_running();
+	Q.ee_on = ee_running();
+	Q.ee_k = ee_read_k();
 	if (Q.fm) {
 		char b[32];
 		snprintf(p, sizeof p, "%s/vol", fm_rundir());
@@ -358,7 +417,7 @@ static void q_layout(void)
 	int tw = (inner - 3 * 10) / 4, th = 72;
 	for (int i = 0; i < QT_N; i++)
 		q_r[QE_T0 + i] = (rect){ pad + (i % 4) * (tw + 10), y + (i / 4) * (th + 10), tw, th };
-	y += 2 * th + 10 + 14;
+	y += QT_ROWS * th + (QT_ROWS - 1) * 10 + 14;
 	int pw = (inner - 3 * 10) / 4;
 	for (int i = 0; i < 4; i++) q_r[QE_P0 + i] = (rect){ pad + i * (pw + 10), y, pw, 56 };
 	y += 56 + 12;
@@ -483,6 +542,7 @@ static void q_draw_tile(int i)
 		sub = th_mode == 2 ? (TH.light ? "Auto · light" : "Auto · dark") : TH.light ? "Light" : "Dark";
 		break;
 	case T_SETTINGS: title = "Settings"; ic = I_SETTINGS; sub = "Open"; break;
+	case T_EYE: title = "EasyEye"; on = Q.ee_on; ic = I_AUTO; sub = on ? ee_names[ee_level(Q.ee_k)] : "Off"; break;
 	}
 	round_rect(r.x, r.y, r.w, r.h, QU(16), on ? C_ACCENT : C_QTILE, on ? 255 : A_QTILE);      /* M3 large shape */
 	if (Q.elem == e && !Q.drag) round_rect(r.x, r.y, r.w, r.h, QU(16), on ? TH.on_accent : TH.state, 31);   /* 12 % state layer */
@@ -934,6 +994,20 @@ static void q_activate(int e, int longpress)
 		q_run("milux-theme cycle");             /* dark -> light -> auto; the scheme file brings it back */
 		break;
 	case QE_T0 + T_SETTINGS: q_close(); q_run_sway("milux-settings"); break;
+	case QE_T0 + T_EYE:
+		if (longpress) {                     /* next warmth, and on */
+			Q.ee_k = ee_levels[(ee_level(Q.ee_k) + 1) % 3];
+			ee_write(1, Q.ee_k);
+			if (Q.ee_on) q_run("pkill -USR1 -x milux-easyeye");
+			else q_run_sway("milux-easyeye");
+			Q.ee_on = 1;
+			break;
+		}
+		Q.ee_on = !Q.ee_on;
+		ee_write(Q.ee_on, Q.ee_k);
+		if (Q.ee_on) q_run_sway("milux-easyeye");
+		else q_run("pkill -x milux-easyeye");
+		break;
 	case QE_T0 + T_SHOT:
 		q_close();
 		snprintf(c, sizeof c, "sleep 0.6; d=\"$HOME/Pictures/Screenshots\"; mkdir -p \"$d\"; f=\"$d/$(date +%%Y%%m%%d-%%H%%M%%S).jpg\"; "

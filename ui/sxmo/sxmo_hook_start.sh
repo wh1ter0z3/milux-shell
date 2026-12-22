@@ -54,6 +54,10 @@ superctl start dunst
 # GeoClue agent (authorises apps asking for location; Wi-Fi location via BeaconDB, see 90-milux.conf)
 [ -x /usr/libexec/geoclue-2.0/demos/agent ] && setsid -f /usr/libexec/geoclue-2.0/demos/agent >/dev/null 2>&1
 
+# EasyEye night light: back on if it was on (milux-home's quick panel writes the file)
+grep -q '^on' "${XDG_CONFIG_HOME:-$HOME/.config}/milux/easyeye" 2>/dev/null && command -v milux-easyeye >/dev/null &&
+	setsid -f milux-easyeye >/dev/null 2>&1
+
 # start adaptive brightness at boot
 # superctl start sxmo_adaptivebrightness
 

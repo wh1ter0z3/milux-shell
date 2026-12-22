@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-home
 pkgver=0.1
-pkgrel=16
+pkgrel=17
 pkgdesc="MiLux home screen for Sxmo/sway: wallpaper, clock, widgets, app grid, quick settings"
 url="https://postmarketos.org"
 arch="all"
@@ -9,7 +9,7 @@ license="GPL-3.0-or-later"
 depends="font-dejavu rsvg-convert papirus-icon-theme"
 makedepends="wayland-dev wayland-protocols wlr-protocols stb"
 options="!check"
-source="milux-home.c quick.c osd.c milux-device.h milux-theme Makefile milux_home.service home.conf.example 50-milux-home.conf
+source="milux-home.c quick.c osd.c milux-easyeye.c milux-device.h milux-theme Makefile milux_home.service home.conf.example 50-milux-home.conf
 	wallpapers/aurora-portrait.jpg wallpapers/aurora-landscape.jpg wallpapers/aurora-light-portrait.jpg
 	wallpapers/aurora-light-landscape.jpg wallpapers/dunes-portrait.jpg wallpapers/dunes-landscape.jpg
 	wallpapers/orbs-portrait.jpg wallpapers/orbs-landscape.jpg"
@@ -30,11 +30,12 @@ package() {
 }
 sha512sums="
 40768f513f85a6d86657a8203eb21c0d61449cd20accca34bf35cc367d05ac8eb7493c7a48898cd8c76b26f120d1d2789aee621385e336e661cca69395143cbf  milux-home.c
-7231ec192b4bec8d313a27fa5fb57db7bb57afec222ab07349d96dc193b799fa1bc2dfb9d89da4f8c943a7d41d990e2d54672fc998caa1068b34d2ee58859f48  quick.c
+4fdab8a682085b10e19496a65d77d06524bf21b9e6faaf66bb0750f5404c6954e4259e53317ed16b2e8228188c51854ff69409cb1e23d4deba80bf649698977a  quick.c
 2bada85c3c1006ca184ea0b1ee70a35de3f7404fa6d948674c2de6fed0b0f6be9c052282e244b666c9ba30287503883113ec15ed89d7fe54eccbef8f80ca0593  osd.c
+f5415b29f1e913e42598a35e5215bbe3180fb758ebd87c657d856c8afeeef362c547bba4b99be5433472bdff0c410645a1543e4ec27d2bdf48fe64db02f3b34b  milux-easyeye.c
 a8abd32227e2cea0ddb490f049c51861f914e604beca0075632812c5f0999974b749a819451e9ae62362d6412dea8a206164ec6795d07ac9ff6e588b9f8de757  milux-device.h
 b5e79cc4a2b2b79f88850ae33cc3d92fac5de3291863d653dbdc311001edfb31d9b5a828797d65c7ee0de8f1fcd1d713951c9806e84b92640a63ed210b866d66  milux-theme
-32dc66e69f5124fcacadcd1769e7c970ff05195b05c78bff09e49369ced0730617cdf51b324a4370a37ccb6fa0c49b6ff33a9674fe32eec62e0493166d5a48f9  Makefile
+3c79191e9f699a0362ee81057aee93ad8a724e34ad335d361831899ab4f21a32904c7135f61e46221f25d836dffe7e591fe8af3a4454c6cbdc5e859e78e714e3  Makefile
 27682f9bbc66d4d7c0e9a270e8ad06a329c9de771c55f4ad8ee37c5d7e9235dc1769570b723c8aa51736285e403ca3afe816375132ee913e9314848a24de0551  milux_home.service
 2263c0c7d28936d2823cc79817407f064c37cccd7368b52c48920e5f8c07b4733dd46d2d209045bb94548ab9d5b9689ec4f1641c5afb6bf793ac1498e0bee1b5  home.conf.example
 f316780b7051c7c89bb4de5657c34f0f30c2289625c98e899121601f6b97af6b8b45a94d36361586888be9454447b8d5864a16531147c79bb03bb6fd60596274  50-milux-home.conf
