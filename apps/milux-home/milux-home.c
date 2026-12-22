@@ -111,7 +111,8 @@ typedef struct { int x, y, w, h; } rect;
 	"koreader.desktop;foot.desktop|org.gnome.Console.desktop"
 #define DEF_HIDE "foot-server.desktop;footclient.desktop;conky.desktop;geoclue-*.desktop;imv-dir.desktop;" \
 	"mobi.phosh.*;lxshortcut.desktop;libfm-pref-apps.desktop;pcmanfm-desktop-pref.desktop;" \
-	"org.freedesktop.IBus.*;rygel-preferences.desktop;user-dirs-update-gtk.desktop"
+	"org.freedesktop.IBus.*;rygel-preferences.desktop;user-dirs-update-gtk.desktop;" \
+	"sxmo-phone-menu.desktop;sxmo-zathura.desktop"     /* no modem; Papers is the document viewer */
 static struct {
 	char wallpaper[PATH_MAX];
 	char favorites[1024];
