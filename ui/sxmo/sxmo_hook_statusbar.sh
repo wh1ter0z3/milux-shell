@@ -412,18 +412,16 @@ set_notifications() {
 set_volume() {
 	VOLCMP=""
 
+	# MiLux: one icon per accessory. A headset is both the input and the output, so it shows once (instead
+	# of a headset-mic icon plus a headphones icon); the built-in mic only shows when it is muted.
+	headset=""
 	if sxmo_audio.sh mic ismuted; then
 		VOLCMP="$icon_mmc"
 	else
 		device="$(sxmo_audio.sh device getinput 2>/dev/null)"
 		port="$(printf "%b\n" "$device" | jq -r .active_port | sed 's/\[In] //')"
 		case "$port" in
-			*Headset*)
-				VOLCMP="$icon_hst"
-				;;
-			*)
-				VOLCMP="$icon_mic"
-				;;
+			*Headset*) headset=1 ;;
 		esac
 	fi
 
@@ -443,7 +441,11 @@ set_volume() {
 						# nothing for default or pulse devices
 						;;
 					*Headphone*)
-						VOLCMP="$VOLCMP $icon_hdp"
+						if [ -n "$headset" ]; then
+							VOLCMP="$VOLCMP $icon_hst"
+						else
+							VOLCMP="$VOLCMP $icon_hdp"
+						fi
 						;;
 					*Earpiece*)
 						VOLCMP="$VOLCMP $icon_ear"
@@ -462,6 +464,7 @@ set_volume() {
 	fi
 	# MiLux: one extra space after the volume glyphs; the full-volume speaker is wider and touched the state circle
 	# the gaps between components come from /usr/local/bin/sxmo_status.sh (thin space + hair space)
+	VOLCMP="${VOLCMP# }"
 	sxmobar -a volume 50 "$VOLCMP "
 }
 
