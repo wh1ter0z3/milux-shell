@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to the MiLux shell. Dates are UTC.
+
+## 0.1 (unreleased)
+
+First version as its own repository, split from the MiLux workbench on 2026-12-22.
+
+### Added
+- `milux-shell` package (`ui/APKBUILD`): installs the Sxmo hooks, helper scripts, sway snippets, systemd units and
+  the GeoClue config system-wide.
+- `milux-shell-setup`: the per-user Sxmo setup (links, hooks, sway config, profile), for a running system or an
+  image rootfs (`--rootfs DIR --user NAME`). It also installs Sxmo userscripts a device package ships in
+  `/usr/share/milux-shell/userscripts`.
+- `/etc/milux-shell/device.conf` with `ui/device.conf.example`: one per-device file for the backlight, battery,
+  charger, power meter, panel output, scale, navigation keys, modem, FM radio and cameras; read by the scripts
+  (`ui/milux-device.sh`) and the C apps (`milux-device.h`).
+- `milux-backlight floor` and a systemd preset enabling milux-boot-orientation and milux-backlight-floor.
+
+### Changed
+- No device is hard-coded any more: the Mi Pad 1 values (lcd-backlight, bq27520g4-0, bq24190-charger, DSI-1, the
+  maXTouch keys, the INA231 meter, mocha-fm, the IMX179/OV5693/AD5823 cameras) moved to the device package; without
+  them the shell auto-detects or leaves the feature out.
+- milux-camera: capture nodes, lens, rear flip, still sizes, front crop and sensor mounting come from device.conf,
+  with generic defaults (first two capture nodes, largest listed size, mounting 90/270).
+- milux-home: the FM radio card only shows when the radio app is installed.
+- milux-videos no longer depends on the Tegra-only milux-video.
+- The screen-off hooks use `milux-display` only where it is installed, else Sxmo's own display control.
+- GeoClue: the shell keeps Wi-Fi and IP location; switching off modem and GPS sources is up to the device package.
+- milux-boot-orientation and milux-backlight run from `/usr/libexec/milux-shell`.
+- APKBUILDs: no email addresses; sha512sums added; milux-home lists its wallpapers with their path.
