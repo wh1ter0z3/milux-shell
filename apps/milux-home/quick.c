@@ -331,7 +331,8 @@ static void q_job_read(int k)
 /* ---------- icons: Adwaita symbolic SVGs rendered once by rsvg-convert into the icon cache, used as masks ---------- */
 static int q_icon_svg(const char *name, char *out, size_t n)
 {
-	static const char *const cats[] = { "status", "devices", "actions", "mimetypes", "legacy", "apps", "places", "ui" };
+	static const char *const cats[] = { "status", "devices", "actions", "mimetypes", "legacy", "apps", "places", "ui",
+		"emblems", "categories" };       /* emblems: emblem-system (the Settings tile) */
 	const char *xdh = getenv("XDG_DATA_DIRS");
 	char bases[10][PATH_MAX];
 	int nb = 0;
@@ -637,6 +638,7 @@ static void q_destroy(void)
 	for (int i = 0; i < I_N; i++) { free(Q.icon[i]); Q.icon[i] = NULL; }
 	if (Q.open) quiet_until = now_ms() + QUIET_MS;      /* the closing touch must not reach the grid */
 	Q.open = Q.closing = Q.anim = Q.busy = Q.configured = Q.frame_pending = Q.pulling = 0;
+	Q.scrim_w = Q.scrim_h = 0;   /* a new scrim surface: no buffer before its first configure (protocol error) */
 	Q.down = 0; Q.elem = Q.slider = Q.confirm = -1; Q.drag = 0;
 	q_flag(0);
 	fonts_drop();
