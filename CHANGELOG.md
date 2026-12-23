@@ -31,7 +31,10 @@ First version as its own repository, split from the MiLux workbench on 2026-12-2
   with generic defaults (first two capture nodes, largest listed size, mounting 90/270).
 - milux-home: the FM radio card only shows when the radio app is installed.
 - milux-videos no longer depends on the Tegra-only milux-video.
-- The screen-off hooks use `milux-display` only where it is installed, else Sxmo's own display control.
+- `milux-display` (sway IPC, retried power-on) is part of the shell and used by the screen-off, lock and unlock
+  hooks; Sxmo's own display control only as a fallback. Before, the release hooks turned the panel off through
+  `milux-display` where it existed and on through Sxmo's way, which fails while the keyboard holds the
+  output-power object: the screen stayed dark after the power key (milux-shell r4).
 - GeoClue: the shell keeps Wi-Fi and IP location; switching off modem and GPS sources is up to the device package.
 - milux-boot-orientation and milux-backlight run from `/usr/libexec/milux-shell`.
 - APKBUILDs: no email addresses; sha512sums added; milux-home lists its wallpapers with their path.

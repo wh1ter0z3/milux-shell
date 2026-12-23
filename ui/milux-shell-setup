@@ -57,7 +57,7 @@ install -d "$H/.config/sxmo/hooks" "$H/.config/sxmo/userscripts" "$H/.config/ser
 # helper scripts: links, so package upgrades reach them (they must not live in ~/.config/sxmo/hooks: Sxmo renames
 # every file there to sxmo_hook_*.sh at login)
 for f in mocha_back.sh mocha_home.sh mocha_left.sh mocha_recents.sh mocha_vol.sh milux-kbd milux_soundmonitor.sh \
-	milux-backlight milux-devmode milux-powermenu mocha-touchbar; do
+	milux-backlight milux-display milux-devmode milux-powermenu mocha-touchbar; do
 	ln -sfn "$LX/$f" "$H/.local/bin/$f"
 done
 install -m 644 "$S/milux_soundmonitor.service" "$H/.config/services/milux_soundmonitor.service"
@@ -70,6 +70,9 @@ done
 # hooks: autorotate pause for lock (rotpause.py writes lock/screenoff/unlock; ours replace the last two), the
 # apps menu with our apps (appshook.py), then our own hooks
 python3 "$S/rotpause.py" "$D/default_hooks" "$H/.config/sxmo/hooks"
+# the lock state shows the screen too: the panel through sway and the backlight back, as in the unlock hook
+sed -i -e 's|^sxmo_wm.sh display on$|~/.local/bin/milux-backlight on\n~/.local/bin/milux-display on \|\| sxmo_wm.sh display on|' \
+	"$H/.config/sxmo/hooks/sxmo_hook_lock.sh"
 python3 "$S/appshook.py" "$D/default_hooks/sxmo_hook_apps.sh" "$H/.config/sxmo/hooks/sxmo_hook_apps.sh"
 for f in sxmo_hook_start.sh sxmo_hook_rotate.sh sxmo_hook_inputhandler.sh sxmo_hook_statusbar.sh \
 	sxmo_hook_screenoff.sh sxmo_hook_unlock.sh sxmo_wm.sh; do

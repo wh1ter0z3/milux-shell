@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# milux-display on|off: power the panel through sway IPC instead of sxmo_wm.sh (wlopm). Used by the screen-off,
+# lock and unlock hooks; without it the screen goes off and doesn't come back.
+# 1) wlopm fails ("Setting power mode for output ... failed"): the on-screen keyboard (wvkbd) already holds the one
+#    zwlr_output_power_v1 object wlroots allows per output.
+# 2) sway 1.12: the first "power on" after "power off" can do only TEST_ONLY commits and leave the output off;
+#    retrying enables it.
+# Exit status 1 when the output is still off, so callers can fall back to sxmo_wm.sh.
+export SWAYSOCK="${SWAYSOCK:-$(ls /run/user/"$(id -u)"/sway-ipc.*.sock 2>/dev/null | head -1)}"
+powered() { swaymsg -t get_outputs -r 2>/dev/null | grep -q '"power": true'; }
+case "$1" in
+	off) swaymsg -q output "*" power off ;;
+	on)
+		for _ in 1 2 3 4 5 6 7 8 9 10; do
+			swaymsg -q output "*" power on
+			powered && exit 0
+			sleep 0.1
+		done
+		exit 1 ;;
+	*) echo "usage: milux-display on|off" >&2; exit 2 ;;
+esac
