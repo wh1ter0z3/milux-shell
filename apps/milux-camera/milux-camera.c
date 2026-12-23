@@ -31,6 +31,7 @@
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <linux/videodev2.h>
+#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -1265,6 +1266,30 @@ static void rec_finish(int ok)
 	}
 }
 
+/*
+ * Recording with the CPU preview keeps the main loop busy (copying and scaling frames for the
+ * screen besides feeding the encoder); at the power budget's balanced CPU clock 1080p falls to
+ * ~22 fps. mocha-powercap's launch boost (MILUX_BOOST_FIFO, 6 s per "boost") gives the CPU the
+ * whole budget: renewed every 4 s while recording.
+ */
+static void rec_boost(void)
+{
+	static char fifo[PATH_MAX];
+	static int looked;
+	static uint64_t last;
+	uint64_t t = now_ms();
+
+	if (!looked) { looked = 1; if (!milux_conf("MILUX_BOOST_FIFO", fifo, sizeof fifo)) fifo[0] = 0; }
+	if (!fifo[0] || t - last < 4000)
+		return;
+	last = t;
+	int fd = open(fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	if (write(fd, "boost\n", 6) != 6) { /* full or gone: no boost this time */ }
+	close(fd);
+}
+
 /* called every main-loop iteration */
 static void rec_poll(void)
 {
@@ -1272,6 +1297,9 @@ static void rec_poll(void)
 
 	if (rec_state == REC_RUNNING) {
 		int died = 0;
+
+		if (!gpu_preview)
+			rec_boost();
 
 		if (rec_venc_pid > 0 && waitpid(rec_venc_pid, &st, WNOHANG) == rec_venc_pid) {
 			rec_venc_pid = -1;
@@ -3007,8 +3035,14 @@ int main(int argc, char **argv)
 	xdg_toplevel_set_title(toplevel, "Camera");
 	xdg_toplevel_set_app_id(toplevel, "milux-camera");
 	for (int i = 0; i < MAX_BUFS; i++) gbufs[i].fd = -1;
-	/* GPU preview needs Mesa with nouveau dmabuf plane offsets (MiLux 0019) */
-	gpu_preview = getenv("MILUX_CAMERA_CPU") == NULL;
+	/*
+	 * GPU preview (the camera buffers straight to the compositor) needs Mesa with nouveau
+	 * dmabuf plane offsets (MiLux 0019). Opt-in for now: when the compositor drops such a
+	 * three-plane buffer (camera closed or killed), Mesa can free its resource twice and
+	 * sway crashes (pipe_resource_destroy in dri2_destroy_image). The CPU preview gives
+	 * the compositor plain shm buffers; recording still hands the dma-bufs to the encoder.
+	 */
+	gpu_preview = getenv("MILUX_CAMERA_GPU") != NULL && getenv("MILUX_CAMERA_CPU") == NULL;
 	if (gpu_preview && subcomp && viewporter && dmabuf) {
 		vsurf = wl_compositor_create_surface(comp);
 		vsub = wl_subcompositor_get_subsurface(subcomp, vsurf, surf);
@@ -3163,6 +3197,12 @@ int main(int argc, char **argv)
 						last_ui_ms = tn;
 						render_ui(NULL);
 					}
+				} else if (buf.bytesused > 0 && rec_active && rec_sock >= 0 &&
+					   (frame_count % 3) && !capture_pending && !rec_thumb_pending &&
+					   af_state != AF_COARSE && af_state != AF_FINE) {
+					/* recording through the GPU tiler with the CPU preview: the encoder
+					 * gets every frame (below), the screen every third one (~10 fps), so
+					 * copying and scaling frames doesn't hold up the capture */
 				} else if (buf.bytesused > 0) {
 					const uint8_t *src = vbufs[buf.index].ptr;
 					if (cached_frame) {
