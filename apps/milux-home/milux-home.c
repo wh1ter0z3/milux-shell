@@ -1947,14 +1947,19 @@ static void draw_sys_card(rect r)
 {
 	if (!r.w) return;
 	widget(r, r.w < 220 * S ? "SYSTEM" : "MEMORY & STORAGE", NULL);
+	/* in use as `free` counts it: total - free - buffers - page cache - reclaimable slab. Not MemTotal - MemAvailable:
+	 * on a 32-bit HighMem kernel MemAvailable holds back the lowmem reserves and part of the cache (~0.45 GB more
+	 * "used" on the Mi Pad 1 at idle) */
 	char b[4096];
-	double mt = 0, ma = 0;
+	double mt = 0, used = 0;
 	if (read_small("/proc/meminfo", b, sizeof b) > 0) {
-		const char *p = strstr(b, "MemTotal:"), *q = strstr(b, "MemAvailable:");
-		if (p) mt = atof(p + 9) / 1048576.0;
-		if (q) ma = atof(q + 13) / 1048576.0;
+		static const char *const k[] = { "MemTotal:", "MemFree:", "Buffers:", "\nCached:", "SReclaimable:" };
+		double v[5] = { 0 };
+		for (int i = 0; i < 5; i++) { const char *p = strstr(b, k[i]); if (p) v[i] = atof(p + strlen(k[i])) / 1048576.0; }
+		mt = v[0]; used = v[0] - v[1] - v[2] - v[3] - v[4];
+		if (used < 0) used = 0;
 	}
-	sys_row(r, r.y + r.h * 39 / 76, "RAM", mt - ma, mt);
+	sys_row(r, r.y + r.h * 39 / 76, "RAM", used, mt);
 	struct statvfs v;
 	double dt = 0, du = 0;
 	if (!statvfs("/", &v)) { dt = (double)v.f_blocks * v.f_frsize / 1e9; du = (double)(v.f_blocks - v.f_bfree) * v.f_frsize / 1e9; }
