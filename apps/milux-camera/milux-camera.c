@@ -41,6 +41,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
@@ -52,12 +53,13 @@
 #include "viewporter-client-protocol.h"
 #include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "milux-device.h"
+#include "milux-venc-proto.h"
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #define STBTT_STATIC
 #include <stb_truetype.h>
 
-#define MAX_BUFS 4
+#define MAX_BUFS 6	/* ISP queue (2) + compositor + encoder, with slack */
 #define PREVIEW_W 1280
 #define PREVIEW_H 720
 /* fallback full still sizes when neither device.conf nor the driver tell (mocha's IMX179 / OV5693) */
@@ -157,6 +159,12 @@ static int cached_bufs;		/* the camera buffers are CPU-cached (non-coherent) */
 static pid_t rec_pid = -1;
 static pid_t rec_venc_pid = -1;	/* milux-venc (hardware H.264) when used */
 static int rec_hw = 0;
+static int vbuf_requeue(unsigned idx);
+/* hardware encoder fed with the capture dma-bufs (milux-venc -d): the GPU tiles them, no CPU copy */
+static int rec_sock = -1;		/* SOCK_SEQPACKET to milux-venc */
+static int rec_inflight = -1;		/* buffer index the encoder holds */
+static uint8_t rec_hold[MAX_BUFS];	/* buffer is with the encoder: not back to the capture queue */
+static int rec_thr_started;
 static void rec_exposure_cap(int on);
 static char last_media[512];		/* last photo/video (thumbnail tap opens it) */
 static int rec_thumb_pending;
@@ -991,7 +999,85 @@ static int audio_available(void)
  * mounting) or by MP4 rotation metadata (90/270). Returns 0 and consumes
  * pfd[0] on success; on failure pfd[0] is still open.
  */
-static int rec_start_hw(int pfd[2], const char *size, const char *outpath)
+/* send one message to milux-venc, with an fd attached when fd >= 0 */
+static int venc_send(int type, unsigned idx, uint32_t stride, int fd)
+{
+	struct venc_msg m = { .type = (uint32_t)type, .idx = idx, .stride = stride };
+	char cbuf[CMSG_SPACE(sizeof(int))];
+	struct iovec iov = { &m, sizeof(m) };
+	struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1 };
+
+	if (rec_sock < 0)
+		return -1;
+	if (fd >= 0) {
+		memset(cbuf, 0, sizeof(cbuf));
+		mh.msg_control = cbuf;
+		mh.msg_controllen = sizeof(cbuf);
+		struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
+		c->cmsg_level = SOL_SOCKET;
+		c->cmsg_type = SCM_RIGHTS;
+		c->cmsg_len = CMSG_LEN(sizeof(int));
+		memcpy(CMSG_DATA(c), &fd, sizeof(int));
+	}
+	return sendmsg(rec_sock, &mh, MSG_NOSIGNAL | MSG_DONTWAIT) == sizeof(m) ? 0 : -1;
+}
+
+/* the encoder's answers: buffers it is done with go back to the capture queue */
+static void rec_sock_poll(void)
+{
+	struct venc_msg m;
+
+	while (rec_sock >= 0 && recv(rec_sock, &m, sizeof(m), MSG_DONTWAIT) == sizeof(m)) {
+		if (m.type != VENC_DONE || m.idx >= MAX_BUFS)
+			continue;
+		rec_hold[m.idx] = 0;
+		if ((int)m.idx == rec_inflight)
+			rec_inflight = -1;
+		if (!gbufs[m.idx].held)
+			vbuf_requeue(m.idx);
+	}
+}
+
+/* hand every capture buffer to the encoder once (dma-buf + pitch) */
+static int rec_send_buffers(void)
+{
+	for (unsigned i = 0; i < n_vbufs; i++) {
+		int fd = gbufs[i].fd, own = 0;
+
+		if (fd < 0) {
+			struct v4l2_exportbuffer eb = {
+				.type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .index = i,
+				.flags = O_RDONLY | O_CLOEXEC,
+			};
+			if (xioctl(vfd, VIDIOC_EXPBUF, &eb) < 0)
+				return -1;
+			fd = eb.fd;
+			own = 1;
+		}
+		int err = venc_send(VENC_BUF, i, cam_stride, fd);
+		if (own)
+			close(fd);
+		if (err < 0)
+			return -1;
+	}
+	return 0;
+}
+
+/* give back what the encoder still holds (it is gone or finishing) */
+static void rec_release_holds(void)
+{
+	for (unsigned i = 0; i < MAX_BUFS; i++) {
+		if (!rec_hold[i])
+			continue;
+		rec_hold[i] = 0;
+		if (i < n_vbufs && !gbufs[i].held)
+			vbuf_requeue(i);
+	}
+	rec_inflight = -1;
+}
+
+/* sock >= 0: milux-venc -d on that socket (it answers READY or FAIL first), else raw frames on pfd */
+static int rec_start_hw(int pfd[2], int sock, const char *size, const char *outpath)
 {
 	int mid[2];
 	int rot_cw = (disp_rot + 90) % 360;	/* same convention as save_rot_filter() */
@@ -1012,18 +1098,33 @@ static int rec_start_hw(int pfd[2], const char *size, const char *outpath)
 	pid_t vpid = fork();
 	if (vpid == 0) {
 		child_setup();
-		dup2(pfd[0], 0);
+		dup2(sock >= 0 ? sock : pfd[0], 0);
 		dup2(mid[1], 1);
 		int devnull = open("/dev/null", O_RDWR);
 		if (devnull >= 0) { dup2(devnull, 2); close(devnull); }
-		const char *argv[] = { "milux-venc", "-s", size, "-r", fps, "-b", rate,
-				       flip ? "-f" : NULL, NULL };
+		const char *argv[12] = { "milux-venc", "-s", size, "-r", fps, "-b", rate };
+		int n = 7;
+		if (sock >= 0) argv[n++] = "-d";
+		if (flip) argv[n++] = "-f";
+		argv[n] = NULL;
 		execvp("milux-venc", (char *const *)argv);
 		_exit(127);
 	}
 	if (vpid < 0) {
 		close(mid[0]); close(mid[1]);
 		return -1;
+	}
+	if (sock >= 0) {
+		/* GPU, export and engine set up? Otherwise the caller falls back to the pipe */
+		struct pollfd pf = { .fd = rec_sock, .events = POLLIN };
+		struct venc_msg m = { 0 };
+		if (poll(&pf, 1, 3000) != 1 || recv(rec_sock, &m, sizeof(m), 0) != sizeof(m) ||
+		    m.type != VENC_READY || rec_send_buffers() < 0) {
+			kill(vpid, SIGTERM);
+			waitpid(vpid, NULL, 0);
+			close(mid[0]); close(mid[1]);
+			return -1;
+		}
 	}
 
 	char setts[48];
@@ -1123,8 +1224,22 @@ static void rec_stop(void)
 	rec_stop_flag = 1;
 	pthread_cond_signal(&rec_cv);
 	pthread_mutex_unlock(&rec_mtx);
-	pthread_join(rec_thr, NULL);		/* bounded: the writer polls with timeouts */
+	if (rec_thr_started)
+		pthread_join(rec_thr, NULL);	/* bounded: the writer polls with timeouts */
+	rec_thr_started = 0;
 	if (rec_fd >= 0) { close(rec_fd); rec_fd = -1; }	/* EOF -> encoders finish */
+	if (rec_sock >= 0) {
+		/* the picture in the GPU's hands first, then the end */
+		for (int i = 0; i < 20 && rec_inflight >= 0; i++) {
+			struct pollfd pf = { .fd = rec_sock, .events = POLLIN };
+			if (poll(&pf, 1, 10) > 0)
+				rec_sock_poll();
+		}
+		venc_send(VENC_END, 0, 0, -1);
+		close(rec_sock);
+		rec_sock = -1;
+		rec_release_holds();
+	}
 	rec_exposure_cap(0);
 	rec_idle_inhibit(0);
 	rec_active = 0;
@@ -1283,9 +1398,24 @@ static void rec_start(void)
 	}
 
 	rec_hw = 0;
-	if (z <= 1.01f && rec_w % 16 == 0 && rec_w <= 1920 && rec_h <= 1088 &&
-	    !getenv("MILUX_CAMERA_X264") && access("/dev/tegra-msenc", R_OK | W_OK) == 0 &&
-	    in_path("milux-venc") && rec_start_hw(pfd, szbuf, outpath) == 0) {
+	rec_inflight = -1;
+	memset(rec_hold, 0, sizeof(rec_hold));
+	int hw_ok = z <= 1.01f && rec_w % 16 == 0 && rec_w <= 1920 && rec_h <= 1088 &&
+		    !getenv("MILUX_CAMERA_X264") && access("/dev/tegra-msenc", R_OK | W_OK) == 0 &&
+		    in_path("milux-venc");
+	if (hw_ok && !getenv("MILUX_CAMERA_NO_GPU_TILER")) {
+		int sv[2];
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0) {
+			rec_sock = sv[0];
+			if (rec_start_hw(pfd, sv[1], szbuf, outpath) == 0)
+				rec_hw = 2;
+			close(sv[1]);
+			if (rec_hw != 2) { close(rec_sock); rec_sock = -1; }
+		}
+	}
+	if (rec_hw == 2) {
+		close(pfd[0]);		/* no raw frames: the encoder reads the dma-bufs */
+	} else if (hw_ok && rec_start_hw(pfd, -1, szbuf, outpath) == 0) {
 		rec_hw = 1;
 	} else if (rec_start_x264(pfd, szbuf, outpath, vf) < 0) {
 		close(pfd[0]);
@@ -1294,18 +1424,25 @@ static void rec_start(void)
 		return;
 	}
 
-	rec_fd = pfd[1];
 	rec_has_frame = 0;
 	rec_stop_flag = 0;
 	rec_error = 0;
 	rec_frames_written = rec_frames_dup = 0;
-	if (pthread_create(&rec_thr, NULL, rec_writer_thread, NULL) != 0) {
-		close(rec_fd);
+	rec_thr_started = 0;
+	if (rec_hw == 2) {
+		close(pfd[1]);		/* the encoder paces the stream itself */
 		rec_fd = -1;
-		rec_state = REC_FINISHING;
-		rec_finish_start_ms = now_ms();
-		show_toast("Can't start recording", 2500);
-		return;
+	} else {
+		rec_fd = pfd[1];
+		if (pthread_create(&rec_thr, NULL, rec_writer_thread, NULL) != 0) {
+			close(rec_fd);
+			rec_fd = -1;
+			rec_state = REC_FINISHING;
+			rec_finish_start_ms = now_ms();
+			show_toast("Can't start recording", 2500);
+			return;
+		}
+		rec_thr_started = 1;
 	}
 	rec_start_ms = now_ms();
 	rec_last_space_check_ms = rec_start_ms;
@@ -1769,6 +1906,20 @@ static void preview_to_src(int dx, int dy, int *sx, int *sy)
 #define FOURCC_YUV420 0x32315559u		/* DRM_FORMAT_YUV420, same as V4L2 YU12 */
 #define MOD_INVALID 0x00ffffffffffffffull	/* implicit (linear) layout */
 
+/* a capture buffer back to the camera (neither the screen nor the encoder holds it) */
+static int vbuf_requeue(unsigned idx)
+{
+	struct v4l2_buffer buf = {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.memory = V4L2_MEMORY_MMAP,
+		.index = idx,
+	};
+
+	if (vfd < 0 || !streaming || idx >= n_vbufs)
+		return -1;
+	return xioctl(vfd, VIDIOC_QBUF, &buf);
+}
+
 static void gbuf_release(void *data, struct wl_buffer *b)
 {
 	(void)b;
@@ -1778,7 +1929,7 @@ static void gbuf_release(void *data, struct wl_buffer *b)
 	if (!g->held)
 		return;
 	g->held = 0;
-	if (vfd >= 0 && streaming && idx < n_vbufs) {
+	if (vfd >= 0 && streaming && idx < n_vbufs && !rec_hold[idx]) {
 		/*
 		 * The compositor releases the buffer once a newer one is attached, but the GPU may
 		 * still be sampling it for the frame on its way to the screen. The camera does not
@@ -2893,12 +3044,15 @@ int main(int argc, char **argv)
 			break;
 		}
 
-		struct pollfd pfds[2] = {
+		struct pollfd pfds[3] = {
 			{ .fd = wl_fd, .events = POLLIN },
 			{ .fd = vfd, .events = POLLIN },
+			{ .fd = rec_sock, .events = POLLIN },	/* < 0: ignored by poll() */
 		};
-		int nfds = (vfd >= 0) ? 2 : 1;
+		int nfds = 3;
 		int r = poll(pfds, nfds, 33);
+		if (pfds[2].revents & POLLIN)
+			rec_sock_poll();
 		if (r > 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
 			if (wl_display_read_events(dpy) < 0 || wl_display_dispatch_pending(dpy) < 0)
 				break;
@@ -2965,7 +3119,16 @@ int main(int argc, char **argv)
 					 * camera buffer is uncached; a second 3 MB pass costs the frame rate) */
 					int rec_only = rec_active && !capture_pending && !caf && !rec_thumb_pending &&
 						       af_state != AF_COARSE && af_state != AF_FINE;
-					if (rec_only) {
+					if (rec_active && rec_sock >= 0) {
+						/* the encoder takes this buffer itself (GPU tiler) */
+						if (rec_inflight < 0 && buf.index < MAX_BUFS &&
+						    venc_send(VENC_FRAME, buf.index, 0, -1) == 0) {
+							rec_hold[buf.index] = 1;
+							rec_inflight = (int)buf.index;
+						}
+						if (rec_only)
+							need_cpu = 0;
+					} else if (rec_only) {
 						rec_feed_frame(src, buf.bytesused);
 						need_cpu = 0;
 					}
@@ -2978,7 +3141,8 @@ int main(int argc, char **argv)
 						af_feed_frame(src);
 						if (caf)
 							caf_feed_frame(src);
-						rec_feed_frame(src, buf.bytesused);
+						if (rec_sock < 0)
+							rec_feed_frame(src, buf.bytesused);
 						if (rec_thumb_pending) {
 							rec_thumb_pending = 0;
 							make_thumb(src, cam_w, cam_h, cam_stride);
@@ -3010,7 +3174,8 @@ int main(int argc, char **argv)
 					af_feed_frame(src);
 					if (caf_wants_frame())
 						caf_feed_frame(src);
-					rec_feed_frame(src, buf.bytesused);
+					if (rec_sock < 0)
+						rec_feed_frame(src, buf.bytesused);
 					if (rec_thumb_pending) {
 						rec_thumb_pending = 0;
 						make_thumb(src, cam_w, cam_h, cam_stride);
@@ -3022,7 +3187,14 @@ int main(int argc, char **argv)
 					last_ui_ms = now_ms();
 					render_ui(src);
 				}
-				if (!held && xioctl(vfd, VIDIOC_QBUF, &buf) < 0)
+				if (rec_active && rec_sock >= 0 && !gpu_preview && rec_inflight < 0 &&
+				    buf.bytesused > 0 && buf.index < MAX_BUFS &&
+				    venc_send(VENC_FRAME, buf.index, 0, -1) == 0) {
+					rec_hold[buf.index] = 1;
+					rec_inflight = (int)buf.index;
+				}
+				if (!held && !(buf.index < MAX_BUFS && rec_hold[buf.index]) &&
+				    xioctl(vfd, VIDIOC_QBUF, &buf) < 0)
 					fprintf(stderr, "milux-camera: QBUF failed: %s\n", strerror(errno));
 				frame_count++;
 				uint64_t t = now_ms();
