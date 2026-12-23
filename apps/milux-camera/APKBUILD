@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-camera
 pkgver=0.1
-pkgrel=1
+pkgrel=2
 pkgdesc="MiLux camera: fast native Wayland camera for V4L2 capture nodes that deliver YUV420"
 url="https://postmarketos.org"
 arch="all"

@@ -83,6 +83,7 @@ static int front_crop720[4], have_front_crop;
 static int cur_cam = CAM_REAR;
 static int max_res_still = 0; /* 0 = 720p fast, 1 = 5MP/8MP */
 static int video_mode = 0;    /* 0 = PHOTO, 1 = VIDEO */
+static int video_1080 = 0;    /* video: 1 = FHD 1920x1080 (the stream runs at 1080p in video mode), 0 = HD 1280x720 */
 static int vfd = -1, vcm_fd = -1;
 static struct vbuf vbufs[MAX_BUFS];
 /* GPU preview: each V4L2 buffer exported as a dmabuf and shown by the compositor */
@@ -400,6 +401,21 @@ static void cam_stop(void)
 static int cam_busy;		/* inside cam_start: ignore input that arrives meanwhile */
 static int cam_no_gpu;		/* full-res still: CPU frames only, keep GPU preview usable */
 static int cam_start_inner(int cam, uint32_t req_w, uint32_t req_h);
+static int cam_start(int cam, uint32_t req_w, uint32_t req_h);
+/* the stream size for the current mode: 1080p for rear-camera video when chosen (the ISP does ~30 fps there and
+ * MSENC encodes a 1080p frame in ~11 ms at 480 MHz); 720p otherwise (photo preview, front camera: one lane) */
+static void mode_size(int cam, uint32_t *w, uint32_t *h)
+{
+	(void)cam;
+	if (video_mode && video_1080) { *w = 1920; *h = 1080; }
+	else { *w = PREVIEW_W; *h = PREVIEW_H; }
+}
+static int cam_start_mode(int cam)
+{
+	uint32_t w, h;
+	mode_size(cam, &w, &h);
+	return cam_start(cam, w, h);
+}
 static int cam_start(int cam, uint32_t req_w, uint32_t req_h)
 {
 	if (cam_busy)
@@ -437,6 +453,12 @@ static int cam_start_inner(int cam, uint32_t req_w, uint32_t req_h)
 		if (req_w == 1280 && req_h == 720) {
 			sel.r.left = front_crop720[0]; sel.r.top = front_crop720[1];
 			sel.r.width = front_crop720[2]; sel.r.height = front_crop720[3];
+		} else if (req_w == 1920 && req_h == 1080) {
+			/* FHD: the centre of the HD window, unbinned (the sensor has no scaler in this
+			 * driver), so a narrower view than HD */
+			sel.r.left = front_crop720[0] + (front_crop720[2] - 1920) / 2;
+			sel.r.top = front_crop720[1] + (front_crop720[3] - 1080) / 2;
+			sel.r.width = 1920; sel.r.height = 1080;
 		} else {
 			sel.r.left = 0; sel.r.top = 0;
 			sel.r.width = max_w[CAM_FRONT]; sel.r.height = max_h[CAM_FRONT];
@@ -956,6 +978,10 @@ static int audio_available(void)
 	return access(p, F_OK) == 0;
 }
 
+/* recording audio: timestamps from 0, then level control like a phone's: rumble below 80 Hz off, quiet speech
+ * lifted up to +18 dB (dynaudnorm), peaks kept below 0 dB. The tablet's mics are quiet in a room (average about
+ * -30 dB); with this ~-21 dB. ~6 % of one A15 core. */
+#define REC_AUDIO_FILTER "asetpts=PTS-STARTPTS,highpass=f=80,dynaudnorm=f=150:g=15:m=8:p=0.9"
 /* common ffmpeg output options: fragmented MP4 that survives a kill */
 #define FFMPEG_MP4_OUT "-movflags", "+frag_keyframe+empty_moov+default_base_moof"
 
@@ -1019,7 +1045,7 @@ static int rec_start_hw(int pfd[2], const char *size, const char *outpath)
 		if (!rec_no_audio) {
 			const char *a[] = { "-f", "pulse", "-i", "default",
 					    "-map", "0:v", "-map", "1:a",
-					    "-af", "asetpts=PTS-STARTPTS",
+					    "-af", REC_AUDIO_FILTER,
 					    "-c:a", "aac", "-b:a", "96k", "-ac", "1",
 					    "-shortest", NULL };
 			for (int k = 0; a[k]; k++) argv[i++] = a[k];
@@ -1065,7 +1091,7 @@ static int rec_start_x264(int pfd[2], const char *size, const char *outpath, con
 		if (!rec_no_audio) {
 			const char *a[] = { "-f", "pulse", "-i", "default",
 					    "-map", "0:v", "-map", "1:a",
-					    "-af", "asetpts=PTS-STARTPTS",
+					    "-af", REC_AUDIO_FILTER,
 					    "-c:a", "aac", "-b:a", "96k", "-ac", "1",
 					    "-shortest", NULL };
 			for (int k = 0; a[k]; k++) argv[i++] = a[k];
@@ -1434,7 +1460,7 @@ static void capture_photo_maxres(void)
 	} else {
 		show_toast("Full-res capture failed", 2000);
 	}
-	if (cam_start(saved_cam, PREVIEW_W, PREVIEW_H) < 0)
+	if (cam_start_mode(saved_cam) < 0)
 		show_toast("Camera unavailable - retrying", 2500);	/* the watchdog retries */
 }
 
@@ -1770,8 +1796,16 @@ static void dp_failed(void *d, struct zwp_linux_buffer_params_v1 *p)
 { (void)d; (void)p; gpu_import_failed = 1; }
 static const struct zwp_linux_buffer_params_v1_listener dp_l = { .created = dp_created, .failed = dp_failed };
 
+static int gpu_shown;		/* a camera frame is attached to the video surface */
+static void render_ui(const uint8_t *frame);
+
 static void gpu_drop_buffers(void)
 {
+	/* paint the preview area opaque first: the hole would show the desktop until the next frame */
+	if (gpu_shown) {
+		gpu_shown = 0;
+		if (fb) render_ui(NULL);
+	}
 	if (vsurf) {
 		wl_surface_attach(vsurf, NULL, 0, 0);
 		wl_surface_commit(vsurf);
@@ -1859,6 +1893,11 @@ static int gpu_show(unsigned idx)
 		return 0;
 	gbufs[idx].held = 1;
 	wl_surface_attach(vsurf, gbufs[idx].wb, 0, 0);
+	if (!gpu_shown) {
+		gpu_shown = 1;
+		vgeo.w = -1;		/* cut the hole again, at once */
+		last_ui_ms = 0;
+	}
 	wl_surface_damage_buffer(vsurf, 0, 0, INT32_MAX, INT32_MAX);
 	wl_surface_commit(vsurf);
 	return 1;
@@ -1883,6 +1922,12 @@ static void blit_preview(const uint8_t *yuv, uint32_t sw, uint32_t sh, uint32_t 
 	if (oy + dh < fb_h) fill_rect(0, oy + dh, fb_w, fb_h - (oy + dh), bg);
 	if (ox > 0) fill_rect(0, oy, ox, dh, bg);
 	if (ox + dw < fb_w) fill_rect(ox + dw, oy, fb_w - (ox + dw), dh, bg);
+	if (gpu_preview && vsurf && !gpu_shown) {
+		/* no camera frame yet (start, camera switch): black, not the desktop through the hole */
+		fill_rect(ox, oy, dw, dh, bg);
+		draw_text_centered(prev_rect, "Starting camera...", 22, 0x8a8c94);
+		return;
+	}
 	if (gpu_preview && vsurf) {
 		/* transparent hole: the compositor shows the video surface underneath */
 		for (int j = oy; j < oy + dh && j < fb_h; j++)
@@ -1985,9 +2030,9 @@ static void settings_save(void)
 	FILE *f = fopen(tmp, "w");
 	if (!f)
 		return;
-	fprintf(f, "camera=%s\nmode=%s\nstill=%s\ngrid=%d\ntimer=%d\nsound=%d\nlast=%s\n",
+	fprintf(f, "camera=%s\nmode=%s\nstill=%s\nvideo=%s\ngrid=%d\ntimer=%d\nsound=%d\nlast=%s\n",
 		cur_cam == CAM_FRONT ? "front" : "rear", video_mode ? "video" : "photo",
-		max_res_still ? "max" : "720p", grid_on, timer_s, sound_on, last_media);
+		max_res_still ? "max" : "720p", video_1080 ? "1080" : "720", grid_on, timer_s, sound_on, last_media);
 	if (fclose(f) == 0)
 		rename(tmp, p);
 	else
@@ -2011,6 +2056,7 @@ static void settings_load(void)
 		if (!strcmp(line, "camera")) cur_cam = strcmp(v, "front") ? CAM_REAR : CAM_FRONT;
 		else if (!strcmp(line, "mode")) video_mode = !strcmp(v, "video");
 		else if (!strcmp(line, "still")) max_res_still = !strcmp(v, "max");
+		else if (!strcmp(line, "video")) video_1080 = !strcmp(v, "1080");
 		else if (!strcmp(line, "grid")) grid_on = atoi(v) ? 1 : 0;
 		else if (!strcmp(line, "timer")) { timer_s = atoi(v); if (timer_s != 3 && timer_s != 10) timer_s = 0; }
 		else if (!strcmp(line, "sound")) sound_on = atoi(v) ? 1 : 0;
@@ -2259,13 +2305,6 @@ static void render_ui(const uint8_t *frame_yuv)
 		draw_text_centered(btn_grid, "GRID", 17, 0xf2f2f5);
 	}
 
-	/* last photo/video: tap to open */
-	btn_thumb = (struct rect){ fb_w - 16 - THUMB, 108, THUMB, THUMB };
-	if (thumb_valid || last_media[0])
-		draw_thumb(btn_thumb);
-	else
-		btn_thumb = (struct rect){ 0, 0, 0, 0 };
-
 	/* self-timer countdown */
 	if (countdown_end_ms) {
 		int left = (int)((countdown_end_ms - t + 999) / 1000);
@@ -2297,13 +2336,20 @@ static void render_ui(const uint8_t *frame_yuv)
 	fill_round(btn_flip, 18, 0x2c2e36, 255);
 	draw_text_centered(btn_flip, cur_cam == CAM_FRONT ? "REAR" : "FRONT", 20, 0xf2f2f5);
 
+	/* last photo/video, bottom left beside the controls: tap to open */
+	btn_thumb = (struct rect){ 20, by, THUMB, THUMB };
+	if (thumb_valid || last_media[0])
+		draw_thumb(btn_thumb);
+	else
+		btn_thumb = (struct rect){ 0, 0, 0, 0 };
+
 	btn_res = (struct rect){ cx + 78, by + 14, 108, 60 };
 	if (!video_mode) {
 		fill_round(btn_res, 18, max_res_still ? 0x4f7cff : 0x2c2e36, 255);
-		draw_text_centered(btn_res, max_res_still ? (cur_cam == CAM_FRONT ? "5 MP" : "8 MP") : "720p", 20, 0xf2f2f5);
+		draw_text_centered(btn_res, max_res_still ? (cur_cam == CAM_FRONT ? "5 MP" : "8 MP") : "HD", 20, 0xf2f2f5);
 	} else {
-		fill_round(btn_res, 18, 0x2c2e36, 190);
-		draw_text_centered(btn_res, "MP4", 20, 0xd0d2da);
+		fill_round(btn_res, 18, video_1080 ? 0x4f7cff : 0x2c2e36, video_1080 ? 255 : 190);
+		draw_text_centered(btn_res, video_1080 ? "FHD" : "HD", 20, 0xf2f2f5);
 	}
 
 	btn_mode = (struct rect){ cx - 66, 16, 132, 38 };
@@ -2342,7 +2388,13 @@ static void render_ui(const uint8_t *frame_yuv)
 	fill_round(btn_zplus, 12, 0x000000, 165);
 	draw_text_centered(btn_zplus, "+", 26, 0xffffff);
 
-	btn_af = (struct rect){ 24, by + 14, 92, 60 };
+	/* AF between the thumbnail and FRONT/REAR, narrower when the screen is (portrait) */
+	{
+		int afw = btn_flip.x - 8 - (20 + THUMB + 8);
+		if (afw > 92) afw = 92;
+		if (afw < 56) afw = 56;
+		btn_af = (struct rect){ btn_flip.x - 8 - afw, by + 14, afw, 60 };
+	}
 	focus_track = (struct rect){ 0, 0, 0, 0 };
 	if (cur_cam == CAM_REAR && vcm_fd >= 0) {
 		fill_round(btn_af, 18, (af_state == AF_COARSE || af_state == AF_FINE) ? 0x4f7cff :
@@ -2453,6 +2505,24 @@ static void do_shutter_now(void)
 		capture_pending = 1;
 }
 
+/* the stream size follows the mode (1080p rear video): restart when it changed */
+static void restart_for_mode(void)
+{
+	uint32_t w, h;
+	mode_size(cur_cam, &w, &h);
+	if (streaming && (cam_w != w || cam_h != h) && cam_start_mode(cur_cam) < 0)
+		show_toast("Camera unavailable - retrying", 2500);
+}
+
+static void do_video_res(void)
+{
+	if (rec_active) { show_toast("Stop the recording first", 1500); return; }
+	video_1080 = !video_1080;
+	restart_for_mode();
+	show_toast(cam_w >= 1920 ? "Video: FHD 1080p" : "Video: HD 720p", 1200);
+	settings_save();
+}
+
 static void do_mode_toggle(void)
 {
 	if (rec_active) {
@@ -2460,7 +2530,8 @@ static void do_mode_toggle(void)
 		return;
 	}
 	video_mode = !video_mode;
-	show_toast(video_mode ? "Mode: Video (720p30 MP4)" : "Mode: Photo", 1200);
+	restart_for_mode();
+	show_toast(!video_mode ? "Mode: Photo" : cam_w >= 1920 ? "Mode: Video (1080p30)" : "Mode: Video (720p30)", 1200);
 	settings_save();
 }
 
@@ -2475,8 +2546,8 @@ static void do_flip(void)
 	af_state = AF_IDLE;
 	zoom_val = 1.0f;
 	lut_zoom_val = -1.0f;
-	if (cam_start(next, PREVIEW_W, PREVIEW_H) < 0) {
-		if (cam_start(prev, PREVIEW_W, PREVIEW_H) == 0)
+	if (cam_start_mode(next) < 0) {
+		if (cam_start_mode(prev) == 0)
 			show_toast(next == CAM_FRONT ? "Front camera unavailable" : "Rear camera unavailable", 2500);
 	}	settings_save();
 }
@@ -2502,6 +2573,8 @@ static void handle_tap(int x, int y)
 		settings_save();
 	} else if (btn_thumb.w && hit(btn_thumb, x, y)) {
 		open_last_media();
+	} else if (video_mode && hit(btn_res, x, y)) {
+		do_video_res();
 	} else if (!video_mode && hit(btn_res, x, y)) {
 		max_res_still = !max_res_still;
 		show_toast(max_res_still ? "Still: MAX resolution" : "Still: 720p fast", 1200);
@@ -2780,7 +2853,7 @@ int main(int argc, char **argv)
 	wl_surface_commit(surf);
 	wl_display_roundtrip(dpy);
 
-	cam_start(cur_cam, PREVIEW_W, PREVIEW_H);
+	cam_start_mode(cur_cam);
 	if (cur_cam == CAM_REAR) af_start(0, 0);
 
 	int wl_fd = wl_display_get_fd(dpy);
@@ -2836,7 +2909,7 @@ int main(int argc, char **argv)
 		if (restart_at_ms && tnow >= restart_at_ms && !cam_busy) {
 			restart_at_ms = 0;
 			restarts++;
-			if (cam_start(cur_cam, PREVIEW_W, PREVIEW_H) == 0) {
+			if (cam_start_mode(cur_cam) == 0) {
 				last_frame_ms = now_ms();
 			} else {
 				restart_at_ms = tnow + (restarts < 5 ? 1000 : 5000);
@@ -2871,6 +2944,14 @@ int main(int argc, char **argv)
 					int caf = caf_wants_frame();
 					int need_cpu = af_state == AF_COARSE || af_state == AF_FINE ||
 						       rec_active || capture_pending || caf;
+					/* only recording: one copy, straight into the recorder's slot (the
+					 * camera buffer is uncached; a second 3 MB pass costs the frame rate) */
+					int rec_only = rec_active && !capture_pending && !caf && !rec_thumb_pending &&
+						       af_state != AF_COARSE && af_state != AF_FINE;
+					if (rec_only) {
+						rec_feed_frame(src, buf.bytesused);
+						need_cpu = 0;
+					}
 					if (need_cpu && cached_frame) {
 						size_t cp = buf.bytesused < cached_frame_cap ? buf.bytesused : cached_frame_cap;
 						memcpy(cached_frame, src, cp);
@@ -2895,8 +2976,9 @@ int main(int argc, char **argv)
 					int busy_ui = af_state == AF_COARSE || af_state == AF_FINE ||
 						      tn < af_lock_until_ms || tn < toast_until_ms ||
 						      tn < flash_until_ms || zoom_dragging || focus_dragging ||
-						      rec_active || countdown_end_ms;
-					if (tn - last_ui_ms >= (busy_ui ? 66u : 500u)) {
+						      countdown_end_ms;
+					/* recording alone: the REC badge blinks at 2 Hz, 4 redraws a second do */
+					if (tn - last_ui_ms >= (busy_ui ? 66u : rec_active ? 250u : 500u)) {
 						last_ui_ms = tn;
 						render_ui(NULL);
 					}
