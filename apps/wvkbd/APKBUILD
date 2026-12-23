@@ -10,9 +10,12 @@
 # wvkbd-hide-key.patch: a hide key (portrait layouts) and a hide button on the --movable handle bar; a hide by the
 # user is kept until the focus changes or the user taps the field again (text-input update with cause "other", which
 # GTK sends on a tap); WVKBD_IMDEBUG=1 logs the input-method events
+# wvkbd-touch-gate.patch: --auto shows only for a field touched just before (an app focusing a field itself gets no
+# keyboard); wvkbd-reenable.patch: a text input disabled and enabled again within 50 ms with the same text is the
+# same field re-announced (GTK does it when the focus leaves a field): the keyboard stays hidden
 pkgname=wvkbd
 pkgver=0.21.1
-pkgrel=9
+pkgrel=12
 pkgdesc="On-screen virtual keyboard for wayland compositors using wlroots"
 url="https://git.sr.ht/~proycon/wvkbd"
 arch="all"
@@ -31,6 +34,7 @@ source="
 	wvkbd-show-reentry.patch
 	wvkbd-hide-key.patch
 	wvkbd-touch-gate.patch
+	wvkbd-reenable.patch
 	keyboard.conf
 	"
 builddir="$srcdir/$pkgname-v$pkgver"
@@ -73,5 +77,6 @@ a10f7c0de8e51ff2a9a65f2cf902e80d8e000d24abccd04cdb55e2cba01de6c366e07e39f5f70cd1
 9b9c7b7f4fbd02d303d54e002e0b55db39644c192dc5da5c3e6c265b61916f82a5c535a914ac095d990b2b1af5c3f8a37df4656b01cee8e8996490c3f6ccb765  wvkbd-show-reentry.patch
 4933fbe705c27b0239cf97de78735cccfff25a95d37713f39dd4d6276523102a3e195697b741fccbe62e4af5056abf8efe6f17da8e32401ca684e242c38340ec  wvkbd-hide-key.patch
 1b0f784a62e5477239fbbaa7e7e0866c23f2fdc24be306f347d20f60e849cfbb550b4fbee3217821096eef9282518b8b1545781ec7ec8473536472aa42c5927d  wvkbd-touch-gate.patch
+10b8d18ba2cdc8ef99133abe3c6d026f1f082ab1241da1a572d0529605b55b99149f691b4cff1cb6240f0aa4b7b57d861c2168ba38240414650df378c8ebbf23  wvkbd-reenable.patch
 267d1902bed52b35e7502b829bd0a443bf9af4a338073a67c3f01cf01b0e0d56f8ec6f823a15bd269a4f1179dd20ea93ce6a85a2697617f2baf6bb4003e52907  keyboard.conf
 "

@@ -1,0 +1,47 @@
+diff --git a/main.c b/main.c
+index 4eb5193..e77cb64 100644
+--- a/main.c
++++ b/main.c
+@@ -114,6 +114,12 @@ static bool im_debug = false;    /* $WVKBD_IMDEBUG: log input-method events */
+  * that becomes active within TOUCH_WINDOW_MS of a touch, on any surface (the keyboard's own keys too: Enter
+  * moving to the next field), may show it. Without a readable touchscreen: the old behaviour. */
+ #define TOUCH_WINDOW_MS 700
++/* GTK disables a field's text input and enables it again at once when the focus leaves it (or when its window
++ * changes underneath): a text input enabled within REENABLE_MS of a disable, with the same text as before, is that
++ * field re-announced, not a field the user tapped: the keyboard stays hidden (a tap on it shows it as usual) */
++#define REENABLE_MS 50
++static int64_t im_deactivated_at = INT64_MIN / 2;
++static char im_text[256], im_text_at_deactivate[256];
+ #define MAX_TOUCH 4
+ static int touch_fds[MAX_TOUCH], ntouch;
+ static int64_t touch_at = INT64_MIN / 2;
+@@ -957,6 +963,7 @@ im_surrounding_text(void *data, struct zwp_input_method_v2 *zwp_input_method_v2,
+ {
+     IM_LOG("surrounding_text len=%zu cursor=%u anchor=%u\n",
+            text ? strlen(text) : 0, cursor, anchor);
++    snprintf(im_text, sizeof(im_text), "%s", text ? text : "");
+ }
+ 
+ void im_text_change_cause(void *data, struct zwp_input_method_v2 *zwp_input_method_v2,
+@@ -1085,6 +1092,12 @@ im_done(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+         auto_apply("tap");
+         return;
+     }
++    if (pending == 1 && monotime() - im_deactivated_at < REENABLE_MS &&
++        !strcmp(im_text, im_text_at_deactivate)) {
++        im_active = true;
++        AUTO_LOG("activate right after deactivate, same text: the same field re-announced, stays hidden\n");
++        return;
++    }
+     if (pending == 1) {
+         /* activate is only sent when a text input gets enabled, i.e. a new
+          * field got the focus: a hide by the user ends there */
+@@ -1104,6 +1117,8 @@ im_done(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+             AUTO_LOG("activate without a touch: stays hidden until the field is tapped\n");
+     } else if (pending == 0) {
+         AUTO_LOG("deactivate -> hide\n");
++        im_deactivated_at = monotime();
++        memcpy(im_text_at_deactivate, im_text, sizeof(im_text));
+         im_active = false;
+         manual = 0;
+         hide();
