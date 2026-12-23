@@ -78,6 +78,8 @@ case "$SXMO_WM" in
 		command -v milux-home >/dev/null || superctl start sxmo_wob
 		superctl start sxmo_menumode_toggler
 		superctl start bonsaid
+		# mocha: hold a volume key to change the volume smoothly (after sxmo_swayinitconf.sh's bonsai bindings)
+		[ -x "$HOME/.local/bin/mocha_volkeys.sh" ] && (sleep 2; "$HOME/.local/bin/mocha_volkeys.sh") &
 		;;
 	dwm|i3)
 		superctl start sxmo_xob

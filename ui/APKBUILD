@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-shell
 pkgver=0.1
-pkgrel=4
+pkgrel=5
 pkgdesc="MiLux shell: a Sxmo (sway) user interface layer for mainline-kernel phones and tablets"
 url="https://postmarketos.org"
 arch="noarch"
@@ -36,6 +36,7 @@ source="
 	sxmo/mocha_recents.sh
 	sxmo/mocha-touchbar
 	sxmo/mocha_vol.sh
+	sxmo/mocha_volkeys.sh
 	sxmo/navkeys.sway
 	sxmo/rotpause.py
 	sxmo/sxmo_hook_inputhandler.sh
@@ -59,7 +60,7 @@ package() {
 	install -Dm644 device.conf.example -t "$pkgdir"/usr/share/milux-shell/
 	install -Dm755 milux-shell-setup -t "$pkgdir"/usr/bin/
 	# helper scripts; milux-shell-setup links them into ~/.local/bin
-	for f in mocha_back.sh mocha_home.sh mocha_left.sh mocha_recents.sh mocha_vol.sh milux-kbd \
+	for f in mocha_back.sh mocha_home.sh mocha_left.sh mocha_recents.sh mocha_vol.sh mocha_volkeys.sh milux-kbd \
 		milux_soundmonitor.sh milux-backlight milux-display milux-devmode milux-powermenu mocha-touchbar \
 		milux-boot-orientation; do
 		install -Dm755 "$f" -t "$pkgdir"/usr/libexec/milux-shell/
@@ -105,12 +106,13 @@ bfcc21113adfe27054e6a97837e39a67375ec2889b340d1a5a4b2f4b66c01da9094755ec5b051c68
 2b0fe87c2d1727c0870c052e1bed1e7476760d526cee5f4e1bf08de47c6c752589e2a0b203f4aa80dca61897114cb093dac1d9659e00456e79afd7c536bc2eb0  mocha_recents.sh
 4080322269234bd4f264415d1f3e3a8a76eed35738455cd4516f64d98480a44dd8aff1c69a98ad8eade95edd1bf974ab9d7c69604c2045c55812fd1d102ec8f4  mocha-touchbar
 81f4f4ea54c96bc1408086383d9c3e07a1e5d75d60a7cb7c19c2a5ac352649776d4dc7d681f4cb8f00c00f38d034c559b3b8b99e72bd1f3bc8feb219cb3fa2ce  mocha_vol.sh
+37030f57426d282e4bb4d232ba94b20ea662b450611c80132b962b51b7fb1f0ac67bbca5c7e3d5b3f83b04635ae796dd81e3d5d6239716496e082b89aebe8558  mocha_volkeys.sh
 e5e8b61d2de3b32d6df0c8e4fcd11a2051fbc354f74d2b40f497bc046e4e4e831db874995f237767539a2f9d179e112ac4abcafc3ef618c858d2c737f86386bd  navkeys.sway
 c891d110e26d5b48ab820b749202d2020dd1b6b7d6dab039fb44560edd8971f80e3d8f63209e12cac76d88ca9cc4f9a4fd832ffe993ce583d3fcf99a112bcdce  rotpause.py
 10935d76eb12704c8de9df3e384c8b62f5f2f952b8933f46b7af73cf63ab26a86b77c00228ace304b894aac071a7a841fbd58341a84df57fb31736d78cce9c4b  sxmo_hook_inputhandler.sh
 d99908e41c972236afd87ac84e1a31d3c7e99514fdc935d796370d633c4ba2cea2ca089a3cc7552b8d9790df48d53de013b9268486ec48623147bf1e6d0c9f17  sxmo_hook_rotate.sh
 86d802c4c6c0ca0d75c9fcee9560e5307774d4a5c1e53886a42503bdedac1c6223b81b189c85f78671a58a19a52aa4687b7bcf47315b05e6b3e70517f777b645  sxmo_hook_screenoff.sh
-fd18712c4b70a5f0da4ca7bf4ce3ff5b85b74dba6a8a860b3cb6a1d4b5cfa6e8724c5e9d1fbc0d2db563473b02f90e29a1677497bdcbd5be6637d0a9aa7343dc  sxmo_hook_start.sh
+e75b4727b2f85c51264e9dbd4db07b142d36cc38319e509ef3fb7837041e3f6ec2ff04184c73b2970fa48dda76bf8b82adba6fc6d1c201935cd8d4ae7f89dcbe  sxmo_hook_start.sh
 16ad47d5de8880e9fb93e02eef45f4e591ba863a7c3878583143a35d7d957cd7babd80b08cebac36d45f72444572a8eb76ee6214345b42012c9faf3f568fa9de  sxmo_hook_statusbar.sh
 e1e0f745f58e7494da453bb54996ead0870bfd38baf3baed9bfccd24b3b427b4c0f3ad3b9db41f2913948b26b37c680cd237070e5db2b25834b12e66347ac74e  sxmo_hook_unlock.sh
 a08b59d36ab76c3b05f17a6b60f416562ee0e9d4f70ee83de6bd63480367d09f06a7627297a1511549d714cbda0e882f6b3f4ca3c52ad00b0ab1d7facbed4eb9  sxmo_rotate.sh
