@@ -108,7 +108,7 @@ static int th_from = 700, th_to = 1900;         /* auto: light from..to (HHMM) *
 typedef struct { int x, y, w, h; } rect;
 
 /* ---------- config ---------- */
-#define DEF_FAVS "mocha-radio.desktop;org.mozilla.firefox-esr.desktop|firefox-esr.desktop|firefox.desktop;" \
+#define DEF_FAVS "mocha-radio.desktop;badwolf.desktop|org.mozilla.firefox-esr.desktop|firefox-esr.desktop|firefox.desktop;" \
 	"koreader.desktop;foot.desktop|org.gnome.Console.desktop"
 #define DEF_HIDE "foot-server.desktop;footclient.desktop;conky.desktop;geoclue-*.desktop;imv-dir.desktop;" \
 	"mobi.phosh.*;lxshortcut.desktop;libfm-pref-apps.desktop;pcmanfm-desktop-pref.desktop;" \

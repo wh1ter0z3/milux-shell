@@ -15,7 +15,7 @@
 #icon_theme=Papirus
 
 # favourites dock: desktop ids, ';' between entries, '|' between alternatives; dock=0 hides it
-#favorites=mocha-radio.desktop;org.mozilla.firefox-esr.desktop;koreader.desktop;foot.desktop
+#favorites=mocha-radio.desktop;badwolf.desktop;koreader.desktop;foot.desktop
 #dock=1
 
 # desktop ids (glob patterns) not shown in the grid; hide= replaces the default list, hide+= extends it
@@ -24,7 +24,7 @@
 # apps opened in the background about 20 s after login (on workspace 10), so even their first tap is instant;
 # an app that is already open always comes back at once. Costs their memory (Mi Pad 1: Firefox ~350 MB,
 # Smedio ~260 MB), so it only happens with preload_min_mb (MB) of available memory.
-#preload=org.mozilla.firefox-esr.desktop      (default: none; ';' between apps)
+#preload=badwolf.desktop      (default: none; ';' between apps)
 #preload_min_mb=700
 
 #battery=1
