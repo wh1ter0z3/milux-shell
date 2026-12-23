@@ -21,6 +21,12 @@
 # desktop ids (glob patterns) not shown in the grid; hide= replaces the default list, hide+= extends it
 #hide+=htop.desktop
 
+# apps opened in the background about 20 s after login (on workspace 10), so even their first tap is instant;
+# an app that is already open always comes back at once. Costs their memory (Mi Pad 1: Firefox ~350 MB,
+# Smedio ~260 MB), so it only happens with preload_min_mb (MB) of available memory.
+#preload=org.mozilla.firefox-esr.desktop      (default; empty = none; ';' between apps, e.g. add dev.smedio.Smedio.desktop)
+#preload_min_mb=700
+
 #battery=1
 #clock=24
 

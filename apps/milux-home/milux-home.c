@@ -121,6 +121,8 @@ static struct {
 	int ui_scale;                 /* 0 = output scale */
 	int quick_scale;              /* quick settings panel; 0 = output scale */
 	int battery, dock, clock12;
+	char preload[1024];           /* desktop ids opened in the background after login (first tap is instant) */
+	int preload_min_mb;           /* only with this much MemAvailable */
 } cfg;
 static char cfgpath[PATH_MAX], cachedir[PATH_MAX], homedir[PATH_MAX], self_exe[PATH_MAX];
 static char bat_dir[PATH_MAX];
@@ -266,6 +268,8 @@ static void load_config(void)
 	cfg.ui_scale = 0;
 	cfg.quick_scale = 0;
 	cfg.battery = 1;
+	snprintf(cfg.preload, sizeof cfg.preload, "%s", "org.mozilla.firefox-esr.desktop");   /* the slowest first start */
+	cfg.preload_min_mb = 700;
 	cfg.dock = 1;
 	cfg.clock12 = 0;
 	FILE *f = fopen(cfgpath, "re");
@@ -283,6 +287,8 @@ static void load_config(void)
 		else if (!strcmp(k, "favorites") || !strcmp(k, "favourites")) snprintf(cfg.favorites, sizeof cfg.favorites, "%s", v);
 		else if (!strcmp(k, "icon_theme")) snprintf(cfg.icon_theme, sizeof cfg.icon_theme, "%s", v);
 		else if (!strcmp(k, "hide")) snprintf(cfg.hide, sizeof cfg.hide, "%s", v);
+		else if (!strcmp(k, "preload")) snprintf(cfg.preload, sizeof cfg.preload, "%s", v);
+		else if (!strcmp(k, "preload_min_mb")) cfg.preload_min_mb = atoi(v);
 		else if (!strcmp(k, "hide+")) { size_t n = strlen(cfg.hide); snprintf(cfg.hide + n, sizeof cfg.hide - n, ";%s", v); }
 		else if (!strcmp(k, "ui_scale")) { cfg.ui_scale = !strcmp(v, "auto") ? 0 : atoi(v); if (cfg.ui_scale < 0 || cfg.ui_scale > 3) cfg.ui_scale = 0; }
 		else if (!strcmp(k, "quick_scale")) { cfg.quick_scale = !strcmp(v, "auto") ? 0 : atoi(v); if (cfg.quick_scale < 0 || cfg.quick_scale > 3) cfg.quick_scale = 0; }
@@ -1306,6 +1312,7 @@ static void svg_done(int s)
 /* ================= .desktop files ================= */
 typedef struct {
 	char type[32], name[96], exec[1024], tryexec[256], icon[160], path[256], onlyshow[256], notshow[256];
+	char wmclass[128];
 	int nodisplay, hidden, terminal;
 } dentry;
 
@@ -1355,6 +1362,7 @@ static int read_desktop(const char *file, dentry *e)
 		SET("Path", path);
 		SET("OnlyShowIn", onlyshow);
 		SET("NotShowIn", notshow);
+		SET("StartupWMClass", wmclass);
 		else if (!strcmp(k, "NoDisplay")) e->nodisplay = !strcmp(v, "true");
 		else if (!strcmp(k, "Hidden")) e->hidden = !strcmp(v, "true");
 		else if (!strcmp(k, "Terminal")) e->terminal = !strcmp(v, "true");
@@ -1505,7 +1513,50 @@ static int exec_argv(const char *s, char **argv, int max, char *buf, size_t bufs
 	return argc;
 }
 
-static int launch_main(const char *file)
+/* An app that is already open comes back instead of starting again (a second start takes as long as the first:
+ * GTK apps and Firefox spend 3-6 s building their window on the Mi Pad 1; Home only switches workspaces and
+ * leaves them running). Its window is the one whose Wayland app_id (or X11 class) is the desktop file's name, its
+ * StartupWMClass or its program's name. Returns 1 when such a window was focused (sway switches to it). */
+static long running_window(const char *file, const dentry *e, const char *prog)
+{
+	if (!getenv("SWAYSOCK") || !in_path("jq") || e->terminal) return 0;
+	char id[160], cand[3][160];
+	const char *b = strrchr(file, '/') ? strrchr(file, '/') + 1 : file;
+	snprintf(id, sizeof id, "%s", b);
+	char *dot = strrchr(id, '.');
+	if (dot && !strcmp(dot, ".desktop")) *dot = 0;
+	const char *pb = strrchr(prog, '/') ? strrchr(prog, '/') + 1 : prog;
+	snprintf(cand[0], sizeof cand[0], "%s", id);
+	snprintf(cand[1], sizeof cand[1], "%s", e->wmclass[0] ? e->wmclass : id);
+	snprintf(cand[2], sizeof cand[2], "%s", pb);
+	for (int i = 0; i < 3; i++) if (strpbrk(cand[i], "'\\\"$`")) return 0;    /* only plain names in the jq call */
+	char cmd[1200];
+	snprintf(cmd, sizeof cmd, "swaymsg -t get_tree | jq -r --arg a '%s' --arg b '%s' --arg c '%s' "
+		"'[.. | objects | select((.type == \"con\" or .type == \"floating_con\") and .pid != null) "
+		"| select((.app_id // .window_properties.class // \"\" | ascii_downcase) as $i "
+		"| [$a, $b, $c] | map(ascii_downcase) | index($i) != null)] | .[0].id // empty' 2>/dev/null",
+		cand[0], cand[1], cand[2]);
+	FILE *f = popen(cmd, "r");
+	if (!f) return 0;
+	char out[32] = "";
+	if (!fgets(out, sizeof out, f)) out[0] = 0;
+	pclose(f);
+	return strtol(out, NULL, 10);
+}
+
+static int focus_running(const char *file, const dentry *e, const char *prog)
+{
+	long con = running_window(file, e, prog);
+	if (con <= 0) return 0;
+	char focus[64];
+	snprintf(focus, sizeof focus, "[con_id=%ld] focus", con);
+	pid_t q = fork();
+	if (q == 0) { execlp("swaymsg", "swaymsg", "-q", "--", focus, (char *)NULL); _exit(127); }
+	int st = 0;
+	return q > 0 && waitpid(q, &st, 0) == q && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+static int launch_main(const char *file, int preload)
 {
 	dentry e;
 	if (!read_desktop(file, &e) || !e.exec[0]) { fprintf(stderr, "milux-home: cannot read %s\n", file); return 1; }
@@ -1517,11 +1568,55 @@ static int launch_main(const char *file)
 		else { argv[0] = "foot"; argv[1] = "-e"; av = argv; }
 		if (!in_path(av[0])) av = argv + 2;
 	} else av = argv + 2;
+	if (preload ? running_window(file, &e, argv[2]) > 0 : focus_running(file, &e, argv[2])) return 0;   /* already open */
 	if (!(e.path[0] && chdir(e.path) == 0)) { const char *h = getenv("HOME"); if (h && chdir(h)) { /* stay */ } }
 	child_reset();
 	execvp(av[0], av);
 	fprintf(stderr, "milux-home: cannot run %s: %s\n", av[0], strerror(errno));
 	return 127;
+}
+
+/* Preload (cfg.preload): open these apps in the background once, 20 s after we start, on workspace 10, so their
+ * first tap is instant too (focus_running). sway opens a window on the workspace its program was started from,
+ * so `workspace 10; exec ...; workspace back_and_forth` leaves the user where they were. Costs their memory
+ * (Firefox ~350 MB, Smedio ~260 MB with its helpers on the Mi Pad 1): only with preload_min_mb available. */
+static app *find_app(const char *id);
+static long long preload_at;
+static long mem_available_mb(void)
+{
+	char b[4096];
+	if (read_small("/proc/meminfo", b, sizeof b) <= 0) return -1;
+	const char *m = strstr(b, "MemAvailable:");
+	return m ? atol(m + 13) / 1024 : -1;
+}
+static void preload_apps(void)
+{
+	preload_at = 0;
+	if (!cfg.preload[0] || !getenv("SWAYSOCK") || strchr(self_exe, '\'')) return;
+	long avail = mem_available_mb();
+	if (avail >= 0 && avail < cfg.preload_min_mb) {
+		fprintf(stderr, "milux-home: preload skipped: %ld MB available, %d needed\n", avail, cfg.preload_min_mb);
+		return;
+	}
+	char cmd[4096] = "workspace number 10";
+	size_t n = strlen(cmd);
+	char list[1024];
+	snprintf(list, sizeof list, "%s", cfg.preload);
+	for (char *save = NULL, *id = strtok_r(list, ";", &save); id; id = strtok_r(NULL, ";", &save)) {
+		app *a = find_app(id);
+		if (!a || strchr(a->path, '\'')) continue;
+		n += snprintf(cmd + n, sizeof cmd - n, "; exec '%s' --preload '%s'", self_exe, a->path);
+		if (n >= sizeof cmd - 64) break;
+	}
+	if (!strstr(cmd, "exec")) return;
+	snprintf(cmd + n, sizeof cmd - n, "; workspace back_and_forth");
+	fprintf(stderr, "milux-home: preload %s\n", cfg.preload);
+	pid_t q = fork();
+	if (q == 0) {
+		child_reset(); setsid();
+		int nul = open("/dev/null", O_RDWR); dup2(nul, 0); dup2(nul, 1); dup2(nul, 2);
+		execlp("swaymsg", "swaymsg", "-q", "--", cmd, (char *)NULL); _exit(127);
+	}
 }
 
 static void launch_app(const app *a)
@@ -1541,7 +1636,7 @@ static void launch_app(const app *a)
 		int st = 0;
 		if (q > 0 && waitpid(q, &st, 0) == q && WIFEXITED(st) && WEXITSTATUS(st) == 0) _exit(0);
 	}
-	if (fork() == 0) _exit(launch_main(a->path));   /* fallback: orphaned grandchild */
+	if (fork() == 0) _exit(launch_main(a->path, 0));   /* fallback: orphaned grandchild */
 	_exit(0);
 }
 
@@ -2315,22 +2410,81 @@ static float spring(float x0, float v0, float tt) { return (x0 + (v0 + SPRING_W 
  * tint of the app's icon colour grows from the tapped icon to the whole screen (LA_GROW ms, eased, paced by
  * frame callbacks) while the icon scales up and fades. It then stays as a solid colour (a 1x1 buffer stretched
  * by wp_viewporter) until the app's window maps on top of it, and fades out after LA_HOLD ms if the app is
- * slow. Frames are rendered at scale 1 into throwaway buffers (at most 3 MB, released by sway right after the
+ * slow. MiLux: the icon stays (the launch screen), and the hold ends when sway reports the app's window (a
+ * window "new" or "focus" event on a sway IPC subscription opened for the launch), so a slow app (Firefox, GTK
+ * apps: 3-6 s on the Mi Pad 1) never shows the home screen again before its window; LA_HOLD is only the limit
+ * for an app that never opens a window. Frames are rendered at scale 1 into throwaway buffers (at most 3 MB, released by sway right after the
  * upload); the surface is destroyed at the end, nothing stays allocated. */
 #define C_LA 0x18191f                    /* the tint is 35 % icon colour, 65 % this */
 #define LA_GROW (280 * slow)
-#define LA_HOLD (1100 * slow)
+#define LA_HOLD (10000 * slow)
 #define LA_FADE (200 * slow)
 static struct {
 	struct wl_surface *s;
 	struct wl_subsurface *sub;
 	struct wp_viewport *vp;
 	int on, frame_pending, held, frames, missed, isz;
-	long long t0, frame_at;
+	int ipc;                                     /* sway IPC subscription (window events), -1: none */
+	char ib[8192]; int ibn;                      /* its unread input */
+	long long t0, frame_at, arrived;
 	rect from;                                   /* logical px, relative to the home surface */
 	uint32_t col;
 	uint32_t *ic;                                /* copy of the icon (icon_px square) */
 } LA;
+
+static void la_ipc_close(void)
+{
+	if (LA.ipc >= 0) close(LA.ipc);
+	LA.ipc = -1; LA.ibn = 0;
+}
+
+/* subscribe to sway's window events: the launch screen ends when the app's window arrives */
+static void la_ipc_open(void)
+{
+	const char *sock = getenv("SWAYSOCK");
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	la_ipc_close();
+	if (!sock || !*sock || strlen(sock) >= sizeof sa.sun_path) return;
+	snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sock);
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) return;
+	static const char pl[] = "[\"window\"]";
+	char msg[14 + sizeof pl];
+	uint32_t v[2] = { sizeof pl - 1, 2 };                 /* payload length, SUBSCRIBE */
+	memcpy(msg, "i3-ipc", 6); memcpy(msg + 6, v, 8); memcpy(msg + 14, pl, sizeof pl - 1);
+	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || write(fd, msg, 14 + sizeof pl - 1) != (ssize_t)(14 + sizeof pl - 1)) {
+		close(fd); return;
+	}
+	fcntl(fd, F_SETFL, O_NONBLOCK);
+	LA.ipc = fd; LA.ibn = 0;
+}
+
+/* read what sway sent: a window "new" or "focus" event means the app is there */
+static void la_ipc_read(void)
+{
+	for (;;) {
+		ssize_t r = read(LA.ipc, LA.ib + LA.ibn, sizeof LA.ib - 1 - LA.ibn);
+		if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) { la_ipc_close(); return; }
+		if (r < 0) break;
+		LA.ibn += r;
+		while (LA.ibn >= 14) {                             /* whole messages: header + payload */
+			uint32_t v[2];
+			memcpy(v, LA.ib + 6, 8);
+			if (memcmp(LA.ib, "i3-ipc", 6) || v[0] > sizeof LA.ib - 15) { la_ipc_close(); return; }
+			if (LA.ibn < 14 + (int)v[0]) break;
+			char c = LA.ib[14 + v[0]];
+			LA.ib[14 + v[0]] = 0;
+			const char *pj = LA.ib + 14;
+			if ((v[1] & 0x80000000u) && (strstr(pj, "\"change\": \"new\"") || strstr(pj, "\"change\":\"new\"") ||
+			    strstr(pj, "\"change\": \"focus\"") || strstr(pj, "\"change\":\"focus\"")) && !LA.arrived)
+				LA.arrived = now_ms();
+			LA.ib[14 + v[0]] = c;
+			memmove(LA.ib, LA.ib + 14 + v[0], LA.ibn - 14 - v[0]);
+			LA.ibn -= 14 + v[0];
+		}
+		if (LA.ibn >= (int)sizeof LA.ib - 1) LA.ibn = 0;    /* an oversized message: drop it */
+	}
+}
 
 static void la_stop(void)
 {
@@ -2339,7 +2493,9 @@ static void la_stop(void)
 	if (LA.sub) wl_subsurface_destroy(LA.sub);
 	if (LA.s) wl_surface_destroy(LA.s);
 	free(LA.ic);
+	la_ipc_close();
 	memset(&LA, 0, sizeof LA);
+	LA.ipc = -1;
 	if (ui_surf) wl_surface_commit(ui_surf);
 }
 
@@ -2372,6 +2528,7 @@ static void la_start(const app *a, rect r)
 	LA.isz = icon_px / S;
 	LA.on = 1;
 	LA.t0 = now_ms();
+	la_ipc_open();
 }
 
 static void la_frame(void)
@@ -2392,16 +2549,26 @@ static void la_frame(void)
 		target(px, bw, bh);
 		int r0 = (f.w < f.h ? f.w : f.h) * 23 / 100;
 		round_rect(0, 0, bw, bh, (int)((r0 > 20 ? 20 : r0) * (1 - k * k)), LA.col, 255);
-		int is = (int)(LA.isz * (1 + 0.6f * k)), ia = (int)(255 * (1 - k * 1.5f));
+		int is = (int)(LA.isz * (1 + 0.6f * k)), ia = 255;     /* the icon stays: the launch screen */
 		blit_scaled_pm(LA.ic, icon_px, icon_px, (bw - is) / 2, (bh - is) / 2, is, is, ia);
 		cv = sv; cvw = sw; cvh = sh; cx0 = a0; cy0 = b0; cx1 = c0; cy1 = d0;
+	} else if (t < LA_GROW + LA_HOLD) {                 /* the launch screen: drawn once, then held */
+		dw = bw = ui_w; dh = bh = ui_h;
+		if (memfd_buffer("milux-launch", bw, bh, WL_SHM_FORMAT_ARGB8888, &px, &b) < 0) { la_stop(); return; }
+		uint32_t *sv = cv; int sw = cvw, sh = cvh, a0 = cx0, b0 = cy0, c0 = cx1, d0 = cy1;
+		target(px, bw, bh);
+		fill_rect(0, 0, bw, bh, LA.col, 255);
+		int is = (int)(LA.isz * 1.6f);
+		blit_scaled_pm(LA.ic, icon_px, icon_px, (bw - is) / 2, (bh - is) / 2, is, is, 255);
+		cv = sv; cvw = sw; cvh = sh; cx0 = a0; cy0 = b0; cx1 = c0; cy1 = d0;
+		LA.held = 1;
 	} else {
 		int a = 255;
 		if (t >= LA_GROW + LA_HOLD) a = (int)(255 * (1 - (t - LA_GROW - LA_HOLD) / (float)LA_FADE));
 		if (a < 0) a = 0;
 		if (memfd_buffer("milux-launch", 1, 1, WL_SHM_FORMAT_ARGB8888, &px, &b) < 0) { la_stop(); return; }
 		*px = (uint32_t)a << 24 | mul8(LA.col >> 16 & 255, a) << 16 | mul8(LA.col >> 8 & 255, a) << 8 | mul8(LA.col & 255, a);
-		LA.held = t < LA_GROW + LA_HOLD;
+		LA.held = 0;
 	}
 	munmap(px, (size_t)bw * bh * 4);
 	wl_buffer_add_listener(b, &la_buf_l, NULL);
@@ -2423,6 +2590,7 @@ static void la_frame(void)
 static int la_timeout(void)          /* ms until the animation needs the loop again, -1 = idle */
 {
 	if (!LA.on) return -1;
+	if (LA.arrived) { long long w = LA.arrived + 120 - now_ms(); return w > 0 ? (int)w : 0; }
 	if (LA.held) { long long w = LA.t0 + LA_GROW + LA_HOLD - now_ms(); return w > 0 ? (int)w : 0; }
 	if (!LA.frame_pending) return 0;
 	long long w = LA.frame_at + 40 - now_ms();
@@ -2434,6 +2602,7 @@ static int la_timeout(void)          /* ms until the animation needs the loop ag
 static void la_tick(void)
 {
 	if (!LA.on) return;
+	if (LA.arrived && now_ms() - LA.arrived >= 120) { la_stop(); return; }    /* its first frame is up */
 	if (LA.frame_pending && now_ms() - LA.frame_at >= 40) {
 		LA.frame_pending = 0;
 		if (++LA.missed >= 3) { la_stop(); return; }
@@ -2971,7 +3140,9 @@ static int snapshot_main(const char *size, const char *out, float sc)
 
 int main(int argc, char **argv)
 {
-	if (argc > 2 && !strcmp(argv[1], "--launch")) return launch_main(argv[2]);
+	LA.ipc = -1;                         /* no launch subscription yet (0 would be stdin) */
+	if (argc > 2 && !strcmp(argv[1], "--launch")) return launch_main(argv[2], 0);
+	if (argc > 2 && !strcmp(argv[1], "--preload")) return launch_main(argv[2], 1);
 	if (argc > 1 && !strcmp(argv[1], "--reload")) return reload_main();
 	if (argc > 1 && !strcmp(argv[1], "--quick")) return quick_main(argc > 2 ? argv[2] : NULL);
 	if (argc > 2 && !strcmp(argv[1], "--rotate-cover")) {        /* sxmo's rotnormal / rotright / rotinvert / rotleft */
@@ -3095,6 +3266,7 @@ int main(int argc, char **argv)
 
 	int wfd = wl_display_get_fd(dpy);
 	long long rescan_at = 0;
+	preload_at = now_ms() + 20000;           /* background apps once the session has settled */
 	while (!quit) {
 		if (bg_dirty && bg_w && bg_h) draw_wallpaper();
 		int anim = dragging || flinging;
@@ -3114,16 +3286,18 @@ int main(int argc, char **argv)
 		if (frame_pending && anim) { int ft = 500; if (timeout < 0 || ft < timeout) timeout = ft; }
 		{ int qt = q_timeout(); if (qt >= 0 && (timeout < 0 || qt < timeout)) timeout = qt; }
 		{ int lt = la_timeout(); if (lt >= 0 && (timeout < 0 || lt < timeout)) timeout = lt; }
+		if (preload_at) { int pt = preload_at > t ? (int)(preload_at - t) : 0; if (timeout < 0 || pt < timeout) timeout = pt; }
 		{ int ot = osd_timeout(); if (ot >= 0 && (timeout < 0 || ot < timeout)) timeout = ot; }
 		{ int rt = rc_timeout(); if (rt >= 0 && (timeout < 0 || rt < timeout)) timeout = rt; }
 		if (ui_idle()) { int dt = ui_drop_at > t ? (int)(ui_drop_at - t) : 0; if (timeout < 0 || dt < timeout) timeout = dt; }
 		if (ui_buf && busy) { long long st = ui_commit_at + UI_STUCK_MS + 1 - t; int dt = st > 0 ? (int)st : 0; if (timeout < 0 || dt < timeout) timeout = dt; }
-		struct pollfd p[6 + NJOBS + QJN] = { { wfd, POLLIN, 0 }, { tfd, POLLIN, 0 }, { sfd, POLLIN, 0 }, { ifd, POLLIN, 0 } };
+		struct pollfd p[7 + NJOBS + QJN] = { { wfd, POLLIN, 0 }, { tfd, POLLIN, 0 }, { sfd, POLLIN, 0 }, { ifd, POLLIN, 0 } };
+		p[6 + NJOBS + QJN] = (struct pollfd){ LA.on ? LA.ipc : -1, POLLIN, 0 };
 		p[4 + NJOBS + QJN] = (struct pollfd){ thfd, POLLIN, 0 };
 		p[5 + NJOBS + QJN] = (struct pollfd){ O.fd, POLLIN, 0 };
 		for (int i = 0; i < NJOBS; i++) p[4 + i] = (struct pollfd){ job[i].fd, POLLIN, 0 };
 		for (int i = 0; i < QJN; i++) p[4 + NJOBS + i] = (struct pollfd){ qj[i].fd, POLLIN, 0 };
-		int n = poll(p, 6 + NJOBS + QJN, timeout);
+		int n = poll(p, 7 + NJOBS + QJN, timeout);
 		if (n > 0 && (p[0].revents & POLLIN)) {
 			if (wl_display_read_events(dpy) < 0) break;
 		} else wl_display_cancel_read(dpy);
@@ -3173,8 +3347,10 @@ int main(int argc, char **argv)
 			if (job[i].fd >= 0 && n > 0 && (p[4 + i].revents & (POLLIN | POLLHUP | POLLERR))) svg_done(i);
 		for (int i = 0; i < QJN; i++)
 			if (qj[i].fd >= 0 && n > 0 && (p[4 + NJOBS + i].revents & (POLLIN | POLLHUP | POLLERR))) q_job_read(i);
+		if (n > 0 && LA.on && LA.ipc >= 0 && (p[6 + NJOBS + QJN].revents & (POLLIN | POLLHUP | POLLERR))) la_ipc_read();
 		q_tick();
 		la_tick();
+		if (preload_at && now_ms() >= preload_at) preload_apps();
 		rc_tick();
 		t = now_ms();
 		if (ui_idle() && t >= ui_drop_at) ui_drop_buffer();
