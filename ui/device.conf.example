@@ -37,6 +37,8 @@
 # command that takes "vol 0..255" (run through sudo -n) and its state directory (hold.pid, freq, vol, rds-<kHz>)
 #MILUX_FM_CMD=
 #MILUX_FM_RUNDIR=
+# launch boost: a FIFO that takes "boost" (the device's power manager raises the CPU for an app start)
+#MILUX_BOOST_FIFO=
 
 ## Cameras (milux-camera; it needs V4L2 capture nodes that deliver YUV420)
 # capture node names as in /sys/class/video4linux/videoN/name (unset: the first and second capture nodes)

@@ -269,7 +269,7 @@ static void load_config(void)
 	cfg.ui_scale = 0;
 	cfg.quick_scale = 0;
 	cfg.battery = 1;
-	snprintf(cfg.preload, sizeof cfg.preload, "%s", "org.mozilla.firefox-esr.desktop");   /* the slowest first start */
+	cfg.preload[0] = 0;                  /* off: idle memory stays low (opt-in per user, home.conf) */
 	cfg.preload_min_mb = 700;
 	cfg.dock = 1;
 	cfg.clock12 = 0;
@@ -1620,8 +1620,24 @@ static void preload_apps(void)
 	}
 }
 
+/* launch boost (MILUX_BOOST_FIFO in device.conf, e.g. mocha-powercap's): "boost" before an app starts, so the CPU
+ * runs at the top of its power budget for the few seconds an app needs to start (Android's launch boost).
+ * Non-blocking: nothing happens when no one listens. */
+static void launch_boost(void)
+{
+	static char fifo[PATH_MAX];
+	static int looked;
+	if (!looked) { looked = 1; if (!milux_conf("MILUX_BOOST_FIFO", fifo, sizeof fifo)) fifo[0] = 0; }
+	if (!fifo[0]) return;
+	int fd = open(fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) return;
+	if (write(fd, "boost\n", 6) != 6) { /* a full or gone FIFO: no boost this time */ }
+	close(fd);
+}
+
 static void launch_app(const app *a)
 {
+	launch_boost();
 	pid_t p = fork();
 	if (p != 0) return;                 /* parent (SIGCHLD is ignored: auto-reaped) */
 	child_reset();
@@ -1769,13 +1785,18 @@ static void layout(void)
 		L.bat = (rect){ cx, y, cw, ch }; y += ch + gap;
 		L.radio = (rect){ cx, y, cw, ch };
 	} else {
-		int hh = 222 * S, cw = W / 2 - 44 * S, cx = W - cw - 28 * S;
+		/* right: battery, then radio and memory & storage side by side (half width each) */
+		int hh = 222 * S, cw = W / 2 - 44 * S, cx = W - cw - 28 * S, gap = 12 * S, hw = (cw - gap) / 2;
 		L.side = (rect){ 0, 0, W, hh };
 		L.pane = (rect){ 0, hh, W, H - hh - dockh };
 		L.bat = (rect){ cx, 20 * S, cw, 92 * S };
-		L.radio = (rect){ cx, 20 * S + 92 * S + 12 * S, cw, 92 * S };
+		L.radio = (rect){ cx, 20 * S + 92 * S + gap, hw, 92 * S };
+		L.sys = (rect){ cx + hw + gap, 20 * S + 92 * S + gap, hw, 92 * S };
 	}
-	if (!find_app("mocha-radio.desktop")) L.radio = (rect){ 0, 0, 0, 0 };   /* FM radio card only with the radio app */
+	if (!find_app("mocha-radio.desktop")) {                      /* FM radio card only with the radio app */
+		if (!L.land && L.sys.w) { L.sys.x = L.radio.x; L.sys.w = L.bat.w; }   /* portrait: the system card takes the row */
+		L.radio = (rect){ 0, 0, 0, 0 };
+	}
 	L.dock = (rect){ 0, H - dockh, W, dockh };
 	L.gx = L.pane.x + (L.land ? 4 * S : 16 * S);
 	L.gw = L.pane.x + L.pane.w - (L.land ? 24 * S : 16 * S) - L.gx;
@@ -1906,7 +1927,9 @@ static void draw_battery_card(rect r)
 static void sys_row(rect r, int cy, const char *label, double used, double total)
 {
 	char v[48];
+	int narrow = r.w < 220 * S;
 	if (total <= 0) snprintf(v, sizeof v, "--");
+	else if (narrow) snprintf(v, sizeof v, "%.1f/%.*f GB", used, total < 10 ? 1 : 0, total);
 	else snprintf(v, sizeof v, "%.1f of %.*f GB", used, total < 10 ? 1 : 0, total);
 	int x = r.x + 16 * S, tw = text_width(v, 13 * S);
 	draw_text(label, x, cy, 13 * S, C_DIM);
@@ -1923,7 +1946,7 @@ static void sys_row(rect r, int cy, const char *label, double used, double total
 static void draw_sys_card(rect r)
 {
 	if (!r.w) return;
-	widget(r, "MEMORY & STORAGE", NULL);
+	widget(r, r.w < 220 * S ? "SYSTEM" : "MEMORY & STORAGE", NULL);
 	char b[4096];
 	double mt = 0, ma = 0;
 	if (read_small("/proc/meminfo", b, sizeof b) > 0) {
@@ -1931,11 +1954,11 @@ static void draw_sys_card(rect r)
 		if (p) mt = atof(p + 9) / 1048576.0;
 		if (q) ma = atof(q + 13) / 1048576.0;
 	}
-	sys_row(r, r.y + 39 * S, "RAM", mt - ma, mt);
+	sys_row(r, r.y + r.h * 39 / 76, "RAM", mt - ma, mt);
 	struct statvfs v;
 	double dt = 0, du = 0;
 	if (!statvfs("/", &v)) { dt = (double)v.f_blocks * v.f_frsize / 1e9; du = (double)(v.f_blocks - v.f_bfree) * v.f_frsize / 1e9; }
-	sys_row(r, r.y + 59 * S, "Storage", du, dt);
+	sys_row(r, r.y + r.h * 59 / 76, r.w < 220 * S ? "Disk" : "Storage", du, dt);
 }
 
 /* the station: /run/mocha-fm/freq while the radio plays (its RDS name from the rds-<kHz> cache), else the last
@@ -1958,12 +1981,14 @@ static void draw_radio_card(rect r)
 		char p[PATH_MAX];
 		snprintf(p, sizeof p, "%s/.config/mocha-radio/state", homedir);
 		ini_value(p, "freq", f, sizeof f);
-		snprintf(st, sizeof st, "Not playing · tap to listen");
+		snprintf(st, sizeof st, r.w < 220 * S ? "Tap to listen" : "Not playing · tap to listen");
 	}
 	widget(r, "FM RADIO", find_app("mocha-radio.desktop"));
 	char fb[48];
 	snprintf(fb, sizeof fb, "%s MHz", f[0] ? f : "--");
-	draw_text(fb, r.x + 16 * S, r.y + r.h * 52 / 96, 26 * S, C_TEXT);
+	int fpx = 26 * S;
+	while (fpx > 16 * S && text_width(fb, fpx) > r.w - 32 * S) fpx -= S;      /* narrow card: smaller digits */
+	draw_text(fb, r.x + 16 * S, r.y + r.h * 52 / 96, fpx, C_TEXT);
 	text_fit(st, r.x + 16 * S, r.y + r.h * 78 / 96, 13 * S, on ? TH.ok : C_DIM, r.w - 32 * S);
 	if (radio_pressed) round_rect(r.x, r.y, r.w, r.h, 16 * S, TH.state, 31);   /* M3 pressed state layer, 12 % */
 }
@@ -2922,7 +2947,7 @@ static void release(void)
 	fprintf(stderr, "milux-home: launch %s (%s) [%.0f,%.0f -> %.0f,%.0f, %lld ms, moved %.0f px, event age %d ms]\n",
 		name, from, down_x / S, down_y / S, last_x / S, last_y / S, t - down_t, moved / S, down_age);
 	last_launch = t;
-	if (radio && !a) { q_run_sway("mocha-radio"); return; }
+	if (radio && !a) { launch_boost(); q_run_sway("mocha-radio"); return; }
 	if (q_dryrun) fprintf(stderr, "milux-home: would launch %s\n", a->path);
 	else launch_app(a);
 	if (radio) { la_start(a, L.radio); return; }
