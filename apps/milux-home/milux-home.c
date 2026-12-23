@@ -56,6 +56,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <sys/statvfs.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1723,7 +1724,7 @@ static void battery_status(char *sb, size_t n)
  * grid. A floating glass dock holds the favourites. All in buffer px (logical * S). */
 static struct {
 	int land, cols, rows, cellw, cellh, cardw, cardh, label_px, content, smax, gx, gw;
-	rect side, pane, view, dock, dockbar, cal, bat, radio;
+	rect side, pane, view, dock, dockbar, cal, bat, radio, sys;
 	int dcell;
 } L;
 static float scroll, vel;
@@ -1732,21 +1733,41 @@ static long long flash_until;
 
 static app *find_app(const char *id);
 
-static int cal_height(void) { return 40 * S + 20 * S + 6 * 24 * S + 10 * S; }
+/* week rows of this month's calendar (4-6, Monday first) */
+static int cal_weeks(void)
+{
+	static const int mdays[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+	time_t t = time(NULL);
+	struct tm tm;
+	localtime_r(&t, &tm);
+	int yr = 1900 + tm.tm_year, nd = mdays[tm.tm_mon] + (tm.tm_mon == 1 && ((yr % 4 == 0 && yr % 100) || yr % 400 == 0));
+	int first = ((tm.tm_wday - (tm.tm_mday - 1) % 7) % 7 + 7 + 6) % 7;
+	return (first + nd + 6) / 7;
+}
+static int cal_height_rows(int weeks, int rowh) { return 40 * S + 20 * S + weeks * rowh * S + 10 * S; }
+static int cal_height(void) { return cal_height_rows(6, 24); }
 
 static void layout(void)
 {
 	int W = ui_bw, H = ui_bh, P = icon_px;
 	L.land = W > H;
 	int dockh = cfg.dock && nfav ? P + 24 * S + 22 * S : 12 * S;
-	L.cal = (rect){ 0, 0, 0, 0 };
+	L.cal = L.sys = (rect){ 0, 0, 0, 0 };
 	if (L.land) {
-		int sw = W * 33 / 100, cx = 36 * S, cw = sw - cx - 16 * S, y = 176 * S, gap = 14 * S;
+		int sw = W * 33 / 100, cx = 36 * S, cw = sw - cx - 16 * S, y = 176 * S, gap = 14 * S, ch = 96 * S;
 		L.side = (rect){ 0, 0, sw, H - dockh };
 		L.pane = (rect){ sw, 0, W - sw, H - dockh };
-		if (y + cal_height() + 2 * (96 * S + gap) <= L.side.h) { L.cal = (rect){ cx, y, cw, cal_height() }; y += L.cal.h + gap; }
-		L.bat = (rect){ cx, y, cw, 96 * S }; y += 96 * S + gap;
-		L.radio = (rect){ cx, y, cw, 96 * S };
+		/* calendar, memory & storage, battery, radio; tighter cards when all four only fit that way */
+		/* the calendar only as tall as this month's weeks (rows a little closer in a 6-week month) */
+		int sysh = 76 * S, wk = cal_weeks(), calh = cal_height_rows(wk, 24), rest = sysh + 2 * 80 * S + 3 * 9 * S;
+		if (y + calh + rest > L.side.h) calh = cal_height_rows(wk, 21);
+		if (y + calh + rest <= L.side.h) {
+			gap = 9 * S; ch = 80 * S;
+			L.cal = (rect){ cx, y, cw, calh }; y += L.cal.h + gap;
+			L.sys = (rect){ cx, y, cw, sysh }; y += sysh + gap;
+		} else if (y + cal_height() + 2 * (96 * S + gap) <= L.side.h) { L.cal = (rect){ cx, y, cw, cal_height() }; y += L.cal.h + gap; }
+		L.bat = (rect){ cx, y, cw, ch }; y += ch + gap;
+		L.radio = (rect){ cx, y, cw, ch };
 	} else {
 		int hh = 222 * S, cw = W / 2 - 44 * S, cx = W - cw - 28 * S;
 		L.side = (rect){ 0, 0, W, hh };
@@ -1845,10 +1866,12 @@ static void draw_month(rect r, const struct tm *tm)
 	int yr = 1900 + tm->tm_year, nd = mdays[tm->tm_mon] + (tm->tm_mon == 1 && ((yr % 4 == 0 && yr % 100) || yr % 400 == 0));
 	int first = ((tm->tm_wday - (tm->tm_mday - 1) % 7) % 7 + 7 + 6) % 7;      /* Monday = 0 */
 	int cw = (r.w - 24 * S) / 7, x0 = r.x + 12 * S;
-	int y = r.y + 50 * S + (6 - (first + nd + 6) / 7) * 12 * S;      /* room for 6 weeks: centre fewer */
+	int weeks = (first + nd + 6) / 7, rowh = (r.h - 70 * S) / weeks;    /* the rows fill the card */
+	if (rowh > 24 * S) rowh = 24 * S;
+	int y = r.y + 50 * S + ((r.h - 70 * S) - weeks * rowh) / 2;      /* centre fewer weeks */
 	for (int k = 0; k < 7; k++) draw_text(dn[k], x0 + k * cw + (cw - text_width(dn[k], 11 * S)) / 2, y, 11 * S, k >= 5 ? TH.dim2 : C_DIM);
 	for (int d = 1; d <= nd; d++) {
-		int cell = first + d - 1, cx = x0 + (cell % 7) * cw + cw / 2, cy = y + 24 * S + (cell / 7) * 24 * S;
+		int cell = first + d - 1, cx = x0 + (cell % 7) * cw + cw / 2, cy = y + 24 * S + (cell / 7) * rowh;
 		char b[4];
 		snprintf(b, sizeof b, "%d", d);
 		int px = 13 * S;
@@ -1867,7 +1890,7 @@ static void draw_battery_card(rect r)
 	if (pct < 0) { draw_text("No battery", r.x + 16 * S, r.y + 54 * S, 16 * S, C_DIM); return; }
 	char pb[16], sb[96];
 	snprintf(pb, sizeof pb, "%d%%", pct);
-	int px = 28 * S, x = r.x + 16 * S, cy = r.y + 52 * S, tw = text_width(pb, px);
+	int px = 28 * S, x = r.x + 16 * S, cy = r.y + r.h * 52 / 96, tw = text_width(pb, px);
 	draw_text(pb, x, cy, px, C_TEXT);
 	int bx = x + tw + 14 * S, bw = r.x + r.w - 18 * S - bx, bh = 8 * S;     /* level bar */
 	if (bw > 20 * S) {
@@ -1876,7 +1899,43 @@ static void draw_battery_card(rect r)
 		if (fw >= bh) round_rect(bx, cy - bh / 2, fw, bh, bh / 2, charging ? 0x34c759 : pct <= 15 ? C_LOW : TH.barfill, 235);
 	}
 	battery_status(sb, sizeof sb);
-	text_fit(sb, x, r.y + 78 * S, 13 * S, C_DIM, r.w - 32 * S);
+	text_fit(sb, x, r.y + r.h * 78 / 96, 13 * S, C_DIM, r.w - 32 * S);
+}
+
+/* memory (MemTotal - MemAvailable, what apps can still get) and the root filesystem, refreshed with the clock */
+static void sys_row(rect r, int cy, const char *label, double used, double total)
+{
+	char v[48];
+	if (total <= 0) snprintf(v, sizeof v, "--");
+	else snprintf(v, sizeof v, "%.1f of %.*f GB", used, total < 10 ? 1 : 0, total);
+	int x = r.x + 16 * S, tw = text_width(v, 13 * S);
+	draw_text(label, x, cy, 13 * S, C_DIM);
+	draw_text(v, r.x + r.w - 16 * S - tw, cy, 13 * S, C_TEXT);
+	int by = cy + 8 * S, bw = r.w - 32 * S, bh = 5 * S;
+	round_rect(x, by, bw, bh, bh / 2, TH.barbg, TH.barbg_a);
+	if (total > 0) {
+		double f = used / total;
+		int fw = (int)(bw * (f > 1 ? 1 : f));
+		if (fw >= bh) round_rect(x, by, fw, bh, bh / 2, f > 0.9 ? C_LOW : TH.barfill, 235);
+	}
+}
+
+static void draw_sys_card(rect r)
+{
+	if (!r.w) return;
+	widget(r, "MEMORY & STORAGE", NULL);
+	char b[4096];
+	double mt = 0, ma = 0;
+	if (read_small("/proc/meminfo", b, sizeof b) > 0) {
+		const char *p = strstr(b, "MemTotal:"), *q = strstr(b, "MemAvailable:");
+		if (p) mt = atof(p + 9) / 1048576.0;
+		if (q) ma = atof(q + 13) / 1048576.0;
+	}
+	sys_row(r, r.y + 39 * S, "RAM", mt - ma, mt);
+	struct statvfs v;
+	double dt = 0, du = 0;
+	if (!statvfs("/", &v)) { dt = (double)v.f_blocks * v.f_frsize / 1e9; du = (double)(v.f_blocks - v.f_bfree) * v.f_frsize / 1e9; }
+	sys_row(r, r.y + 59 * S, "Storage", du, dt);
 }
 
 /* the station: /run/mocha-fm/freq while the radio plays (its RDS name from the rds-<kHz> cache), else the last
@@ -1904,8 +1963,8 @@ static void draw_radio_card(rect r)
 	widget(r, "FM RADIO", find_app("mocha-radio.desktop"));
 	char fb[48];
 	snprintf(fb, sizeof fb, "%s MHz", f[0] ? f : "--");
-	draw_text(fb, r.x + 16 * S, r.y + 52 * S, 26 * S, C_TEXT);
-	text_fit(st, r.x + 16 * S, r.y + 78 * S, 13 * S, on ? TH.ok : C_DIM, r.w - 32 * S);
+	draw_text(fb, r.x + 16 * S, r.y + r.h * 52 / 96, 26 * S, C_TEXT);
+	text_fit(st, r.x + 16 * S, r.y + r.h * 78 / 96, 13 * S, on ? TH.ok : C_DIM, r.w - 32 * S);
 	if (radio_pressed) round_rect(r.x, r.y, r.w, r.h, 16 * S, TH.state, 31);   /* M3 pressed state layer, 12 % */
 }
 
@@ -1931,6 +1990,7 @@ static void draw_side(void)
 	while (dpx > 12 * S && text_width(db, dpx) > maxw) dpx -= S;
 	draw_text_shadow(db, x, 146 * S, dpx, W_TEXT, 110);
 	if (L.cal.w) draw_month(L.cal, &tm);
+	draw_sys_card(L.sys);
 	draw_battery_card(L.bat);
 	draw_radio_card(L.radio);
 	clip_reset();
