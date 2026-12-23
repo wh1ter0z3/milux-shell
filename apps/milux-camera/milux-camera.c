@@ -3037,12 +3037,12 @@ int main(int argc, char **argv)
 	for (int i = 0; i < MAX_BUFS; i++) gbufs[i].fd = -1;
 	/*
 	 * GPU preview (the camera buffers straight to the compositor) needs Mesa with nouveau
-	 * dmabuf plane offsets (MiLux 0019). Opt-in for now: when the compositor drops such a
-	 * three-plane buffer (camera closed or killed), Mesa can free its resource twice and
-	 * sway crashes (pipe_resource_destroy in dri2_destroy_image). The CPU preview gives
-	 * the compositor plain shm buffers; recording still hands the dma-bufs to the encoder.
+	 * dmabuf plane offsets (MiLux 0019) and the tegra plane-chain fix (MiLux 0020, mesa r71:
+	 * before it sway crashed when it dropped a three-plane buffer). MILUX_CAMERA_CPU=1 gives
+	 * the compositor plain shm buffers instead; recording hands the dma-bufs to the encoder
+	 * either way.
 	 */
-	gpu_preview = getenv("MILUX_CAMERA_GPU") != NULL && getenv("MILUX_CAMERA_CPU") == NULL;
+	gpu_preview = getenv("MILUX_CAMERA_CPU") == NULL;
 	if (gpu_preview && subcomp && viewporter && dmabuf) {
 		vsurf = wl_compositor_create_surface(comp);
 		vsub = wl_subcompositor_get_subsurface(subcomp, vsurf, surf);

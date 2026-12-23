@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-camera
 pkgver=0.1
-pkgrel=3
+pkgrel=4
 pkgdesc="MiLux camera: fast native Wayland camera for V4L2 capture nodes that deliver YUV420"
 url="https://postmarketos.org"
 arch="all"
@@ -23,7 +23,7 @@ package() {
 	make DESTDIR="$pkgdir" PREFIX=/usr install
 }
 sha512sums="
-d947db862187e6f08038ee598bb0a829501dfb56d46a26183c87653980637341dba728d7163ea8fe06cc634fbfb1153677732b0501e1472cc4d3b96b9d3775af  milux-camera.c
+7a037e5bb7fc6b9ed1389e30be281268f9a83957d900a7551cfb6044ce951b1289b30a0567d2b662dd41cff1226f35c0a0891dfa7272370c45874759281f0b56  milux-camera.c
 a8abd32227e2cea0ddb490f049c51861f914e604beca0075632812c5f0999974b749a819451e9ae62362d6412dea8a206164ec6795d07ac9ff6e588b9f8de757  milux-device.h
 ba07eda50ef2c751afd97f64955c87e3c23236a3d4b2f46997c64992c0548bb398233737ea15d0d2a0df6cd7719d3e7d4c2a88fb5c4a9690439638bd5f808162  milux-venc-proto.h
 2d83124e5aa7e888ecd8027aaa6ce764e55f87489815cb3363e368fa742d37ffce18a51333929912c660a1972af598b598ef01464ceb9289f00a217dc83d48cb  Makefile
