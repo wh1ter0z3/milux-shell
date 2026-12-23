@@ -450,15 +450,10 @@ static int cam_start_inner(int cam, uint32_t req_w, uint32_t req_h)
 			.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
 			.target = V4L2_SEL_TGT_CROP,
 		};
-		if (req_w == 1280 && req_h == 720) {
+		if ((req_w == 1280 && req_h == 720) || (req_w == 1920 && req_h == 1080)) {
+			/* HD: the window binned 2:1; FHD: the same window through the sensor's scaler */
 			sel.r.left = front_crop720[0]; sel.r.top = front_crop720[1];
 			sel.r.width = front_crop720[2]; sel.r.height = front_crop720[3];
-		} else if (req_w == 1920 && req_h == 1080) {
-			/* FHD: the centre of the HD window, unbinned (the sensor has no scaler in this
-			 * driver), so a narrower view than HD */
-			sel.r.left = front_crop720[0] + (front_crop720[2] - 1920) / 2;
-			sel.r.top = front_crop720[1] + (front_crop720[3] - 1080) / 2;
-			sel.r.width = 1920; sel.r.height = 1080;
 		} else {
 			sel.r.left = 0; sel.r.top = 0;
 			sel.r.width = max_w[CAM_FRONT]; sel.r.height = max_h[CAM_FRONT];
@@ -1779,6 +1774,17 @@ static void gbuf_release(void *data, struct wl_buffer *b)
 		return;
 	g->held = 0;
 	if (vfd >= 0 && streaming && idx < n_vbufs) {
+		/*
+		 * The compositor releases the buffer once a newer one is attached, but the GPU may
+		 * still be sampling it for the frame on its way to the screen. The camera does not
+		 * wait for the GPU's fences, so requeued now, its next picture would be written
+		 * under the GPU's read: a horizontal tear. POLLOUT on the dma-buf waits for every
+		 * fence on it (the GPU's reads included).
+		 */
+		if (g->fd >= 0) {
+			struct pollfd pf = { .fd = g->fd, .events = POLLOUT };
+			poll(&pf, 1, 50);
+		}
 		struct v4l2_buffer buf = {
 			.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
 			.memory = V4L2_MEMORY_MMAP,
