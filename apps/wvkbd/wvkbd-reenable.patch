@@ -1,8 +1,8 @@
 diff --git a/main.c b/main.c
-index 4eb5193..e77cb64 100644
+index 4eb5193..19ab69a 100644
 --- a/main.c
 +++ b/main.c
-@@ -114,6 +114,12 @@ static bool im_debug = false;    /* $WVKBD_IMDEBUG: log input-method events */
+@@ -114,6 +114,16 @@ static bool im_debug = false;    /* $WVKBD_IMDEBUG: log input-method events */
   * that becomes active within TOUCH_WINDOW_MS of a touch, on any surface (the keyboard's own keys too: Enter
   * moving to the next field), may show it. Without a readable touchscreen: the old behaviour. */
  #define TOUCH_WINDOW_MS 700
@@ -11,11 +11,23 @@ index 4eb5193..e77cb64 100644
 + * field re-announced, not a field the user tapped: the keyboard stays hidden (a tap on it shows it as usual) */
 +#define REENABLE_MS 50
 +static int64_t im_deactivated_at = INT64_MIN / 2;
++/* the focused field's text-input-v3 content purpose: a terminal (13) shows the keyboard when it starts (it gets no
++ * text-input event on a tap, so the touch gate would keep it hidden for good) */
++#define PURPOSE_TERMINAL 13
++static uint32_t im_purpose;
 +static char im_text[256], im_text_at_deactivate[256];
  #define MAX_TOUCH 4
  static int touch_fds[MAX_TOUCH], ntouch;
  static int64_t touch_at = INT64_MIN / 2;
-@@ -957,6 +963,7 @@ im_surrounding_text(void *data, struct zwp_input_method_v2 *zwp_input_method_v2,
+@@ -765,6 +775,7 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer, uint32_t serial,
+             user_hide("hide key");
+             return;
+         }
++
+     }
+ 
+     if (cur_press && cur_x >= 0 && cur_y >= 0) {
+@@ -957,6 +968,7 @@ im_surrounding_text(void *data, struct zwp_input_method_v2 *zwp_input_method_v2,
  {
      IM_LOG("surrounding_text len=%zu cursor=%u anchor=%u\n",
             text ? strlen(text) : 0, cursor, anchor);
@@ -23,7 +35,15 @@ index 4eb5193..e77cb64 100644
  }
  
  void im_text_change_cause(void *data, struct zwp_input_method_v2 *zwp_input_method_v2,
-@@ -1085,6 +1092,12 @@ im_done(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+@@ -971,6 +983,7 @@ void im_content_type(void *data, struct zwp_input_method_v2 *zwp_input_method_v2
+                      uint32_t hint, uint32_t purpose)
+ {
+     IM_LOG("content_type hint=0x%x purpose=%u\n", hint, purpose);
++    im_purpose = purpose;
+ }
+ 
+ /* show or hide by the rules for the focused window */
+@@ -1085,6 +1098,12 @@ im_done(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
          auto_apply("tap");
          return;
      }
@@ -36,7 +56,16 @@ index 4eb5193..e77cb64 100644
      if (pending == 1) {
          /* activate is only sent when a text input gets enabled, i.e. a new
           * field got the focus: a hide by the user ends there */
-@@ -1104,6 +1117,8 @@ im_done(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+@@ -1095,7 +1114,7 @@ im_done(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+         /* sway sends the focus event before the client enables its text
+          * input, so after reading the socket the focused window is current */
+         auto_ipc();
+-        if (manual == 0 && touched_recently())
++        if (manual == 0 && (touched_recently() || im_purpose == PURPOSE_TERMINAL))
+             auto_apply("activate");
+         else if (manual == 0 && layer_surface) {
+             AUTO_LOG("activate without a touch -> hide\n");
+@@ -1104,6 +1123,8 @@ im_done(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
              AUTO_LOG("activate without a touch: stays hidden until the field is tapped\n");
      } else if (pending == 0) {
          AUTO_LOG("deactivate -> hide\n");
