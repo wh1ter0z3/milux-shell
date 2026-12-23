@@ -1,0 +1,167 @@
+diff --git a/main.c b/main.c
+index 3358148..4eb5193 100644
+--- a/main.c
++++ b/main.c
+@@ -24,6 +24,11 @@
+ #include "config.h"
+ #include "autorules.h"
+ 
++#include <dirent.h>
++#include <fcntl.h>
++#include <linux/input.h>
++#include <sys/ioctl.h>
++
+ /* lazy die macro */
+ #define die(...)                                                               \
+     fprintf(stderr, __VA_ARGS__);                                              \
+@@ -103,6 +108,15 @@ static uint32_t im_cause_pending, im_cause_seen;
+ static bool im_debug = false;    /* $WVKBD_IMDEBUG: log input-method events */
+ #define CHANGE_CAUSE_OTHER 1     /* zwp_text_input_v3.change_cause.other */
+ #define TAP_GRACE_MS 400         /* ignore re-show triggers right after a hide */
++/* --auto shows the keyboard only for a field the user touched (mocha fork): an app that puts the focus in a
++ * field by itself (Firefox's address bar on a new tab, a search box on open) gets no keyboard until the field
++ * is tapped. The touchscreens are read directly (evdev, read-only; the user is in the input group): a text input
++ * that becomes active within TOUCH_WINDOW_MS of a touch, on any surface (the keyboard's own keys too: Enter
++ * moving to the next field), may show it. Without a readable touchscreen: the old behaviour. */
++#define TOUCH_WINDOW_MS 700
++#define MAX_TOUCH 4
++static int touch_fds[MAX_TOUCH], ntouch;
++static int64_t touch_at = INT64_MIN / 2;
+ /* screen off (wlr-output-power-management): hide, show again on screen on */
+ #define MAX_OUTPUTS 4
+ static struct zwlr_output_power_manager_v1 *power_mgr;
+@@ -960,6 +974,57 @@ void im_content_type(void *data, struct zwp_input_method_v2 *zwp_input_method_v2
+ }
+ 
+ /* show or hide by the rules for the focused window */
++#define TBITS (8 * sizeof(unsigned long))
++#define TBIT(a, b) ((a)[(b) / TBITS] >> ((b) % TBITS) & 1)
++static void
++touch_open(void)
++{
++    if (getenv("WVKBD_NO_TOUCH_GATE"))
++        return;
++    DIR *d = opendir("/dev/input");
++    struct dirent *de;
++    if (!d)
++        return;
++    while ((de = readdir(d)) && ntouch < MAX_TOUCH) {
++        char p[300];
++        if (strncmp(de->d_name, "event", 5))
++            continue;
++        snprintf(p, sizeof(p), "/dev/input/%s", de->d_name);
++        int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++        if (fd < 0)
++            continue;
++        unsigned long props[INPUT_PROP_CNT / TBITS + 1] = {0};
++        unsigned long keys[KEY_CNT / TBITS + 1] = {0};
++        if (ioctl(fd, EVIOCGPROP(sizeof(props)), props) >= 0 &&
++            ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) >= 0 &&
++            TBIT(props, INPUT_PROP_DIRECT) && TBIT(keys, BTN_TOUCH)) {
++            touch_fds[ntouch++] = fd; /* a touchscreen */
++            if (keyboard.debug)
++                fprintf(stderr, "auto: touch gate on %s\n", p);
++        } else
++            close(fd);
++    }
++    closedir(d);
++}
++
++static void
++touch_read(int fd)
++{
++    struct input_event ev[32];
++    ssize_t n;
++    while ((n = read(fd, ev, sizeof(ev))) > 0)
++        for (size_t i = 0; i < (size_t)n / sizeof(ev[0]); i++)
++            if (ev[i].type == EV_KEY && ev[i].code == BTN_TOUCH)
++                touch_at = monotime();   /* finger down or up */
++}
++
++/* may an activation show the keyboard: the user touched the screen just now (or no touchscreen to tell) */
++static bool
++touched_recently(void)
++{
++    return ntouch == 0 || monotime() - touch_at < TOUCH_WINDOW_MS;
++}
++
+ static void
+ auto_apply(const char *why)
+ {
+@@ -981,13 +1046,13 @@ auto_ipc()
+          * activates after its focus (then the activation shows it), so only
+          * an activation from the last moment counts as the new window's */
+         manual = 0;
+-        if (im_active && monotime() - im_activated_at < 500) {
++        if (im_active && monotime() - im_activated_at < 500 && touched_recently()) {
+             auto_apply("focus");
+         } else if (layer_surface) {
+             AUTO_LOG("focus: %s -> hide\n", ar_focused());
+             hide();
+         }
+-    } else if ((ev & AR_TITLE) && im_active && manual == 0) {
++    } else if ((ev & AR_TITLE) && im_active && manual == 0 && (layer_surface || touched_recently())) {
+         auto_apply("title"); /* e.g. htop started from a shell, or quit */
+     }
+ }
+@@ -1013,10 +1078,9 @@ im_done(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+     IM_LOG("done (%s, cause %u, active %d, manual %d, shown %d)\n",
+            pending == 1 ? "activate" : pending == 0 ? "deactivate" : "update",
+            cause, im_active, manual, layer_surface != NULL);
+-    if (pending == -1 && im_active && manual == -1 && cause_seen &&
+-        cause == CHANGE_CAUSE_OTHER &&
+-        monotime() - manual_at > TAP_GRACE_MS) {
+-        /* a tap on the field the user hid the keyboard for */
++    if (pending == -1 && im_active && cause_seen && cause == CHANGE_CAUSE_OTHER && touched_recently() &&
++        ((manual == -1 && monotime() - manual_at > TAP_GRACE_MS) || (manual == 0 && !layer_surface))) {
++        /* a tap on the field: one the user hid the keyboard for, or one an app focused by itself */
+         manual = 0;
+         auto_apply("tap");
+         return;
+@@ -1031,8 +1095,13 @@ im_done(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+         /* sway sends the focus event before the client enables its text
+          * input, so after reading the socket the focused window is current */
+         auto_ipc();
+-        if (manual == 0)
++        if (manual == 0 && touched_recently())
+             auto_apply("activate");
++        else if (manual == 0 && layer_surface) {
++            AUTO_LOG("activate without a touch -> hide\n");
++            hide();
++        } else if (manual == 0)
++            AUTO_LOG("activate without a touch: stays hidden until the field is tapped\n");
+     } else if (pending == 0) {
+         AUTO_LOG("deactivate -> hide\n");
+         im_active = false;
+@@ -1951,7 +2020,9 @@ main(int argc, char **argv)
+     else
+         write_visible(false);
+ 
+-    struct pollfd fds[3];
++    if (im_auto)
++        touch_open();
++    struct pollfd fds[3 + MAX_TOUCH];
+     int WAYLAND_FD = 0;
+     int SIGNAL_FD = 1;
+     int IPC_FD = 2;
+@@ -1985,8 +2056,18 @@ main(int argc, char **argv)
+         wl_display_flush(display);
+         fds[IPC_FD].fd = ar_fd(); /* -1 (ignored) without sway IPC */
+         fds[IPC_FD].revents = 0;
+-        poll(fds, 3, -1);
+-
++        for (int t = 0; t < ntouch; t++)
++            fds[3 + t] = (struct pollfd){ .fd = touch_fds[t], .events = POLLIN };
++        poll(fds, 3 + ntouch, -1);
++
++        for (int t = 0; t < ntouch; t++) /* first: a touch counts for the activation it causes */
++            if (fds[3 + t].revents & POLLIN)
++                touch_read(fds[3 + t].fd);
++        for (int t = ntouch - 1; t >= 0; t--) /* a touchscreen that went away (unplugged, virtual) */
++            if (fds[3 + t].revents & (POLLERR | POLLHUP | POLLNVAL)) {
++                close(touch_fds[t]);
++                touch_fds[t] = touch_fds[--ntouch];
++            }
+         if (fds[IPC_FD].fd >= 0 && fds[IPC_FD].revents)
+             auto_ipc();
+ 

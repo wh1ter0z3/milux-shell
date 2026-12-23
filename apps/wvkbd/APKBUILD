@@ -12,7 +12,7 @@
 # GTK sends on a tap); WVKBD_IMDEBUG=1 logs the input-method events
 pkgname=wvkbd
 pkgver=0.21.1
-pkgrel=7
+pkgrel=9
 pkgdesc="On-screen virtual keyboard for wayland compositors using wlroots"
 url="https://git.sr.ht/~proycon/wvkbd"
 arch="all"
@@ -30,6 +30,7 @@ source="
 	wvkbd-auto-rules.patch
 	wvkbd-show-reentry.patch
 	wvkbd-hide-key.patch
+	wvkbd-touch-gate.patch
 	keyboard.conf
 	"
 builddir="$srcdir/$pkgname-v$pkgver"
@@ -71,5 +72,6 @@ a10f7c0de8e51ff2a9a65f2cf902e80d8e000d24abccd04cdb55e2cba01de6c366e07e39f5f70cd1
 3e9f29f9eb4863b869e4d39a82525cc84d48185eb7f10fa67b914e4feb111db9777565fbaf5b0863c5bb6775c575ff04a4d3619cff4e00ff96576f85da8f2e1a  wvkbd-auto-rules.patch
 9b9c7b7f4fbd02d303d54e002e0b55db39644c192dc5da5c3e6c265b61916f82a5c535a914ac095d990b2b1af5c3f8a37df4656b01cee8e8996490c3f6ccb765  wvkbd-show-reentry.patch
 4933fbe705c27b0239cf97de78735cccfff25a95d37713f39dd4d6276523102a3e195697b741fccbe62e4af5056abf8efe6f17da8e32401ca684e242c38340ec  wvkbd-hide-key.patch
+1b0f784a62e5477239fbbaa7e7e0866c23f2fdc24be306f347d20f60e849cfbb550b4fbee3217821096eef9282518b8b1545781ec7ec8473536472aa42c5927d  wvkbd-touch-gate.patch
 267d1902bed52b35e7502b829bd0a443bf9af4a338073a67c3f01cf01b0e0d56f8ec6f823a15bd269a4f1179dd20ea93ce6a85a2697617f2baf6bb4003e52907  keyboard.conf
 "
