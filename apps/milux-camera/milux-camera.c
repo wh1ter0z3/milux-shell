@@ -153,6 +153,7 @@ static char enc_out_name[128];
 
 /* background MP4 video recording (non-blocking pthread pipe writer -> ffmpeg libx264 + AAC) */
 static int rec_active = 0;
+static int cached_bufs;		/* the camera buffers are CPU-cached (non-coherent) */
 static pid_t rec_pid = -1;
 static pid_t rec_venc_pid = -1;	/* milux-venc (hardware H.264) when used */
 static int rec_hw = 0;
@@ -487,6 +488,9 @@ static int cam_start_inner(int cam, uint32_t req_w, uint32_t req_h)
 		.count = MAX_BUFS,
 		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
 		.memory = V4L2_MEMORY_MMAP,
+		/* cached buffers: the CPU reads whole frames (recording, AF, photos); kernels
+		 * without cache hints ignore the flag and give the uncached ones */
+		.flags = V4L2_MEMORY_FLAG_NON_COHERENT,
 	};
 	if (xioctl(vfd, VIDIOC_REQBUFS, &req) < 0 || req.count < 2) {
 		show_toast("REQBUFS failed", 2500);
@@ -494,6 +498,7 @@ static int cam_start_inner(int cam, uint32_t req_w, uint32_t req_h)
 		return -1;
 	}
 	n_vbufs = req.count;
+	cached_bufs = !!(req.flags & V4L2_MEMORY_FLAG_NON_COHERENT);
 	for (unsigned i = 0; i < n_vbufs; i++) {
 		struct v4l2_buffer buf = {
 			.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
@@ -1897,6 +1902,9 @@ static int gpu_show(unsigned idx)
 {
 	if (!gpu_preview || !vsurf || idx >= n_vbufs || !gbufs[idx].wb)
 		return 0;
+	/* a new stream size: the viewport takes it before the buffer (see blit_preview) */
+	if (!gpu_shown && fb && (vgeo.sw != (int)cam_w || vgeo.sh != (int)cam_h))
+		render_ui(NULL);
 	gbufs[idx].held = 1;
 	wl_surface_attach(vsurf, gbufs[idx].wb, 0, 0);
 	if (!gpu_shown) {
@@ -1929,7 +1937,10 @@ static void blit_preview(const uint8_t *yuv, uint32_t sw, uint32_t sh, uint32_t 
 	if (ox > 0) fill_rect(0, oy, ox, dh, bg);
 	if (ox + dw < fb_w) fill_rect(ox + dw, oy, fb_w - (ox + dw), dh, bg);
 	if (gpu_preview && vsurf && !gpu_shown) {
-		/* no camera frame yet (start, camera switch): black, not the desktop through the hole */
+		/* no camera frame yet (start, camera switch): black, not the desktop through the hole.
+		 * The viewport still takes the new size now: the first buffer of a smaller size
+		 * against the old source rectangle is a protocol error (the compositor drops us). */
+		gpu_set_geometry(ox, oy, dw, dh, rot, sw, sh);
 		fill_rect(ox, oy, dw, dh, bg);
 		draw_text_centered(prev_rect, "Starting camera...", 22, 0x8a8c94);
 		return;
@@ -3018,8 +3029,9 @@ int main(int argc, char **argv)
 				if (t - fps_t0_ms >= 500) {
 					cur_fps = frame_count * 1000.0f / (float)(t - fps_t0_ms);
 					if (print_fps)
-						fprintf(stderr, "cam=%s bggr=%d fps=%.1f\n",
-							cur_cam == CAM_REAR ? "rear" : "front", rear_bggr_flipped, cur_fps);
+						fprintf(stderr, "cam=%s bggr=%d cached=%d fps=%.1f\n",
+							cur_cam == CAM_REAR ? "rear" : "front", rear_bggr_flipped,
+							cached_bufs, cur_fps);
 					frame_count = 0;
 					fps_t0_ms = t;
 				}
