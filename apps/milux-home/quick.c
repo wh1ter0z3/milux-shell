@@ -31,19 +31,19 @@
 #define A_SCRIM TH.scrim_a           /* dim over windows */
 #define D_BLUR  TH.blur_d            /* brightness of the blurred wallpaper backdrop, /255 */
 
-#define QT_N 9                       /* tiles, 4 per row */
+#define QT_N 10                      /* tiles, 4 per row */
 #define QT_ROWS ((QT_N + 3) / 4)
 enum { QE_BRIGHT, QE_VOL, QE_T0, QE_P0 = QE_T0 + QT_N, QE_N = QE_P0 + 4, QE_HDR = QE_N, QE_HANDLE, QE_ALL };
-enum { T_WIFI, T_BT, T_ROT, T_KBD, T_RADIO, T_SHOT, T_THEME, T_SETTINGS, T_EYE };
+enum { T_WIFI, T_BT, T_ROT, T_KBD, T_RADIO, T_SHOT, T_THEME, T_SETTINGS, T_EYE, T_READ };
 enum { P_LOCK, P_SLEEP, P_REBOOT, P_OFF };
 enum { I_BRIGHT, I_VOL, I_MUTE, I_WIFI, I_WIFI_OFF, I_BT, I_BT_OFF, I_ROTLOCK, I_ROT, I_KBD, I_RADIO, I_SHOT,
-	I_LOCK, I_SLEEP, I_REBOOT, I_OFF, I_SUN, I_AUTO, I_SETTINGS, I_VOL_LO, I_VOL_MID, I_N };
+	I_LOCK, I_SLEEP, I_REBOOT, I_OFF, I_SUN, I_AUTO, I_SETTINGS, I_VOL_LO, I_VOL_MID, I_READ, I_N };
 static const char *const q_icon_name[I_N] = {
 	"display-brightness", "audio-volume-high", "audio-volume-muted", "network-wireless-signal-excellent",
 	"network-wireless-disabled", "bluetooth-active", "bluetooth-disabled", "rotation-locked", "rotation-allowed",
 	"input-keyboard", "audio-x-generic", "applets-screenshooter", "system-lock-screen", "weather-clear-night",
 	"system-reboot", "system-shutdown", "weather-clear", "night-light", "emblem-system",
-	"audio-volume-low", "audio-volume-medium" };
+	"audio-volume-low", "audio-volume-medium", "accessories-dictionary" };
 
 static struct {
 	int open, closing, S;
@@ -65,6 +65,7 @@ static struct {
 	/* state */
 	int bright, bmax, vol, vol_known, muted, fm, wifi, wifi_known, bt, bt_known, rot_locked, fm_playing;
 	int ee_on, ee_k;                     /* EasyEye night light: milux-easyeye running, its temperature */
+	int rd_on, rd_reprobe;               /* reading mode (milux-reading-mode): its state file exists; re-read all */
 	char ssid[64], bl_name[64];
 	int set_b_want, set_b_sent, set_v_want, set_v_sent;
 	int confirm;
@@ -241,6 +242,16 @@ static int ee_running(void)
 	return found;
 }
 
+/* ---------- reading mode: milux-reading-mode keeps ~/.config/milux/reading-state while it is on ---------- */
+static int rd_running(void)
+{
+	char p[PATH_MAX];
+	const char *cfg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+	if (cfg && *cfg) snprintf(p, sizeof p, "%s/milux/reading-state", cfg);
+	else snprintf(p, sizeof p, "%s/.config/milux/reading-state", home ? home : "");
+	return access(p, F_OK) == 0;
+}
+
 static void q_read_state(void)
 {
 	char p[PATH_MAX];
@@ -262,6 +273,7 @@ static void q_read_state(void)
 	Q.fm = Q.fm_playing = fm_running();
 	Q.ee_on = ee_running();
 	Q.ee_k = ee_read_k();
+	Q.rd_on = rd_running();
 	if (Q.fm) {
 		char b[32];
 		snprintf(p, sizeof p, "%s/vol", fm_rundir());
@@ -544,6 +556,7 @@ static void q_draw_tile(int i)
 		break;
 	case T_SETTINGS: title = "Settings"; ic = I_SETTINGS; sub = "Open"; break;
 	case T_EYE: title = "EasyEye"; on = Q.ee_on; ic = I_AUTO; sub = on ? ee_names[ee_level(Q.ee_k)] : "Off"; break;
+	case T_READ: title = "Reading"; on = Q.rd_on; ic = I_READ; sub = on ? "On" : "Off"; break;
 	}
 	round_rect(r.x, r.y, r.w, r.h, QU(16), on ? C_ACCENT : C_QTILE, on ? 255 : A_QTILE);      /* M3 large shape */
 	if (Q.elem == e && !Q.drag) round_rect(r.x, r.y, r.w, r.h, QU(16), on ? TH.on_accent : TH.state, 31);   /* 12 % state layer */
@@ -936,7 +949,12 @@ static void q_tick(void)            /* after poll: timers */
 	if (Q.confirm >= 0 && t >= Q.confirm_until) { Q.dirty[Q.confirm] = 1; Q.confirm = -1; }
 	if (Q.reprobe_at && t >= Q.reprobe_at) {
 		Q.reprobe_at = 0;
-		q_spawn(QK_NET, "nmcli -t -f WIFI radio; nmcli -t -f NAME,TYPE connection show --active");
+		if (Q.rd_reprobe && Q.slider < 0) {
+			Q.rd_reprobe = 0;
+			q_read_state();
+			Q.dirty[QE_BRIGHT] = 1;
+			for (int i = 0; i < QT_N; i++) Q.dirty[QE_T0 + i] = 1;
+		} else q_spawn(QK_NET, "nmcli -t -f WIFI radio; nmcli -t -f NAME,TYPE connection show --active");
 	}
 }
 
@@ -1009,6 +1027,15 @@ static void q_activate(int e, int longpress)
 		ee_write(Q.ee_on, Q.ee_k);
 		if (Q.ee_on) q_run_sway("milux-easyeye");
 		else q_run("pkill -x milux-easyeye");
+		break;
+	case QE_T0 + T_READ:
+		/* backlight, tint, airplane mode, power profile, 30 Hz, no auto-rotation; long press: Settings */
+		if (longpress) { q_close(); q_run_sway("milux-settings battery"); break; }
+		Q.rd_on = !Q.rd_on;
+		q_run(Q.rd_on ? "\"$HOME/.local/bin/milux-reading-mode\" on" : "\"$HOME/.local/bin/milux-reading-mode\" off");
+		/* what it changes (brightness, EasyEye, radios, rotation) shows once its commands have run */
+		Q.reprobe_at = now_ms() + 3000;
+		Q.rd_reprobe = 1;
 		break;
 	case QE_T0 + T_SHOT:
 		q_close();
