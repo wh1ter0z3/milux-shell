@@ -157,7 +157,12 @@ off() {
 	m=$(st mode); [ -n "$m" ] && [ "$(cur_mode)" != "$m" ] && set_mode "$m"
 	rm -f "$IDLE"
 	in_sway "$ME _idle"
-	[ "$(st rotate)" = 1 ] && [ ! -e "$RD/sxmo_jobs/autorotate" ] && in_sway "sxmo_jobs.sh start autorotate sxmo_autorotate.sh"
+	# auto-rotate back, unless Sensors off is on now: then hand it to milux-sensors, which restores it when sensors go on
+	if [ "$(st rotate)" = 1 ] && [ -e "$CFG/sensors-off" ]; then
+		grep -q '^rot=1' "$CFG/sensors-off" || echo rot=1 >> "$CFG/sensors-off"
+	elif [ "$(st rotate)" = 1 ] && [ ! -e "$RD/sxmo_jobs/autorotate" ]; then
+		in_sway "sxmo_jobs.sh start autorotate sxmo_autorotate.sh"
+	fi
 	p=$(st profile); c=$(conf cpu powersave)
 	[ -n "$p" ] && [ -n "$c" ] && [ "$(cat /etc/tuned/active_profile 2>/dev/null)" = "$c" ] && [ "$p" != "$c" ] &&
 		{ tuned-adm profile "$p" 2>/dev/null || sudo -n tuned-adm profile "$p" 2>/dev/null; }

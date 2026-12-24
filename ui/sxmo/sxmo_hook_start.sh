@@ -61,8 +61,10 @@ superctl start dunst
 # Sensors off (milux-sensors, Settings / quick settings): the location agent and auto-rotate stay stopped
 sensors_off=; [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/milux/sensors-off" ] && sensors_off=1
 
-# GeoClue agent (authorises apps asking for location; Wi-Fi location via BeaconDB, see 90-milux.conf)
-[ -z "$sensors_off" ] && [ -x /usr/libexec/geoclue-2.0/demos/agent ] && setsid -f /usr/libexec/geoclue-2.0/demos/agent >/dev/null 2>&1
+# GeoClue agent (authorises apps asking for location; Wi-Fi location via BeaconDB, see 90-milux.conf): only when
+# Settings > Privacy "Use Wi-Fi location" is on (~/.config/milux/location = on; missing = off) and Sensors off is off
+[ -z "$sensors_off" ] && grep -q '^on' "${XDG_CONFIG_HOME:-$HOME/.config}/milux/location" 2>/dev/null &&
+	[ -x /usr/libexec/geoclue-2.0/demos/agent ] && setsid -f /usr/libexec/geoclue-2.0/demos/agent >/dev/null 2>&1
 
 # EasyEye night light: back on if it was on (milux-home's quick panel writes the file)
 grep -q '^on' "${XDG_CONFIG_HOME:-$HOME/.config}/milux/easyeye" 2>/dev/null && command -v milux-easyeye >/dev/null &&
