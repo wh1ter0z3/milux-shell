@@ -4,8 +4,10 @@
 # milux-kbd start|restart|show|hide|toggle -- the only way to run the on-screen keyboard (wvkbd-mobintl), so there is
 # never more than one: every call holds $XDG_RUNTIME_DIR/milux-kbd.lock; restart (and start when none runs) kills every
 # instance, waits until they are gone and starts exactly one; any call finding several keeps the newest.
-# Arguments: ~/.config/milux/keyboard.args (milux-theme: the scheme's colours) or $SXMO_KEYBOARD_ARGS, plus the
-# the placement for the output's current orientation (floating in landscape, docked in portrait).
+# Arguments: ~/.config/milux/keyboard.args (milux-theme: the scheme's colours) or $SXMO_KEYBOARD_ARGS, then the
+# user's choices from Settings > Language & keyboard, ~/.config/milux/keyboard.user (height, extra layouts: wvkbd takes
+# the last value of an option), plus the placement for the output's current orientation (floating in landscape,
+# docked in portrait).
 # Signals (wvkbd): USR1 hide, USR2 show, RTMIN toggle. In ~/.local/bin (not the hooks dir: Sxmo renames files there).
 K=wvkbd-mobintl
 RD=${XDG_RUNTIME_DIR:-/tmp}
@@ -15,6 +17,8 @@ flock -w 5 9 || exit 1
 args() {
 	f=${XDG_CONFIG_HOME:-$HOME/.config}/milux/keyboard.args
 	if [ -r "$f" ]; then tr "\n" " " < "$f"; else printf "%s" "$SXMO_KEYBOARD_ARGS"; fi
+	u=${XDG_CONFIG_HOME:-$HOME/.config}/milux/keyboard.user
+	[ -r "$u" ] && printf ' %s' "$(tr "\n" " " < "$u")"
 	printf ' %s' "$(placement)"
 }
 

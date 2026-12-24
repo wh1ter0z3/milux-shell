@@ -117,6 +117,8 @@ fi
 
 # MiLux: development mode keeps the tablet awake (milux-devmode)
 [ -e "$XDG_CONFIG_HOME/milux/devmode" ] && sxmo_wakelock.sh lock milux_devmode infinite
+# MiLux: Settings > Remote access > Stay reachable when the screen is off (no suspend, so Wi-Fi and SSH stay up)
+[ -e "$XDG_CONFIG_HOME/milux/reachable" ] && sxmo_wakelock.sh lock milux_reachable infinite
 
 # To setup initial unlock state
 sxmo_state.sh set unlock

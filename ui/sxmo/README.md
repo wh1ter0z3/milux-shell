@@ -20,6 +20,8 @@ milux-pmaports (device-xiaomi-mocha).
 - Volume keys change the volume. To get this, run `python3 volhook.py ~/.config/sxmo/hooks/sxmo_hook_inputhandler.sh` on a copy of the default hook. Volume up: 1/2/3 presses = +5/10/15 %. Volume down works the same way. Inside menus the keys still scroll. Menu and keyboard are on the touch bar.
 - Day/night scheme: `milux-theme` (milux-home package) writes `~/.config/milux/keyboard.args` with the colours of the scheme; the rotate hook and the profile (`[ -r ~/.config/milux/keyboard.args ] && SXMO_KEYBOARD_ARGS=$(cat ~/.config/milux/keyboard.args)` after the default) use it.
 - `milux-kbd` (in `~/.local/bin/`): the only launcher of wvkbd (one instance under a lock; start/restart/show/hide/toggle); the start, rotate and input hooks, the touchbar, the quick panel and milux-theme use it.
+- Keyboard choices from Settings > Language & keyboard (height, extra layouts): `~/.config/milux/keyboard.user`, extra wvkbd arguments that `milux-kbd` appends after `keyboard.args` (the last value of an option wins).
+- Settings > Remote access > Stay reachable: `~/.config/milux/reachable`; `sxmo_hook_start.sh` takes the `milux_reachable` wakelock at login when it exists.
 - Keyboard style: `keyboard.args`, put in `~/.config/sxmo/profile` as `export SXMO_KEYBOARD_ARGS='...'` (wvkbd 0.21 has no --double-space-period).
 - `sxmo_wm.sh` goes in `~/.config/sxmo/hooks/` (ahead on PATH). With it, "Toggle bar" hides only the status bar, never the touch bar.
 - Keyboard: `--hidden --auto` in SXMO_KEYBOARD_ARGS, started at login from the start hook. It shows itself on text fields (input-method-v2); the Keys button toggles it with SIGRTMIN.
