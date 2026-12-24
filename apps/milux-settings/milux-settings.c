@@ -919,7 +919,7 @@ static struct { int want, sent, busy; } co[CO_N] = { { -1, -1, 0 }, { -1, -1, 0 
 enum { T_BL, T_ROT, T_ROTSET, T_WRADIO, T_WLIST, T_WSAVED, T_WDEV, T_WSCAN, T_WACT, T_BTSHOW, T_BTDEV, T_BTPAIRED, T_BTCONN,
 	T_BTSCAN, T_BTACT, T_SVOL, T_SMUTE, T_SINKS, T_SRC, T_SSET, T_PROF, T_THUMBS, T_RELOAD, T_PINST, T_PINREQ, T_LOCKSET, T_PICON,
 	T_GEO, T_LOCSET, T_TZ, T_AIR, T_RA, T_SSHSET, T_REACH, T_DAQ, T_DASET, T_DND, T_DNDSET, T_DU, T_CLEAR, T_KBD, T_UPD, T_DEVMODE,
-	T_LOG, T_MIC, T_SSHPW, T_SSHKEY, T_USBNET, T_SENS, T_FM, T_FMSET };
+	T_LOG, T_MIC, T_SSHPW, T_SSHKEY, T_USBNET, T_SENS };
 
 static void refresh_page(int pg);
 static void push_page(int pg);
@@ -2206,48 +2206,6 @@ static const char *sens_sub(void)
 	return sens_full ? "Turns sensors and radios off" : "Turns cameras, microphone, location off";
 }
 
-/* ================= Find My beacon ================= */
-/* milux-antitheft's milux-findmy.service: an OpenHaystack (Apple Find My offline finding) Bluetooth beacon. Switched,
- * now and for the next boots, by the oneshot units milux-findmy-on / -off ("milux-findmy enable / disable": the keys
- * are made on the tablet the first time), which polkit lets wheel users of the local active session start
- * (50-milux-findmy.rules); no sudo. Hidden when milux-antitheft is not installed. */
-static struct { int inst, active, busy; char msg[200]; } fm = { .active = -1 };
-
-static void fm_cb(int tag, int arg, int status, char *out)
-{
-	(void)tag; (void)arg; (void)status;
-	fm.inst = strstr(out, "inst\n") != NULL;
-	char *a = strstr(out, "ac ");
-	fm.active = a ? !strncmp(a + 3, "active", 6) : 0;
-}
-
-static void fm_refresh(void)
-{
-	if (!job_running(T_FM))
-		run_sh(fm_cb, T_FM, 0, 0, "test -x /usr/bin/milux-findmy && echo inst; "
-			"echo \"ac $(systemctl is-active milux-findmy.service 2>/dev/null)\"", NULL);
-}
-
-static void fm_done(int tag, int arg, int status, char *out)
-{
-	(void)tag;
-	fm.busy = 0;
-	if (status) {
-		char l[160];
-		last_line(out, l, sizeof l);
-		snprintf(fm.msg, sizeof fm.msg, "Couldn’t turn the beacon %s: %s", arg ? "on" : "off", l[0] ? l : "error");
-	} else fm.msg[0] = 0;
-	fm_refresh();
-}
-
-static void fm_set(int on)
-{
-	if (fm.busy) return;
-	fm.busy = 1;
-	snprintf(fm.msg, sizeof fm.msg, "%s", on ? "Starting the beacon…" : "Stopping the beacon…");
-	run(fm_done, T_FMSET, on, J_ERR, "systemctl", "start", on ? "milux-findmy-on.service" : "milux-findmy-off.service", NULL);
-}
-
 /* ================= remote access ================= */
 /* SSH server: sshd.service, switched (and enabled / disabled for the next boots) by the oneshot units milux-ssh-on /
  * milux-ssh-off, which polkit lets wheel users of the local active session start (50-milux-settings.rules); no sudo.
@@ -2908,7 +2866,7 @@ enum { R_SECTION, R_NAV, R_TOGGLE, R_SLIDER, R_INFO, R_BUTTON, R_RADIO, R_NOTE, 
 enum { A_NONE, A_PAGE, A_WALL, A_BL, A_ROT, A_NOIDLE, A_NOSUSP, A_WRADIO, A_WSCAN, A_WNET, A_WCONNECT, A_WDISC, A_WFORGET, A_PWSHOW,
 	A_PWCONNECT, A_FIELD, A_BTPOWER, A_BTSCAN, A_BTDEV, A_BTCONNECT, A_BTDISC, A_BTREMOVE, A_BTPAIR, A_VOL, A_MUTE, A_MIC, A_MICMUTE, A_PROF,
 	A_PINCHANGE, A_PINSETUP, A_LOCK, A_PINKEY, A_THEME, A_LOC, A_GEOFIND, A_WXCLEAR, A_AUTOBL, A_WZNEXT, A_WZDONE, A_TZREG, A_TZ,
-	A_AIR, A_SENS, A_SENSFULL, A_FINDMY, A_SSH, A_REACH, A_DACAT, A_DAPP, A_DND, A_NTCLEAR, A_STCLEAR, A_STYES, A_STNO, A_KBH, A_KBLAY, A_UPCHECK, A_UPAPPLY, A_UPYES, A_UPNO,
+	A_AIR, A_SENS, A_SENSFULL, A_SSH, A_REACH, A_DACAT, A_DAPP, A_DND, A_NTCLEAR, A_STCLEAR, A_STYES, A_STNO, A_KBH, A_KBLAY, A_UPCHECK, A_UPAPPLY, A_UPYES, A_UPNO,
 	A_VERTAP, A_DEVOPTS, A_DEVMODE, A_DEVLOG, A_PININIT, A_SSHPW, A_SSHKEY, A_USBNET };
 typedef struct {
 	int type, act, arg, icon, on, val, dis, style, sig, lock;
@@ -3195,15 +3153,6 @@ static void build_priv(void)
 	if (loc.have) add_button(A_WXCLEAR, 0, "Remove the city", 0, 0);
 	add_note(loc.status[0] ? loc.status : "Type a city for the weather on the home screen. The name is looked up once with "
 		"Open-Meteo (open-meteo.com), which also provides the forecast; no Wi‑Fi data is sent for this.");
-	if (fm.inst) {
-		add_section("Find My beacon");
-		add_toggle(A_FINDMY, "Find My beacon", fm.active < 0 ? "Checking…" : fm.active ? "On · iPhones nearby can report where the tablet is" : "Off",
-			fm.active > 0, fm.active < 0 || fm.busy);
-		add_note(fm.msg[0] ? fm.msg : "Sends a small Bluetooth signal like an AirTag. iPhones that pass by send an encrypted "
-			"note of where they heard it to Apple; only you, with the keys made on this tablet, can read it (with "
-			"macless-haystack on a phone or a computer, see /usr/share/doc/milux-antitheft). Apple cannot read it. Works "
-			"while Bluetooth is on, not with the tablet switched off or in airplane mode.");
-	}
 	add_section("Camera & microphone");
 	add_info("Camera", cam_use[0] ? cam_use : "Not in use");
 	add_info("Microphone", !mic_known ? "Unknown" : mic_use[0] ? mic_use : "Not in use");
@@ -4736,7 +4685,7 @@ static void refresh_page(int pg)
 	case PG_ABOUT: load_logo(); break;
 	case PG_TIME: case PG_TZREG: case PG_TZ: read_tz(); load_zones(); break;
 	case PG_PIN: pin_refresh(); break;
-	case PG_PRIV: loc_read(); priv_use_refresh(); fm_refresh(); break;
+	case PG_PRIV: loc_read(); priv_use_refresh(); break;
 	case PG_WELCOME: case PG_DONE: load_logo(); break;
 	case PG_REMOTE: ra_refresh(); break;
 	case PG_DEFAPPS: case PG_DEFAPP: da_refresh(); break;
@@ -4950,7 +4899,6 @@ static void activate(row *r, float lx, float ly)
 	}
 	case A_AIR: air_set(!air_on); break;
 	case A_SENS: sens_set(!sens_on); break;
-	case A_FINDMY: if (fm.active >= 0) fm_set(!(fm.active > 0)); break;
 	case A_SENSFULL: if (!sens_on && !sens_busy) sens_full_set(!sens_full); break;
 	case A_SSH: if (ra.active >= 0 && (ra.active > 0 || pn.known != 1 || pn.pinset)) ssh_set(!(ra.active > 0)); break;
 	case A_REACH: reach_set(!ra.reach); break;

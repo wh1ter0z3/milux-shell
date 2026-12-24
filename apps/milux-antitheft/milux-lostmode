@@ -7,7 +7,7 @@ The owner marks the tablet lost by publishing a command SIGNED with their own Ed
 milux-antitheft-owner). The tablet fetches commands from one channel the owner set up (an ntfy topic, or any HTTPS
 URL serving the signed lines), checks signature, device id and sequence number, and then:
 
-  lost     lock the screen (milux-lockctl lock), switch the Find My beacon on (if keys exist), and report every run
+  lost     lock the screen (milux-lockctl lock) and report every run
            (~5 min) until "found": Wi-Fi location (BeaconDB), public IP, network, battery
   locate   one report, nothing else changes
   found    back to normal (does NOT unlock; the owner unlocks with the PIN)
@@ -229,12 +229,6 @@ def lock_screen():
     log("lock: %s" % ("ok" if r.returncode == 0 else r.stderr.strip()[:120]))
 
 
-def findmy_on():
-    if os.path.exists("/var/lib/milux-findmy/keys.json"):
-        subprocess.run(["systemctl", "start", "milux-findmy.service"])
-        log("Find My beacon started")
-
-
 def poll():
     c = conf()
     if not c:
@@ -261,7 +255,6 @@ def poll():
         if what == "lost":
             st["lost"], st["since"] = True, int(now)
             lock_screen()
-            findmy_on()
         elif what == "found":
             st["lost"], st["since"] = False, None
         elif what in ("locate", "lost"):

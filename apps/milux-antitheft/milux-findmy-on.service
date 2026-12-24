@@ -1,5 +1,0 @@
-[Unit]
-Description=MiLux Settings: turn the Find My beacon on (now and at boot; makes keys the first time)
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/milux-findmy enable
