@@ -1,0 +1,23 @@
+# MiLux Store: curated apps (tab-separated). Lines starting with # are ignored.
+# pkgname	name	summary	categories	icon	flags	desktop-id	description
+# flags: F featured, M "Works on Mi Pad 1" (tested on the tablet), X a MiLux app, B a MiLux build of an upstream app
+#        (from the MiLux repository, with Mi Pad 1 changes), U not packaged for armv7 yet
+# icon: a theme (Papirus/hicolor) icon name; desktop-id: the .desktop file that Open starts
+smedio	Smedio	YouTube and IPTV, made light for the Mi Pad 1	;AudioVideo;Video;	dev.smedio.Smedio	FMX	dev.smedio.Smedio	Smedio plays YouTube and IPTV channels with the tablet's hardware video decoder. Subscriptions, search and live TV without a heavy browser.
+badwolf	Badwolf	Light WebKit web browser	;Network;WebBrowser;	badwolf	FMB	badwolf	A minimalist and privacy-oriented WebKit browser. The MiLux build is tuned for the Mi Pad 1.
+mpv	mpv	Video player with hardware decoding	;AudioVideo;Video;Player;	mpv	FMB	mpv	mpv plays almost every video and audio format. On MiLux it decodes H.264 on the tablet's video engine and shows full-screen video without copying frames.
+papers	Papers	Read PDF documents and comics	;Office;Viewer;	org.gnome.Papers	FM	org.gnome.Papers	
+g4music	Gapless	Light music player	;AudioVideo;Audio;Music;	com.github.neithern.g4music	FM	com.github.neithern.g4music	
+imv	imv	Fast image viewer	;Graphics;Viewer;	imv	FM	imv	
+loupe	Image Viewer	View photos and images	;Graphics;Viewer;	org.gnome.Loupe	FM	org.gnome.Loupe	
+gnome-text-editor	Text Editor	Write notes and edit text files	;Utility;TextEditor;	org.gnome.TextEditor	FM	org.gnome.TextEditor	
+gnome-calculator	Calculator	Calculations and conversions	;Utility;Calculator;	org.gnome.Calculator	FM	org.gnome.Calculator	
+gnome-clocks	Clocks	Alarms, world clocks, timer and stopwatch	;Utility;Clock;	org.gnome.clocks	FM	org.gnome.clocks	
+nautilus	Files	Browse and manage your files	;System;FileManager;	org.gnome.Nautilus	FM	org.gnome.Nautilus	
+foliate	Foliate	Read e-books (EPUB)	;Office;Viewer;	com.github.johnfactotum.Foliate	F	com.github.johnfactotum.Foliate	
+koreader	KOReader	E-book and PDF reader made for tablets	;Office;Viewer;	koreader	FU		KOReader is not packaged for armv7 in Alpine yet; it is planned for the MiLux repository.
+milux-camera	Camera	Photos and video with the tablet's cameras	;AudioVideo;Graphics;Photography;	camera-photo	MX	milux-camera	The MiLux camera app: both cameras through the Tegra ISP, autofocus, and hardware video recording.
+milux-videos	Videos	Your videos, played with the hardware decoder	;AudioVideo;Video;	video-player	MX	milux-videos	
+mocha-radio	FM Radio	Listen to FM radio with headphones	;AudioVideo;Audio;	goodvibes	MX	mocha-radio	The Mi Pad 1's built-in FM receiver. Plug in wired headphones: they are the antenna.
+milux-settings	Settings	Wi-Fi, display, sound, battery and more	;Settings;System;	preferences-system	MX	milux-settings	
+milux-store	MiLux Store	Install apps and updates	;System;PackageManager;	milux-store	MX	milux-store	

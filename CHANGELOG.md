@@ -7,6 +7,12 @@ All notable changes to the MiLux shell. Dates are UTC.
 First version as its own repository, split from the MiLux workbench on 2026-12-22.
 
 ### Added
+- MiLux Store (`milux-store`, new app): Featured (curated picks with "Works on Mi Pad 1" labels, the MiLux apps),
+  categories, search, app pages (install, open, remove with a confirmation, size, version, licence, source) and
+  updates (check, list, install all after a confirmation). Packages through apk-polkit-rs on the system bus (started
+  on demand by D-Bus activation, not at boot; its polkit rule lets wheel users of the local session change packages
+  without a password); app data from the curated `apps.tsv` and Alpine's AppStream catalogue, condensed in the
+  background by `milux-store-catalog`. `milux-store updates` opens the Updates page (for Settings > Software update).
 - EasyEye night light: `milux-easyeye` (milux-home r17) warms the screen through wlr-gamma-control and fades in
   and out; an EasyEye tile in the quick panel (tap: on/off, long press: Warm, Warmer, Warmest); the start hook
   (milux-shell r2) turns it back on at login. Needs a kernel with display gamma support (milux-kernel r193).

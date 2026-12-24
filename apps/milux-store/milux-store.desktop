@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MiLux Store
+GenericName=Software
+Comment=Install, remove and update apps
+Exec=milux-store
+Icon=milux-store
+Terminal=false
+Categories=System;PackageManager;
+Keywords=store;software;apps;install;update;upgrade;packages;

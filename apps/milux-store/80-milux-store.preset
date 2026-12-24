@@ -1,0 +1,2 @@
+# MiLux Store: apk-polkit-server starts on demand (D-Bus activation), not at boot (postmarketOS's 90-base enables it)
+disable apk-polkit-server.service

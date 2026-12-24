@@ -1,0 +1,133 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+"""milux-store-catalog OUT.tsv [DIR...]: the MiLux Store's app list from the AppStream catalogue.
+
+alpine-appstream-downloader puts Alpine's AppStream data into a directory: xml/alpinelinux-<release>-<repo>.xml.gz
+and icons/<origin>/64x64/. apk-polkit-rs runs it as root into /var/lib/swcatalog on a repository refresh, but 3.0.2
+stops before that when an index is unchanged, so the Store also runs it as the user into
+~/.cache/milux-store/swcatalog (passed here as DIR). Parsing ~17 MB of XML takes seconds on the Mi Pad 1, so the
+Store does not read it itself: this script (started by the Store in the background when the data is newer than its
+cache) writes one line per desktop application, English texts only:
+
+  id  pkgname  name  summary  categories(;a;b;)  icon  stock  origin  homepage  description
+
+icon: the absolute path of the cached 64x64 PNG (or empty); stock: the theme icon name (or empty). Tabs, newlines and
+backslashes in fields are escaped as \\t \\n \\\\. Written to OUT.tmp, then renamed.
+"""
+import glob
+import gzip
+import os
+import sys
+import xml.etree.ElementTree as ET
+
+ROOTS = ["/var/lib/swcatalog", "/usr/share/swcatalog", "/var/cache/swcatalog"]
+LANG = "{http://www.w3.org/XML/1998/namespace}lang"
+APP_TYPES = ("desktop-application", "desktop", "web-application")
+
+
+def esc(s):
+    return (s or "").strip().replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+
+
+def text_of(el):
+    return " ".join("".join(el.itertext()).split())
+
+
+def description(el):
+    out = []
+    for child in el:
+        if child.get(LANG):
+            continue
+        if child.tag == "p":
+            t = text_of(child)
+            if t:
+                out.append(t)
+        elif child.tag in ("ul", "ol"):
+            for li in child:
+                if li.tag == "li" and not li.get(LANG):
+                    out.append("• " + text_of(li))
+    s = "\n".join(out)
+    return s[:1500]
+
+
+def component(c, root, origin):
+    if c.get("type") not in APP_TYPES:
+        return None
+    d = {"id": "", "pkg": "", "name": "", "summary": "", "cats": [], "icon": "", "home": "", "desc": ""}
+    stock = ""
+    for el in c:
+        tag, lang = el.tag, el.get(LANG)
+        if tag == "id":
+            d["id"] = (el.text or "").strip()
+        elif tag == "pkgname":
+            d["pkg"] = (el.text or "").strip()
+        elif tag == "name" and not lang:
+            d["name"] = text_of(el)
+        elif tag == "summary" and not lang:
+            d["summary"] = text_of(el)
+        elif tag == "description" and not lang and not d["desc"]:
+            d["desc"] = description(el)
+        elif tag == "categories":
+            d["cats"] = [(x.text or "").strip() for x in el if x.tag == "category"]
+        elif tag == "url" and el.get("type") == "homepage":
+            d["home"] = (el.text or "").strip()
+        elif tag == "icon":
+            t = el.get("type")
+            if t == "cached" and not d["icon"]:
+                w = el.get("width") or "64"
+                p = os.path.join(root, "icons", origin, f"{w}x{el.get('height') or w}", (el.text or "").strip())
+                if os.path.exists(p):
+                    d["icon"] = p
+            elif t == "stock" and not stock:
+                stock = (el.text or "").strip()
+    d["stock"] = stock
+    if not d["pkg"] or not d["name"]:
+        return None
+    return d
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__, file=sys.stderr)
+        return 2
+    os.nice(10)
+    best = {}
+    for root in sys.argv[2:] + ROOTS:
+        for path in sorted(glob.glob(os.path.join(root, "xml", "*.xml.gz")) + glob.glob(os.path.join(root, "xml", "*.xml"))):
+            opener = gzip.open if path.endswith(".gz") else open
+            origin = ""
+            try:
+                with opener(path, "rb") as f:
+                    for ev, el in ET.iterparse(f, events=("start", "end")):
+                        if ev == "start":
+                            if el.tag == "components":
+                                origin = el.get("origin", "")
+                            continue
+                        if el.tag != "component":
+                            continue
+                        d = component(el, root, origin)
+                        el.clear()
+                        if not d:
+                            continue
+                        d["origin"] = origin
+                        old = best.get(d["pkg"])
+                        # several components per package (Papers' document types...): the main one has the shortest id
+                        if old is None or (not old["icon"] and d["icon"]) or len(d["id"]) < len(old["id"]):
+                            best[d["pkg"]] = d
+            except (OSError, ET.ParseError) as e:
+                print(f"milux-store-catalog: {path}: {e}", file=sys.stderr)
+    out = sys.argv[1]
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    with open(out + ".tmp", "w", encoding="utf-8") as f:
+        for d in sorted(best.values(), key=lambda x: x["name"].lower()):
+            cats = ";" + ";".join(c for c in d["cats"] if c) + ";" if d["cats"] else ""
+            f.write("\t".join(esc(x) for x in (d["id"], d["pkg"], d["name"], d["summary"], cats, d["icon"],
+                                                d["stock"], d["origin"], d["home"], d["desc"])) + "\n")
+    os.replace(out + ".tmp", out)
+    print(f"milux-store-catalog: {len(best)} apps")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

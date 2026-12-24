@@ -1,0 +1,7 @@
+# MiLux Store: start apk-polkit-rs when the Store (or anyone) calls it, instead of at every boot
+# (80-milux-store.preset keeps the unit disabled). apk-polkit-rs ships no activation file of its own.
+[D-BUS Service]
+Name=dev.Cogitri.apkPolkit2
+Exec=/usr/libexec/apk-polkit/apk-polkit-server
+User=root
+SystemdService=apk-polkit-server.service

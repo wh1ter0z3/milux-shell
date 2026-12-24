@@ -19,6 +19,7 @@ device details come from one configuration file (see [Device configuration](#dev
 | `apps/milux-lock/` | `milux-lock` | PIN lock screen, greetd greeter, PIN changes, fscrypt home encryption |
 | `apps/milux-security/` | `milux-security` | network defaults: key-only SSH firewalled unless Remote access is on, USB networking only in developer mode, the 10-minute password window |
 | `apps/milux-settings/` | `milux-settings` | settings: wallpaper, display, Wi-Fi, Bluetooth, sound, battery, PIN and encryption, about |
+| `apps/milux-store/` | `milux-store` | MiLux Store: browse (Featured, categories, search), install, open, remove and update apps from Alpine, postmarketOS and the MiLux repository through apk-polkit-rs; "Works on Mi Pad 1" labels |
 | `apps/milux-videos/` | `milux-videos` | touch video library and player (GStreamer); `wip-online-tab/` is a parked online tab, reference only |
 | `apps/milux-camera/` | `milux-camera` | V4L2 camera app for devices whose capture nodes deliver YUV420 (hardware ISP) |
 | `apps/wvkbd/` | `wvkbd` | the wvkbd on-screen keyboard with MiLux patches: movable floating keyboard, per-app auto show/hide, a hide key |

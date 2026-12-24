@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 psigod -->
+<component type="desktop-application">
+  <id>dev.milux.Store</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>MiLux Store</name>
+  <summary>Install apps and updates</summary>
+  <description>
+    <p>The MiLux app store for the Xiaomi Mi Pad 1: browse, search, install, open, remove and update apps from
+    Alpine Linux, postmarketOS and the MiLux repository. Apps tested on the tablet carry a "Works on Mi Pad 1" label.</p>
+  </description>
+  <launchable type="desktop-id">milux-store.desktop</launchable>
+  <url type="homepage">https://github.com/wh1ter0z3/milux-shell</url>
+  <categories>
+    <category>System</category>
+    <category>PackageManager</category>
+  </categories>
+  <provides>
+    <binary>milux-store</binary>
+  </provides>
+  <pkgname>milux-store</pkgname>
+</component>

@@ -1,0 +1,35 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+pkgname=milux-store
+pkgver=0.1
+pkgrel=2
+pkgdesc="MiLux Store: browse, search, install, remove and update apps (Alpine, postmarketOS, MiLux) through apk-polkit-rs"
+url="https://github.com/wh1ter0z3/milux-shell"
+arch="all"
+license="GPL-3.0-or-later"
+depends="apk-polkit-rs apk-polkit-rs-systemd python3 rsvg-convert font-dejavu"
+makedepends="wayland-dev wayland-protocols libxkbcommon-dev stb systemd-dev"
+options="!check"
+source="milux-store.c Makefile milux-store-catalog apps.tsv milux-store.desktop milux-store.svg dev.milux.Store.metainfo.xml
+	dev.Cogitri.apkPolkit2.service apk-polkit-server-dbus.conf 80-milux-store.preset"
+builddir="$srcdir"
+
+build() {
+	make CFLAGS="$CFLAGS"
+}
+
+package() {
+	make DESTDIR="$pkgdir" PREFIX=/usr install
+}
+
+sha512sums="
+f2aafac7a638b2251fecb5bf75e8641dfdf6a317846a544e1dc17864154f00aab1ae9ee3b8164caebcc489acaac635c44707b85f251875ec0afc4a3305bdfb56  milux-store.c
+8e621ea6739ce7c4307b841fe8ca4ded19d9a440b585b6883678bf6b50034d9f1bd08a4ea766ddfe786679ab77d3ad44e0d6a40bdf844d83924c472b279b846a  Makefile
+02b3bca8eba37913e78e432419f8a2efecbc3b2dc41ea3eeb737f427fa4cd3ac37f606382e8e8e8b807c12e6b28f8080eb8c8f649345b3258a1d5b7bc3310ee4  milux-store-catalog
+cba2cd79eeb2a8fef3568269126093356f16b885118cb253faad61b80aed752cf9c3f559b61a6a746d63fd17c000c919cf3cb0169c98a2f5edcd7ab001a98e3e  apps.tsv
+9dab398c47c544ae06a0681e5250b7c098d381d6b7d446eda7540f841458c58be3ba0c6f565bde9231386d1f0d89b94300cf3b47d8b0bed339d4e22f7d73f74d  milux-store.desktop
+a6a7c25290d1f31781a5e722b895ad643877e2b79fbbc2e2e7085321c2f954ea0fe5781e86542eb01e19ecfb04e9640d4f2498fb4d140ec913eac4982b7d8400  milux-store.svg
+b5f5ad5812b8f70d944727ccf4bab0668fa8915c5ebd6d12c0b6bed9ab0c75b8f252be70537c955317715f96716de76b52b3d16ab29f6833e30fff7f94eb98db  dev.milux.Store.metainfo.xml
+8e8a8781038ba8e0f756e9015c1e10bd26b6c8c6d4304bf00c947f41ee6991418bcbd36860c5d1a928e62e1281231e9db31eab526bb245893ee73fc239adb13f  dev.Cogitri.apkPolkit2.service
+425f7acbdba1d7118f2aaa61155d1550dcf67b6b083dc7d1888d21b4ebafcfe082ebfe9368f0edb7f8c4000ec87384cad1d24126f89bb56b7ad8ee51be1af6fb  apk-polkit-server-dbus.conf
+037f411eb10bb4c07701bc737285f48516a3837776a6c2c017725dba7fd316fa6cc62200792b965ff6a0ce2cafb585cc0ae49fa6a4449f1d0839f5eb7db2269d  80-milux-store.preset
+"
