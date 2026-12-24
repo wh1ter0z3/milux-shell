@@ -1,0 +1,10 @@
+[Unit]
+Description=MiLux Settings: install software updates
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/milux-update apply
+RuntimeDirectory=milux-update
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=2h

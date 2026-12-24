@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# milux-update check|apply: the Settings app's software update, run as root by milux-update-check.service /
+# milux-update-apply.service (polkit lets the tablet's owner start them: 50-milux-settings.rules).
+#   check: apk update, then the upgrades apk would make (apk upgrade --simulate, so pinned and held packages are
+#          left out the same way a real upgrade leaves them out)
+#   apply: apk upgrade
+# Status for the app in /run/milux-update/: state (checking, available, uptodate, installing, done, failed), count,
+# list ("pkg (old -> new)" per line), checked (epoch s), log (apk's output; its last line is the progress).
+# MILUX_UPDATE_SIMULATE=1 (a drop-in on the apply unit) makes apply a dry run, for testing.
+D=/run/milux-update
+mkdir -p $D
+exec 9>$D/lock
+flock -n 9 || { echo "milux-update: already running" >&2; exit 1; }
+st() { echo "$1" > $D/state.new && mv $D/state.new $D/state; }
+list() { sed -n 's/^([ 0-9]*\/[0-9]*) Upgrading \(.*\)$/\1/p' "$1" > $D/list.new; mv $D/list.new $D/list; wc -l < $D/list > $D/count; }
+
+case "$1" in
+check)
+	st checking
+	: > $D/log
+	if apk update --no-progress >> $D/log 2>&1 && apk upgrade --simulate --no-progress > $D/sim 2>> $D/log; then
+		list $D/sim
+		date +%s > $D/checked
+		if [ -s $D/list ]; then st available; else st uptodate; fi
+		echo "milux-update: $(cat $D/count) upgrade(s) available"
+	else
+		st failed
+		tail -n 3 $D/log >&2
+		exit 1
+	fi
+	;;
+apply)
+	st installing
+	sim=; [ "${MILUX_UPDATE_SIMULATE:-0}" = 1 ] && sim=--simulate
+	# apk prints one line per step ("(12/40) Upgrading foo (1 -> 2)"): the app shows the last one
+	if apk upgrade $sim --no-progress --no-interactive > $D/log 2>&1; then
+		n=$(grep -c '^([ 0-9]*/[0-9]*) Upgrading' $D/log)
+		: > $D/list; echo 0 > $D/count
+		st done
+		echo "milux-update: $n package(s) upgraded${sim:+ (simulated)}"
+	else
+		st failed
+		tail -n 3 $D/log >&2
+		exit 1
+	fi
+	;;
+*) echo "usage: milux-update check|apply" >&2; exit 2 ;;
+esac

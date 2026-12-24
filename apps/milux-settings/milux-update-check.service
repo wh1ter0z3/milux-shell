@@ -1,0 +1,10 @@
+[Unit]
+Description=MiLux Settings: check for software updates
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/milux-update check
+RuntimeDirectory=milux-update
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+Nice=10

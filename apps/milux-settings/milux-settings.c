@@ -14,7 +14,8 @@
  * poll loop: the UI never blocks. Wallpaper thumbnails are made by a forked child too and cached
  * in ~/.cache/milux-settings/.
  *
- * Usage: milux-settings [wallpaper|display|wifi|bluetooth|sound|power|pin|pin-change|pin-setup|about]
+ * Usage: milux-settings [wallpaper|display|wifi|bluetooth|remote|sound|apps|notifications|power|security|privacy|storage|
+ *                        time|keyboard|update|developer|about|pin-change|pin-setup]
  * A second start focuses the running window (and switches it to the given page).
  */
 #define _GNU_SOURCE
@@ -41,6 +42,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <pwd.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -818,9 +820,12 @@ static void reap(void)
 
 /* ================= pages & state ================= */
 enum { PG_MAIN, PG_WALL, PG_DISPLAY, PG_WIFI, PG_WIFI_NET, PG_WIFI_PASS, PG_BT, PG_BT_DEV, PG_SOUND, PG_POWER, PG_ABOUT, PG_PIN, PG_PINPAD,
-	PG_PRIV, PG_WELCOME, PG_DONE, PG_N };
+	PG_PRIV, PG_WELCOME, PG_DONE, PG_TIME, PG_TZREG, PG_TZ, PG_REMOTE, PG_DEFAPPS, PG_DEFAPP, PG_NOTIF, PG_STORAGE, PG_LANG, PG_UPDATE,
+	PG_DEV, PG_N };
 static const char *page_title[PG_N] = { "Settings", "Wallpaper", "Display", "Wi‑Fi", "Network", "Password", "Bluetooth", "Device",
-	"Sound", "Battery & power", "About", "PIN & encryption", "PIN", "Privacy & location", "Welcome", "All set" };
+	"Sound", "Battery & power", "About", "Security & lock screen", "PIN", "Privacy & location", "Welcome", "All set", "Date & time",
+	"Time zone", "Time zone", "Remote access", "Default apps", "Default app", "Notifications", "Storage", "Language & keyboard",
+	"Software update", "Developer options" };
 /* First-run setup (`milux-settings welcome`): the pages below in order, each with Next; no split view. Started
  * by the session for a new user (~/.config/milux/welcome-pending, written at image build); "Start using MiLux"
  * removes that file. Closing the window early leaves it, so the setup comes back at the next login. */
@@ -845,8 +850,10 @@ static void push_page(int pg);
 static float scroll_y;
 #define PAGE (stack[depth])
 
-enum { IC_NONE, IC_WALL, IC_DISPLAY, IC_WIFI, IC_BT, IC_SOUND, IC_BATT, IC_ABOUT, IC_LOCK, IC_PRIV, IC_N };
-static const uint32_t icon_col[] = { 0, 0x8f62f0, 0xf09a1f, 0x3d7bff, 0x2563d8, 0xf0507f, 0x2fb457, 0x7d7f8c, 0x5b6170, 0x1f9d8f };
+enum { IC_NONE, IC_WALL, IC_DISPLAY, IC_WIFI, IC_BT, IC_SOUND, IC_BATT, IC_ABOUT, IC_LOCK, IC_PRIV, IC_TIME, IC_REMOTE, IC_APPS,
+	IC_NOTIF, IC_STORAGE, IC_LANG, IC_UPDATE, IC_DEV, IC_AIR, IC_N };
+static const uint32_t icon_col[] = { 0, 0x8f62f0, 0xf09a1f, 0x3d7bff, 0x2563d8, 0xf0507f, 0x2fb457, 0x7d7f8c, 0x5b6170, 0x1f9d8f,
+	0xe5533d, 0x2a9d8f, 0x7a5af8, 0xef4444, 0x6b7280, 0x0ea5e9, 0x22a06b, 0x64748b, 0xf59e0b };
 
 /* ---- wallpapers ---- */
 typedef struct { char path[PATH_MAX]; char name[96]; char cache[PATH_MAX]; uint32_t *img; int iw, ih, state, user; } wpitem;
@@ -911,7 +918,8 @@ static struct { int want, sent, busy; } co[CO_N] = { { -1, -1, 0 }, { -1, -1, 0 
 /* job tags */
 enum { T_BL, T_ROT, T_ROTSET, T_WRADIO, T_WLIST, T_WSAVED, T_WDEV, T_WSCAN, T_WACT, T_BTSHOW, T_BTDEV, T_BTPAIRED, T_BTCONN,
 	T_BTSCAN, T_BTACT, T_SVOL, T_SMUTE, T_SINKS, T_SRC, T_SSET, T_PROF, T_THUMBS, T_RELOAD, T_PINST, T_PINREQ, T_LOCKSET, T_PICON,
-	T_GEO, T_LOCSET };
+	T_GEO, T_LOCSET, T_TZ, T_AIR, T_RA, T_SSHSET, T_REACH, T_DAQ, T_DASET, T_DND, T_DNDSET, T_DU, T_CLEAR, T_KBD, T_UPD, T_DEVMODE,
+	T_LOG, T_MIC };
 
 static void refresh_page(int pg);
 static void push_page(int pg);
@@ -1680,6 +1688,85 @@ static void prof_done(int tag, int arg, int status, char *out)
 	read_profile();
 }
 
+/* ================= date & time ================= */
+/* The time zone is /etc/localtime (a link into /usr/share/zoneinfo), set with timedatectl: polkit lets wheel users of
+ * the local active session do it (50-milux-timezone.rules), sudo as a fallback. The zones are tzdb's zone1970.tab,
+ * grouped by their first part (Asia, Europe, ...). */
+#define TZ_MAX 400
+static char tz_cur[64], tz_status[160], tz_zone[TZ_MAX][40];
+static int tz_n, tz_reg, tz_busy;
+static const char *const tz_regs[] = { "Africa", "America", "Antarctica", "Asia", "Atlantic", "Australia", "Europe", "Indian",
+	"Pacific" };
+#define TZ_NREG ((int)(sizeof tz_regs / sizeof tz_regs[0]))
+
+static void read_tz(void)
+{
+	char l[PATH_MAX];
+	ssize_t n = readlink("/etc/localtime", l, sizeof l - 1);
+	tz_cur[0] = 0;
+	if (n > 0) {
+		l[n] = 0;
+		const char *z = strstr(l, "zoneinfo/");
+		snprintf(tz_cur, sizeof tz_cur, "%s", z ? z + 9 : l);
+	}
+	if (!tz_cur[0]) snprintf(tz_cur, sizeof tz_cur, "UTC");
+}
+
+static int tz_cmp(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
+
+static void load_zones(void)
+{
+	if (tz_n) return;
+	FILE *f = fopen("/usr/share/zoneinfo/zone1970.tab", "re");
+	char line[512];
+	if (!f) return;
+	while (tz_n < TZ_MAX && fgets(line, sizeof line, f)) {
+		if (line[0] == '#') continue;
+		char *z = strchr(line, '\t');                  /* country codes, coordinates, zone[, comment] */
+		if (z) z = strchr(z + 1, '\t');
+		if (!z) continue;
+		z++;
+		z[strcspn(z, "\t\n")] = 0;
+		if (z[0] && strlen(z) < sizeof tz_zone[0]) snprintf(tz_zone[tz_n++], sizeof tz_zone[0], "%s", z);
+	}
+	fclose(f);
+	qsort(tz_zone, tz_n, sizeof tz_zone[0], tz_cmp);
+}
+
+/* "America/Argentina/Buenos_Aires" -> "Argentina / Buenos Aires" */
+static void tz_city(const char *z, char *out, size_t n)
+{
+	const char *c = strchr(z, '/');
+	snprintf(out, n, "%s", c ? c + 1 : z);
+	for (char *p = out; *p; p++) if (*p == '_') *p = ' ';
+	char *sl = strchr(out, '/');
+	if (sl && strlen(out) + 3 < n) { memmove(sl + 3, sl + 1, strlen(sl + 1) + 1); sl[0] = ' '; sl[1] = '/'; sl[2] = ' '; }
+}
+
+static void tz_now(char *out, size_t n)
+{
+	time_t t = time(NULL);
+	struct tm tm;
+	setenv("TZ", ":/etc/localtime", 1);            /* musl keeps the first zone it loaded: read it again */
+	tzset();
+	unsetenv("TZ");
+	localtime_r(&t, &tm);
+	strftime(out, n, "%A %e %B %Y, %H:%M %Z", &tm);
+}
+
+static void tz_done(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg;
+	tz_busy = 0;
+	if (status) { char l[160]; last_line(out, l, sizeof l); snprintf(tz_status, sizeof tz_status, "Couldn’t set the time zone: %s", l[0] ? l : "error"); }
+	else {
+		tz_status[0] = 0;
+		/* running programs keep the zone they started with: the home screen's clock is restarted */
+		run_sh(NULL, T_TZ, 0, 0, "command -v superctl >/dev/null && superctl restart milux_home >/dev/null 2>&1", NULL);
+	}
+	read_tz();
+}
+
 /* ================= about ================= */
 static void load_logo(void)
 {
@@ -2015,14 +2102,613 @@ static void geo_lookup(void)
 		"--data-urlencode", q, "-d", "count=1", "-d", "language=en", "-d", "format=json", NULL);
 }
 
+/* ================= airplane mode ================= */
+/* ~/.config/milux/airplane exists while airplane mode is on and holds the radios' states from before (wifi=enabled|
+ * disabled, bt=on|off): off restores exactly those. Wi-Fi through NetworkManager, Bluetooth through bluetoothctl, both
+ * allowed to the local session without root. Turning a radio back on by hand while it is on is fine (as on Android). */
+static int air_on, air_busy;
+
+static void air_read(void)
+{
+	char p[PATH_MAX];
+	milux_cfg_path("airplane", p, sizeof p);
+	air_on = access(p, F_OK) == 0;
+}
+
+static void air_done(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg; (void)status; (void)out;
+	air_busy = 0;
+	air_read();
+	refresh_page(PAGE);
+}
+
+static void air_set(int on)
+{
+	char p[PATH_MAX], d[PATH_MAX];
+	if (air_busy) return;
+	milux_cfg_path("", d, sizeof d);
+	mkdirs(d);
+	milux_cfg_path("airplane", p, sizeof p);
+	air_busy = 1;
+	air_on = on;
+	if (on) run_sh(air_done, T_AIR, 1, J_ERR,
+		"w=$(nmcli -t radio wifi 2>/dev/null); b=off; timeout 5 bluetoothctl show 2>/dev/null | grep -q 'Powered: yes' && b=on; "
+		"printf 'wifi=%s\\nbt=%s\\n' \"${w:-enabled}\" \"$b\" > \"$1\"; nmcli radio wifi off; "
+		"[ $b = on ] && timeout 10 bluetoothctl power off >/dev/null; exit 0", p, NULL);
+	else run_sh(air_done, T_AIR, 0, J_ERR,
+		"w=$(sed -n 's/^wifi=//p' \"$1\" 2>/dev/null); b=$(sed -n 's/^bt=//p' \"$1\" 2>/dev/null); rm -f \"$1\"; "
+		"[ \"$w\" != disabled ] && nmcli radio wifi on; "
+		"[ \"$b\" = on ] && { rfkill unblock bluetooth 2>/dev/null; timeout 10 bluetoothctl power on >/dev/null; }; exit 0", p, NULL);
+}
+
+/* ================= remote access ================= */
+/* SSH server: sshd.service, switched (and enabled / disabled for the next boots) by the oneshot units milux-ssh-on /
+ * milux-ssh-off, which polkit lets wheel users of the local active session start (50-milux-settings.rules); no sudo.
+ * Stay reachable: ~/.config/milux/reachable + the kernel wakelock milux_reachable (sxmo_wakelock.sh, Sxmo's doas rule),
+ * taken again at login by sxmo_hook_start.sh: the tablet never suspends, so Wi-Fi stays up with the screen off (power
+ * saving on the BCM4354 is off anyway: device-xiaomi-mocha's NetworkManager config). */
+static struct { int active, enabled, busy, reach, lock, wd, usb; char v4[64], v6[80], usb4[64], status[200]; } ra = { .active = -1, .enabled = -1, .wd = -1 };
+
+static void ra_cb(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg; (void)status;
+	ra.v4[0] = ra.v6[0] = ra.usb4[0] = 0;
+	int v6tmp = 1;
+	for (char *l = strtok(out, "\n"); l; l = strtok(NULL, "\n")) {
+		if (!strncmp(l, "ssh ", 4)) ra.active = !strcmp(l + 4, "active");
+		else if (!strncmp(l, "en ", 3)) ra.enabled = !strcmp(l + 3, "enabled");
+		else if (!strncmp(l, "wd ", 3)) ra.wd = !strcmp(l + 3, "active") ? 1 : !strcmp(l + 3, "inactive") || !strcmp(l + 3, "failed") ? 0 : -1;
+		else if (!strncmp(l, "usb ", 4)) ra.usb = atoi(l + 4) == 1;
+		else {
+			char ifn[32], fam[16], addr[80];                 /* ip -o addr: "3: wlan0    inet 10.0.0.2/24 brd ... scope global ..." */
+			if (sscanf(l, "%*s %31s %15s %79s", ifn, fam, addr) != 3) continue;
+			char *sl = strchr(addr, '/');
+			if (sl) *sl = 0;
+			int wl = !strncmp(ifn, "wl", 2) || (wifi.dev[0] && !strcmp(ifn, wifi.dev));
+			if (wl && !strcmp(fam, "inet") && !ra.v4[0]) snprintf(ra.v4, sizeof ra.v4, "%s", addr);
+			else if (wl && !strcmp(fam, "inet6") && strstr(l, "scope global")) {
+				int tmp = strstr(l, "temporary") != NULL;          /* the stable address, not a privacy one */
+				if (!ra.v6[0] || (v6tmp && !tmp)) { snprintf(ra.v6, sizeof ra.v6, "%s", addr); v6tmp = tmp; }
+			} else if (!strcmp(ifn, "usb0") && !strcmp(fam, "inet") && !ra.usb4[0]) snprintf(ra.usb4, sizeof ra.usb4, "%s", addr);
+		}
+	}
+}
+
+static void ra_read_reach(void)
+{
+	char p[PATH_MAX], wl[2048];
+	milux_cfg_path("reachable", p, sizeof p);
+	ra.reach = access(p, F_OK) == 0;
+	read_small("/sys/power/wake_lock", wl, sizeof wl);
+	ra.lock = strstr(wl, "milux_reachable") != NULL;
+}
+
+static void ra_refresh(void)
+{
+	ra_read_reach();
+	if (!job_running(T_RA))
+		run_sh(ra_cb, T_RA, 0, 0, "echo \"ssh $(systemctl is-active sshd.service 2>/dev/null)\"; "
+			"echo \"en $(systemctl is-enabled sshd.service 2>/dev/null)\"; "
+			"echo \"wd $(systemctl is-active mocha-wifi-watchdog.service 2>/dev/null)\"; "
+			"echo \"usb $(cat /sys/class/net/usb0/carrier 2>/dev/null)\"; ip -o addr show 2>/dev/null", NULL);
+}
+
+static void ssh_done(int tag, int arg, int status, char *out)
+{
+	(void)tag;
+	ra.busy = 0;
+	if (status) {
+		char l[160];
+		last_line(out, l, sizeof l);
+		snprintf(ra.status, sizeof ra.status, "Couldn’t turn SSH %s: %s", arg ? "on" : "off", l[0] ? l : "error");
+	} else ra.status[0] = 0;
+	ra_refresh();
+}
+
+static void ssh_set(int on)
+{
+	if (ra.busy) return;
+	ra.busy = 1;
+	snprintf(ra.status, sizeof ra.status, "%s", on ? "Starting the SSH server…" : "Stopping the SSH server…");
+	run(ssh_done, T_SSHSET, on, J_ERR, "systemctl", "start", on ? "milux-ssh-on.service" : "milux-ssh-off.service", NULL);
+}
+
+static void reach_done(int tag, int arg, int status, char *out) { (void)tag; (void)arg; (void)status; (void)out; ra_read_reach(); dirty = 1; }
+
+static void reach_set(int on)
+{
+	char p[PATH_MAX], d[PATH_MAX];
+	milux_cfg_path("", d, sizeof d);
+	mkdirs(d);
+	milux_cfg_path("reachable", p, sizeof p);
+	if (on) { int fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0644); if (fd >= 0) close(fd); }
+	else unlink(p);
+	ra.reach = on;
+	run(reach_done, T_REACH, on, J_ERR, "sxmo_wakelock.sh", on ? "lock" : "unlock", "milux_reachable", on ? "infinite" : NULL, NULL);
+}
+
+/* ================= default apps ================= */
+/* The .desktop files in ~/.local/share/applications and /usr/share/applications; a category's candidates are the apps
+ * whose MimeType has its key type. The current default: xdg-mime query; setting one: xdg-mime default (writes
+ * ~/.config/mimeapps.list) for every type of the category the app lists (all video/... for a video player). */
+typedef struct { char id[96], name[96]; char *mime; int hide; } dapp;   /* hide: NoDisplay, only for the name */
+static dapp *da;
+static int nda, da_sel, da_busy;
+static const struct { const char *label, *key, *types; } dacat[] = {
+	{ "Web browser", "x-scheme-handler/https", "x-scheme-handler/http x-scheme-handler/https text/html application/xhtml+xml" },
+	{ "Video player", "video/mp4", "video/" },
+	{ "Image viewer", "image/jpeg", "image/" },
+	{ "Music player", "audio/mpeg", "audio/" },
+	{ "Text editor", "text/plain", "text/plain" } };
+#define NDACAT ((int)(sizeof dacat / sizeof dacat[0]))
+static char da_cur[NDACAT][96], da_status[200];
+
+static int mime_has(const char *list, const char *t)       /* ';'-separated list contains t */
+{
+	size_t n = strlen(t);
+	for (const char *p = list; p && *p; ) {
+		const char *e = strchr(p, ';');
+		size_t l = e ? (size_t)(e - p) : strlen(p);
+		if (l == n && !strncmp(p, t, n)) return 1;
+		p = e ? e + 1 : NULL;
+	}
+	return 0;
+}
+
+static int da_cmp(const void *a, const void *b) { return strcasecmp(((const dapp *)a)->name, ((const dapp *)b)->name); }
+
+static void da_free(void)
+{
+	for (int i = 0; i < nda; i++) free(da[i].mime);
+	free(da); da = NULL; nda = 0;
+}
+
+static void da_scan(void)
+{
+	char dirs[2][PATH_MAX];
+	const char *xd = getenv("XDG_DATA_HOME");
+	if (xd && *xd) snprintf(dirs[0], sizeof dirs[0], "%s/applications", xd);
+	else snprintf(dirs[0], sizeof dirs[0], "%s/.local/share/applications", homedir);
+	snprintf(dirs[1], sizeof dirs[1], "/usr/share/applications");
+	da_free();
+	int cap = 0;
+	for (int k = 0; k < 2; k++) {
+		DIR *d = opendir(dirs[k]);
+		if (!d) continue;
+		struct dirent *e;
+		while ((e = readdir(d))) {
+			size_t l = strlen(e->d_name);
+			if (l < 9 || l >= sizeof da[0].id || strcmp(e->d_name + l - 8, ".desktop")) continue;
+			int dup = 0;                                       /* the user's copy wins */
+			for (int i = 0; i < nda; i++) if (!strcmp(da[i].id, e->d_name)) dup = 1;
+			if (dup) continue;
+			char p[PATH_MAX + 128], line[8192], name[96] = "";
+			snprintf(p, sizeof p, "%s/%s", dirs[k], e->d_name);
+			FILE *f = fopen(p, "re");
+			if (!f) continue;
+			char *mime = NULL;
+			int in = 0, hide = 0, app = 0;
+			while (fgets(line, sizeof line, f)) {
+				line[strcspn(line, "\r\n")] = 0;
+				if (line[0] == '[') { in = !strcmp(line, "[Desktop Entry]"); continue; }
+				if (!in) continue;
+				if (!strncmp(line, "Name=", 5) && !name[0]) snprintf(name, sizeof name, "%s", line + 5);
+				else if (!strncmp(line, "MimeType=", 9) && !mime) mime = strdup(line + 9);
+				else if (!strcmp(line, "NoDisplay=true") || !strcmp(line, "Hidden=true")) hide = 1;
+				else if (!strcmp(line, "Type=Application")) app = 1;
+			}
+			fclose(f);
+			if (!mime || !app || !name[0]) { free(mime); continue; }
+			if (nda == cap) {
+				dapp *n = realloc(da, (cap = cap ? cap * 2 : 32) * sizeof *da);
+				if (!n) { free(mime); break; }
+				da = n;
+			}
+			snprintf(da[nda].id, sizeof da[0].id, "%s", e->d_name);
+			snprintf(da[nda].name, sizeof da[0].name, "%s", name);
+			da[nda].hide = hide;
+			da[nda++].mime = mime;
+		}
+		closedir(d);
+	}
+	if (nda) qsort(da, nda, sizeof *da, da_cmp);
+}
+
+static int da_handles(const dapp *a, int c)
+{
+	if (a->hide) return 0;
+	if (mime_has(a->mime, dacat[c].key)) return 1;
+	if (c == 0) return mime_has(a->mime, "text/html");      /* a browser that does not list https */
+	return 0;
+}
+
+static const char *da_name(const char *id)
+{
+	for (int i = 0; i < nda; i++) if (!strcmp(da[i].id, id)) return da[i].name;
+	return id[0] ? id : "None";
+}
+
+static void daq_cb(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg; (void)status;
+	int c = 0;
+	for (char *p = out; c < NDACAT && p; c++) {
+		char *e = strchr(p, '\n');
+		if (e) *e = 0;
+		snprintf(da_cur[c], sizeof da_cur[0], "%s", p);
+		trim(da_cur[c]);
+		p = e ? e + 1 : NULL;
+	}
+}
+
+static void da_refresh(void)
+{
+	if (!nda) da_scan();
+	if (job_running(T_DAQ)) return;
+	run_sh(daq_cb, T_DAQ, 0, 0, "for t; do printf '%s\\n' \"$(xdg-mime query default \"$t\" 2>/dev/null)\"; done",
+		dacat[0].key, dacat[1].key, dacat[2].key, dacat[3].key, dacat[4].key, NULL);
+}
+
+static void daset_done(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg;
+	da_busy = 0;
+	if (status) { char l[160]; last_line(out, l, sizeof l); snprintf(da_status, sizeof da_status, "Couldn’t set it: %s", l[0] ? l : "error"); }
+	else da_status[0] = 0;
+	da_refresh();
+}
+
+static void da_set(int c, const dapp *a)
+{
+	char types[8192];
+	size_t n = snprintf(types, sizeof types, "%s", dacat[c].key);
+	int prefix = dacat[c].types[strlen(dacat[c].types) - 1] == '/';
+	for (const char *p = a->mime; *p && n < sizeof types - 200; ) {
+		const char *e = strchr(p, ';');
+		size_t l = e ? (size_t)(e - p) : strlen(p);
+		char t[160];
+		snprintf(t, sizeof t, "%.*s", (int)(l < sizeof t - 1 ? l : sizeof t - 1), p);
+		int want = 0;
+		if (t[0] && strcmp(t, dacat[c].key)) {
+			if (prefix) want = !strncmp(t, dacat[c].types, strlen(dacat[c].types));
+			else { char pad[200]; snprintf(pad, sizeof pad, " %s ", t); char all[300]; snprintf(all, sizeof all, " %s ", dacat[c].types); want = strstr(all, pad) != NULL; }
+		}
+		if (want) n += snprintf(types + n, sizeof types - n, " %s", t);
+		if (!e) break;
+		p = e + 1;
+	}
+	da_busy = 1;
+	snprintf(da_cur[c], sizeof da_cur[0], "%s", a->id);
+	run_sh(daset_done, T_DASET, c, J_ERR, "xdg-mime default \"$1\" $2", a->id, types, NULL);
+}
+
+/* ================= notifications (dunst) ================= */
+static struct { int paused, waiting, history; } nt = { -1, -1, -1 };
+
+static void nt_cb(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg; (void)status;
+	char *l1 = strtok(out, "\n"), *l2 = l1 ? strtok(NULL, "\n") : NULL, *l3 = l2 ? strtok(NULL, "\n") : NULL;
+	nt.paused = l1 && !strcmp(l1, "true") ? 1 : l1 && !strcmp(l1, "false") ? 0 : -1;
+	nt.waiting = l2 ? atoi(l2) : -1;
+	nt.history = l3 ? atoi(l3) : -1;
+}
+
+static void nt_refresh(void)
+{
+	if (!job_running(T_DND))
+		run_sh(nt_cb, T_DND, 0, 0, "dunstctl is-paused 2>/dev/null && dunstctl count waiting 2>/dev/null && dunstctl count history 2>/dev/null", NULL);
+}
+
+static void ntset_done(int tag, int arg, int status, char *out) { (void)tag; (void)arg; (void)status; (void)out; nt_refresh(); }
+
+/* ================= storage ================= */
+/* The root file system (statvfs) and, in the background (du, idle priority), what the big folders take. Clearing caches
+ * removes only regenerated data: Smedio's thumbnails, yt-dlp's cache and the freedesktop thumbnail cache. */
+enum { SK_VID, SK_PIC, SK_MUS, SK_DL, SK_DOC, SK_CACHE, SK_HOME, SK_APK, SK_CLEAR, SK_N };
+static struct { unsigned long long tot, used, fr; long long kb[SK_N]; int have, confirm; char status[200]; } stg;
+#define CLEAR_DIRS "smedio/thumbs yt-dlp thumbnails"
+
+static void du_cb(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg; (void)status;
+	static const char *const key[SK_N] = { "Videos", "Pictures", "Music", "Downloads", "Documents", "cache", "home", "apk", "clear" };
+	for (char *l = strtok(out, "\n"); l; l = strtok(NULL, "\n")) {
+		char k[32];
+		long long v;
+		if (sscanf(l, "%31s %lld", k, &v) != 2) continue;
+		for (int i = 0; i < SK_N; i++) if (!strcmp(k, key[i])) stg.kb[i] = v;
+	}
+	stg.have = 1;
+}
+
+static void st_refresh(void)
+{
+	struct statvfs v;
+	if (!statvfs("/", &v)) {
+		stg.tot = (unsigned long long)v.f_blocks * v.f_frsize;
+		stg.fr = (unsigned long long)v.f_bavail * v.f_frsize;
+		stg.used = (unsigned long long)(v.f_blocks - v.f_bfree) * v.f_frsize;
+	}
+	if (job_running(T_DU)) return;
+	run_sh(du_cb, T_DU, 0, 0,
+		"k() { du -sk \"$1\" 2>/dev/null | tail -1 | cut -f1; }; c=${XDG_CACHE_HOME:-$HOME/.cache}; cd \"$HOME\" || exit 1; "
+		"for d in Videos Pictures Music Downloads Documents; do echo \"$d $(k $d)\"; done; echo \"cache $(k \"$c\")\"; "
+		"echo \"home $(k .)\"; echo \"apk $(k /var/cache/apk)\"; "
+		"t=0; for d in " CLEAR_DIRS "; do n=$(k \"$c/$d\"); t=$((t + ${n:-0})); done; echo \"clear $t\"", NULL);
+}
+
+static void clear_done(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg; (void)out;
+	char b[32];
+	human_bytes((unsigned long long)stg.kb[SK_CLEAR] * 1024, b, sizeof b);
+	if (status) snprintf(stg.status, sizeof stg.status, "Some caches could not be removed.");
+	else snprintf(stg.status, sizeof stg.status, "Caches cleared (%s).", b);
+	st_refresh();
+}
+
+/* ================= language & keyboard ================= */
+/* The on-screen keyboard is wvkbd, started only by milux-kbd with ~/.config/milux/keyboard.args (milux-theme writes it:
+ * colours, sizes, layers) followed by ~/.config/milux/keyboard.user: this page writes the latter (wvkbd takes the last
+ * value of an option, so it overrides height and layers) and restarts the keyboard. */
+static const char *const kb_lay[] = { "cyrillic", "greek", "arabic", "hebrew", "persian", "georgian" };
+static const char *const kb_layname[] = { "Cyrillic", "Greek", "Arabic", "Hebrew", "Persian", "Georgian" };
+#define KB_NLAY ((int)(sizeof kb_lay / sizeof kb_lay[0]))
+static const int kb_hgt[3][2] = { { 250, 200 }, { 300, 240 }, { 360, 290 } };    /* portrait, landscape px: small, default, large */
+static struct { int height, extra; char lang[64]; } kb = { 1, 0, "" };
+
+static void kb_read(void)
+{
+	char p[PATH_MAX], b[1024];
+	milux_cfg_path("keyboard.user", p, sizeof p);
+	kb.height = 1; kb.extra = 0;
+	if (read_small(p, b, sizeof b) > 0) {
+		char *h = strstr(b, "-H ");
+		if (h) { int v = atoi(h + 3); kb.height = v < 275 ? 0 : v > 330 ? 2 : 1; }
+		char *l = strstr(b, "-l ");
+		if (l) for (int i = 0; i < KB_NLAY; i++) {
+			char *e = l + 3 + strcspn(l + 3, " \n"), *q = strstr(l + 3, kb_lay[i]);
+			if (q && q < e) kb.extra |= 1 << i;
+		}
+	}
+	const char *lg = getenv("LANG");
+	kb.lang[0] = 0;
+	if (lg && *lg) snprintf(kb.lang, sizeof kb.lang, "%s", lg);
+	else {
+		FILE *f = fopen("/etc/locale.conf", "re");
+		char line[128];
+		while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "LANG=", 5)) { snprintf(kb.lang, sizeof kb.lang, "%s", line + 5); trim(kb.lang); }
+		if (f) fclose(f);
+	}
+	if (!kb.lang[0]) snprintf(kb.lang, sizeof kb.lang, "C.UTF-8");
+}
+
+static void kb_write(void)
+{
+	char p[PATH_MAX], d[PATH_MAX], lp[160] = "full,special,emoji", ll[200] = "landscape,landscapespecial,emoji";
+	milux_cfg_path("", d, sizeof d);
+	mkdirs(d);
+	milux_cfg_path("keyboard.user", p, sizeof p);
+	for (int i = 0; i < KB_NLAY; i++)
+		if (kb.extra & 1 << i) {
+			size_t a = strlen(lp), b = strlen(ll);
+			snprintf(lp + a, sizeof lp - a, ",%s", kb_lay[i]);
+			snprintf(ll + b, sizeof ll - b, ",%s", kb_lay[i]);
+		}
+	if (kb.height == 1 && !kb.extra) unlink(p);
+	else {
+		FILE *f = fopen(p, "we");
+		if (f) {
+			fprintf(f, "-H %d -L %d -l %s --landscape-layers %s\n", kb_hgt[kb.height][0], kb_hgt[kb.height][1], lp, ll);
+			fclose(f);
+		}
+	}
+	/* a running keyboard is restarted with the new arguments (milux-kbd keeps it to one instance) */
+	run_sh(NULL, T_KBD, 0, 0, "pgrep -x wvkbd-mobintl >/dev/null || exit 0; for k in \"$HOME/.local/bin/milux-kbd\" "
+		"/usr/libexec/milux-shell/milux-kbd; do [ -x \"$k\" ] && exec \"$k\" restart; done", NULL);
+}
+
+/* a readable name for the usual locales; the raw one otherwise */
+static void lang_name(const char *l, char *out, size_t n)
+{
+	static const struct { const char *c, *n; } m[] = { { "en_US", "English (United States)" }, { "en_GB", "English (United Kingdom)" },
+		{ "en_IN", "English (India)" }, { "de_DE", "Deutsch" }, { "fr_FR", "Français" }, { "es_ES", "Español" }, { "C", "English (C)" } };
+	for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) {
+		size_t k = strlen(m[i].c);
+		if (!strncmp(l, m[i].c, k) && (l[k] == 0 || l[k] == '.' || l[k] == '@')) { snprintf(out, n, "%s", m[i].n); return; }
+	}
+	snprintf(out, n, "%s", l);
+}
+
+/* ================= software update ================= */
+/* apk needs root: the units milux-update-check / milux-update-apply (started through polkit, 50-milux-settings.rules)
+ * run /usr/libexec/milux-update, which writes its progress to /run/milux-update/: state (checking, available, uptodate,
+ * installing, done, failed), count, list (one "pkg (old -> new)" per line), checked (epoch s) and log. */
+#define UPD_DIR "/run/milux-update"
+static struct { char state[32], last[200], status[200], list[40][120]; int count, nlist; long checked; long long poll_until; time_t started; } up;
+
+static void up_read(void)
+{
+	char b[256];
+	struct stat sb;
+	/* just started: the unit has not written its state yet, the old one is stale */
+	if (now_ms() < up.poll_until && (stat(UPD_DIR "/state", &sb) || sb.st_mtime < up.started)) return;
+	read_line(UPD_DIR "/state", up.state, sizeof up.state);
+	read_line(UPD_DIR "/count", b, sizeof b);
+	up.count = b[0] ? atoi(b) : -1;
+	read_line(UPD_DIR "/checked", b, sizeof b);
+	up.checked = atol(b);
+	up.nlist = 0;
+	FILE *f = fopen(UPD_DIR "/list", "re");
+	char line[256];
+	while (f && up.nlist < 40 && fgets(line, sizeof line, f)) {
+		line[strcspn(line, "\n")] = 0;
+		if (line[0]) snprintf(up.list[up.nlist++], sizeof up.list[0], "%s", line);
+	}
+	if (f) fclose(f);
+	up.last[0] = 0;
+	if ((f = fopen(UPD_DIR "/log", "re"))) {                 /* the last line: progress while installing, the error after */
+		while (fgets(line, sizeof line, f)) { line[strcspn(line, "\n")] = 0; if (line[0]) snprintf(up.last, sizeof up.last, "%s", line); }
+		fclose(f);
+	}
+}
+
+static int up_running(void) { return !strcmp(up.state, "checking") || !strcmp(up.state, "installing") || now_ms() < up.poll_until; }
+
+static void upd_done(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg;
+	if (status) {
+		char l[160];
+		last_line(out, l, sizeof l);
+		snprintf(up.status, sizeof up.status, "Couldn’t start it: %s", l[0] ? l : "error");
+		up.poll_until = 0;
+	}
+	up_read();
+}
+
+static void up_start(int apply)
+{
+	if (up_running()) return;
+	up.status[0] = 0;
+	snprintf(up.state, sizeof up.state, "%s", apply ? "installing" : "checking");
+	up.poll_until = now_ms() + 5000;
+	up.started = time(NULL);                         /* the unit writes its state within a moment */
+	run(upd_done, T_UPD, apply, J_ERR, "systemctl", "start", "--no-block", apply ? "milux-update-apply.service" : "milux-update-check.service", NULL);
+}
+
+/* ================= developer options ================= */
+/* Hidden until About > Version is tapped 7 times (as on Android), then kept on in ~/.config/milux/devopts. */
+static int devopts, ver_taps, ndevlog, devlog_busy;
+static long long ver_t;
+static char about_note[160], devlog[40][200];
+
+static void devopts_read(void)
+{
+	char p[PATH_MAX], b[16];
+	milux_cfg_path("devopts", p, sizeof p);
+	read_line(p, b, sizeof b);
+	devopts = !strcmp(b, "on");
+}
+
+static void devopts_set(int on)
+{
+	char p[PATH_MAX], d[PATH_MAX];
+	milux_cfg_path("", d, sizeof d);
+	mkdirs(d);
+	milux_cfg_path("devopts", p, sizeof p);
+	if (on) { FILE *f = fopen(p, "we"); if (f) { fputs("on\n", f); fclose(f); } }
+	else unlink(p);
+	devopts = on;
+}
+
+static int devmode_on(void)
+{
+	char p[PATH_MAX];
+	milux_cfg_path("devmode", p, sizeof p);
+	return access(p, F_OK) == 0;
+}
+
+static void devmode_done(int tag, int arg, int status, char *out) { (void)tag; (void)arg; (void)status; (void)out; read_display(); dirty = 1; }
+
+static void devlog_cb(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg;
+	devlog_busy = 0;
+	ndevlog = 0;
+	for (char *l = strtok(out, "\n"); l && ndevlog < 40; l = strtok(NULL, "\n")) {
+		/* "Dec 24 05:48:29 host unit[pid]: message" -> "05:48:29 unit[pid]: message" */
+		char mon[8], tm_[16], host[64];
+		int day, off = 0;
+		if (sscanf(l, "%7s %d %15s %63s %n", mon, &day, tm_, host, &off) == 4 && off > 0 && strchr(tm_, ':'))
+			snprintf(devlog[ndevlog++], sizeof devlog[0], "%s %s", tm_, l + off);
+		else snprintf(devlog[ndevlog++], sizeof devlog[0], "%s", l);
+	}
+	if (!ndevlog) snprintf(devlog[ndevlog++], sizeof devlog[0], "%s", status ? "Couldn’t read the system log." : "No warnings in this boot.");
+}
+
+/* ================= privacy: camera and microphone in use ================= */
+/* Not switches: apps run with the user's rights. This shows who has a camera device (/dev/video*, /dev/media*) open
+ * right now (the user's own processes, from /proc) and which apps record from a microphone (PulseAudio source outputs
+ * that are not a monitor of an output). */
+static char cam_use[160], mic_use[160];
+static int mic_known;
+
+static void cam_scan(void)
+{
+	cam_use[0] = 0;
+	DIR *d = opendir("/proc");
+	if (!d) return;
+	struct dirent *e;
+	while ((e = readdir(d))) {
+		if (!isdigit((unsigned char)e->d_name[0])) continue;
+		char fdd[64];
+		snprintf(fdd, sizeof fdd, "/proc/%s/fd", e->d_name);
+		DIR *fd = opendir(fdd);
+		if (!fd) continue;
+		struct dirent *x;
+		int hit = 0;
+		while (!hit && (x = readdir(fd))) {
+			char lp[128], t[64];
+			snprintf(lp, sizeof lp, "%s/%s", fdd, x->d_name);
+			ssize_t n = readlink(lp, t, sizeof t - 1);
+			if (n <= 0) continue;
+			t[n] = 0;
+			hit = !strncmp(t, "/dev/video", 10) || !strncmp(t, "/dev/media", 10);
+		}
+		closedir(fd);
+		if (!hit) continue;
+		char cp[64], comm[32];
+		snprintf(cp, sizeof cp, "/proc/%s/comm", e->d_name);
+		read_line(cp, comm, sizeof comm);
+		if (comm[0] && !strstr(cam_use, comm) && strlen(cam_use) + strlen(comm) + 3 < sizeof cam_use)
+			snprintf(cam_use + strlen(cam_use), sizeof cam_use - strlen(cam_use), "%s%s", cam_use[0] ? ", " : "", comm);
+	}
+	closedir(d);
+}
+
+static void mic_cb(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg;
+	char mon[32][8];
+	int nmon = 0, src = -1;
+	mic_use[0] = 0;
+	mic_known = status == 0;
+	for (char *l = strtok(out, "\n"); l; l = strtok(NULL, "\n")) {
+		if (!strncmp(l, "mon ", 4) && nmon < 32) snprintf(mon[nmon++], sizeof mon[0], "%s", l + 4);
+		else if (!strncmp(l, "src ", 4)) {
+			src = 1;
+			for (int i = 0; i < nmon; i++) if (!strcmp(mon[i], l + 4)) src = 0;
+		} else if (!strncmp(l, "app ", 4) && src == 1) {
+			const char *a = l + 4;
+			if (!strstr(mic_use, a) && strlen(mic_use) + strlen(a) + 3 < sizeof mic_use)
+				snprintf(mic_use + strlen(mic_use), sizeof mic_use - strlen(mic_use), "%s%s", mic_use[0] ? ", " : "", a);
+			src = -1;
+		}
+	}
+}
+
+static void priv_use_refresh(void)
+{
+	cam_scan();
+	if (!job_running(T_MIC))
+		run_sh(mic_cb, T_MIC, 0, 0, "command -v pactl >/dev/null || exit 1; pactl list sources short 2>/dev/null | "
+			"awk '$2 ~ /\\.monitor$/ {print \"mon \" $1}'; pactl list source-outputs 2>/dev/null | "
+			"sed -n 's/^[[:space:]]*Source: /src /p; s/^[[:space:]]*application.name = \"\\(.*\\)\"$/app \\1/p'", NULL);
+}
+
 /* ================= rows (page model) ================= */
 enum { R_SECTION, R_NAV, R_TOGGLE, R_SLIDER, R_INFO, R_BUTTON, R_RADIO, R_NOTE, R_THUMBS, R_LOGO, R_FIELD, R_KEYPAD };
 enum { A_NONE, A_PAGE, A_WALL, A_BL, A_ROT, A_NOIDLE, A_NOSUSP, A_WRADIO, A_WSCAN, A_WNET, A_WCONNECT, A_WDISC, A_WFORGET, A_PWSHOW,
 	A_PWCONNECT, A_FIELD, A_BTPOWER, A_BTSCAN, A_BTDEV, A_BTCONNECT, A_BTDISC, A_BTREMOVE, A_BTPAIR, A_VOL, A_MUTE, A_MIC, A_MICMUTE, A_PROF,
-	A_PINCHANGE, A_PINSETUP, A_LOCK, A_PINKEY, A_THEME, A_LOC, A_GEOFIND, A_WXCLEAR, A_AUTOBL, A_WZNEXT, A_WZDONE };
+	A_PINCHANGE, A_PINSETUP, A_LOCK, A_PINKEY, A_THEME, A_LOC, A_GEOFIND, A_WXCLEAR, A_AUTOBL, A_WZNEXT, A_WZDONE, A_TZREG, A_TZ,
+	A_AIR, A_SSH, A_REACH, A_DACAT, A_DAPP, A_DND, A_NTCLEAR, A_STCLEAR, A_STYES, A_STNO, A_KBH, A_KBLAY, A_UPCHECK, A_UPAPPLY,
+	A_VERTAP, A_DEVOPTS, A_DEVMODE, A_DEVLOG };
 typedef struct {
 	int type, act, arg, icon, on, val, dis, style, sig, lock;
-	char t[128], s[200], v[200];
+	char t[128], s[480], v[200];
 	int y, h, card, gfirst, glast, twoline;
 } row;
 #define MAXROWS 200
@@ -2086,7 +2772,8 @@ static int is_card(int type) { return type == R_NAV || type == R_TOGGLE || type 
 static int tappable(const row *r)
 {
 	if (r->dis) return 0;
-	return r->type == R_NAV || r->type == R_TOGGLE || r->type == R_BUTTON || r->type == R_RADIO || r->type == R_FIELD;
+	return r->type == R_NAV || r->type == R_TOGGLE || r->type == R_BUTTON || r->type == R_RADIO || r->type == R_FIELD ||
+		(r->type == R_INFO && r->act);                     /* About > Version counts taps */
 }
 
 /* ---- per-page builders ---- */
@@ -2104,11 +2791,7 @@ static void build_main(void)
 		if (p) *p = 0;
 		if (strncmp(wp_current, "/usr/share/milux/", 17) == 0 && wn[0]) wn[0] = toupper((unsigned char)wn[0]);
 	}
-	add_nav(A_PAGE, PG_WALL, IC_WALL, "Wallpaper", wn, NULL);
-	if (bl_cur >= 0 && bl_max > 0) snprintf(s, sizeof s, "Brightness %d %%", (bl_cur * 100 + bl_max / 2) / bl_max);
-	else snprintf(s, sizeof s, "Brightness, rotation, screen");
-	add_nav(A_PAGE, PG_DISPLAY, IC_DISPLAY, "Display", s, NULL);
-	add_section(NULL);
+	add_section("Connections");
 	{
 		int con = wifi.conn[0] && strcmp(wifi.conn, "--") && wifi.ip[0];
 		add_nav(A_PAGE, PG_WIFI, IC_WIFI, "Wi‑Fi", wifi.radio == 0 ? "Off" : con ? wifi.conn : wifi.radio < 0 ? "" : "Not connected", NULL);
@@ -2123,11 +2806,21 @@ static void build_main(void)
 		else snprintf(s, sizeof s, "On");
 		add_nav(A_PAGE, PG_BT, IC_BT, "Bluetooth", s, NULL);
 	}
-	add_section(NULL);
+	add_toggle(A_AIR, "Airplane mode", air_on ? "Wi‑Fi and Bluetooth off" : "Turns Wi‑Fi and Bluetooth off", air_on, air_busy)->icon = IC_AIR;
+	add_nav(A_PAGE, PG_REMOTE, IC_REMOTE, "Remote access", ra.active < 0 ? "SSH" : ra.active ? (ra.reach ? "SSH on · stays reachable" : "SSH on") : "SSH off", NULL);
+	add_section("Display & sound");
+	if (bl_cur >= 0 && bl_max > 0) snprintf(s, sizeof s, "Brightness %d %%", (bl_cur * 100 + bl_max / 2) / bl_max);
+	else snprintf(s, sizeof s, "Brightness, rotation, screen");
+	add_nav(A_PAGE, PG_DISPLAY, IC_DISPLAY, "Display", s, NULL);
+	add_nav(A_PAGE, PG_WALL, IC_WALL, "Wallpaper", wn, NULL);
 	if (snd.mute > 0) snprintf(s, sizeof s, "Muted");
 	else if (snd.vol >= 0) snprintf(s, sizeof s, "Volume %d %%", snd.vol);
 	else s[0] = 0;
 	add_nav(A_PAGE, PG_SOUND, IC_SOUND, "Sound", s, NULL);
+	add_section("Apps & notifications");
+	add_nav(A_PAGE, PG_DEFAPPS, IC_APPS, "Default apps", "Browser, video, pictures, music, text", NULL);
+	add_nav(A_PAGE, PG_NOTIF, IC_NOTIF, "Notifications", nt.paused > 0 ? "Do not disturb on" : "", NULL);
+	add_section(NULL);
 	{
 		char st[32];
 		long long cap = bat_ll("capacity", -1);
@@ -2136,10 +2829,39 @@ static void build_main(void)
 		else snprintf(s, sizeof s, "No battery found");
 		add_nav(A_PAGE, PG_POWER, IC_BATT, "Battery & power", s, NULL);
 	}
-	add_section(NULL);
-	add_nav(A_PAGE, PG_PRIV, IC_PRIV, "Privacy & location", loc.on ? "Wi‑Fi location on" : "Location off", NULL);
-	add_nav(A_PAGE, PG_PIN, IC_LOCK, "PIN & encryption",
+	add_section("Security & privacy");
+	add_nav(A_PAGE, PG_PIN, IC_LOCK, "Security & lock screen",
 		pn.known == 1 ? (pn.encrypted ? (pn.lock_on ? "Files encrypted · lock on" : "Files encrypted") : (pn.lock_on ? "Lock on · files not encrypted" : "Not set up")) : "", NULL);
+	add_nav(A_PAGE, PG_PRIV, IC_PRIV, "Privacy & location", loc.on ? "Wi‑Fi location on" : "Location off", NULL);
+	add_section(NULL);
+	{
+		struct statvfs v;
+		s[0] = 0;
+		if (!statvfs("/", &v)) {
+			char a[32], b[32];
+			human_bytes((unsigned long long)v.f_bavail * v.f_frsize, a, sizeof a);
+			human_bytes((unsigned long long)v.f_blocks * v.f_frsize, b, sizeof b);
+			snprintf(s, sizeof s, "%s free of %s", a, b);
+		}
+		add_nav(A_PAGE, PG_STORAGE, IC_STORAGE, "Storage", s, NULL);
+	}
+	add_section("System");
+	{
+		char now[32], tm_s[96];
+		time_t t = time(NULL);
+		struct tm tm;
+		setenv("TZ", ":/etc/localtime", 1);
+		tzset();
+		unsetenv("TZ");
+		localtime_r(&t, &tm);
+		strftime(now, sizeof now, "%H:%M", &tm);
+		if (!tz_cur[0]) read_tz();
+		snprintf(tm_s, sizeof tm_s, "%s · %s", now, tz_cur);
+		add_nav(A_PAGE, PG_TIME, IC_TIME, "Date & time", tm_s, NULL);
+	}
+	add_nav(A_PAGE, PG_LANG, IC_LANG, "Language & keyboard", "On-screen keyboard", NULL);
+	add_nav(A_PAGE, PG_UPDATE, IC_UPDATE, "Software update", !strcmp(up.state, "available") && up.count > 0 ? "Updates available" : "", NULL);
+	if (devopts) add_nav(A_PAGE, PG_DEV, IC_DEV, "Developer options", "", NULL);
 	{
 		char os[96] = "MiLux";
 		FILE *f = fopen("/usr/lib/os-release", "re");
@@ -2251,6 +2973,10 @@ static void build_priv(void)
 	if (loc.have) add_button(A_WXCLEAR, 0, "Remove the city", 0, 0);
 	add_note(loc.status[0] ? loc.status : "Type a city for the weather on the home screen. The name is looked up once with "
 		"Open-Meteo (open-meteo.com), which also provides the forecast; no Wi‑Fi data is sent for this.");
+	add_section("Camera & microphone");
+	add_info("Camera", cam_use[0] ? cam_use : "Not in use");
+	add_info("Microphone", !mic_known ? "Unknown" : mic_use[0] ? mic_use : "Not in use");
+	add_note("Shows what uses them right now. Apps run with your rights: there are no per-app switches.");
 	(void)s;
 }
 
@@ -2289,7 +3015,6 @@ static void build_display(void)
 	add_section("Screen");
 	add_toggle(A_ROT, "Auto-rotate", rot_on < 0 ? "Checking…" : "Follow the accelerometer (Sxmo autorotate)", rot_on > 0, rot_on < 0);
 	add_toggle(A_NOIDLE, "Keep screen on", "Never dim, lock or turn off the screen when idle", noidle, 0);
-	add_toggle(A_NOSUSP, "Prevent suspend", "Sxmo will not suspend the tablet", nosuspend, 0);
 	const char *it = getenv("SXMO_UNLOCK_IDLE_TIME");
 	if (noidle) snprintf(s, sizeof s, "Never (keep screen on)");
 	else { long t = it && *it ? atol(it) : 120; char d[32]; human_dur(t, d, sizeof d); snprintf(s, sizeof s, "%s of inactivity", d); }
@@ -2483,6 +3208,8 @@ static void build_power(void)
 		else snprintf(s, sizeof s, "%s", on ? "Connected" : "Not connected");
 		add_info("Charger", s);
 	}
+	add_section("Sleep");
+	add_toggle(A_NOSUSP, "Prevent suspend", "The tablet stays awake with the screen off", nosuspend, 0);
 	add_section("Power profile");
 	static const char *pn[] = { "balanced", "throughput-performance", "powersave" };
 	static const char *pt[] = { "Balanced", "Performance", "Power saver" };
@@ -2496,6 +3223,223 @@ static void build_power(void)
 	else if (!known && profile[0]) { snprintf(s, sizeof s, "Active tuned profile: %s", profile); add_note(s); }
 	else if (!profile[0]) add_note("tuned is not running (no active profile).");
 	add_note(pwr_status);
+}
+
+static void build_time(void)
+{
+	char s[160];
+	tz_now(s, sizeof s);
+	add_section(NULL);
+	add_info("Now", s);
+	add_info("Set automatically", "From the network (NTP)");
+	add_section(NULL);
+	add_nav(A_PAGE, PG_TZREG, IC_NONE, "Time zone", tz_cur, NULL);
+	if (tz_busy) add_note("Setting the time zone…");
+	add_note(tz_status);
+}
+
+static void build_tzreg(void)
+{
+	add_radio(A_TZ, -1, "UTC", "Coordinated Universal Time", !strcmp(tz_cur, "UTC") || !strcmp(tz_cur, "Etc/UTC"));
+	add_section(NULL);
+	for (int i = 0; i < TZ_NREG; i++) {
+		size_t l = strlen(tz_regs[i]);
+		int on = !strncmp(tz_cur, tz_regs[i], l) && tz_cur[l] == '/';
+		add_nav(A_TZREG, i, IC_NONE, tz_regs[i], on ? tz_cur + l + 1 : "", NULL);
+	}
+	if (!tz_n) add_note("No time zone list found (tzdata missing?).");
+	add_note(tz_status);
+}
+
+static void build_tz(void)
+{
+	char c[80];
+	size_t l = strlen(tz_regs[tz_reg]);
+	for (int i = 0; i < tz_n && nrows < MAXROWS - 2; i++) {
+		if (strncmp(tz_zone[i], tz_regs[tz_reg], l) || tz_zone[i][l] != '/') continue;
+		tz_city(tz_zone[i], c, sizeof c);
+		add_radio(A_TZ, i, c, NULL, !strcmp(tz_cur, tz_zone[i]));
+	}
+	if (tz_busy) add_note("Setting the time zone…");
+	add_note(tz_status);
+}
+
+static void build_remote(void)
+{
+	char s[200];
+	add_section("SSH");
+	if (ra.active < 0) snprintf(s, sizeof s, "Checking…");
+	else snprintf(s, sizeof s, "%s", ra.active ? (ra.enabled > 0 ? "Running · starts with the tablet" : "Running") : "Off");
+	add_toggle(A_SSH, "SSH server", s, ra.active > 0, ra.active < 0 || ra.busy);
+	add_toggle(A_REACH, "Stay reachable when the screen is off", ra.reach ? (ra.lock ? "The tablet does not sleep; Wi‑Fi stays connected" : "On · waiting for the wakelock") : "Off · the tablet may sleep with the screen off", ra.reach, job_running(T_REACH));
+	if (ra.reach) add_note("The tablet stays awake with the screen off, which uses more battery.");
+	add_note(ra.status);
+	add_section("Connect");
+	add_info("Wi‑Fi address", ra.v4[0] ? ra.v4 : "Not connected");
+	if (ra.v6[0]) add_info("Wi‑Fi IPv6", ra.v6);
+	if (ra.usb4[0]) { snprintf(s, sizeof s, "%s%s", ra.usb4, ra.usb ? "" : " · no cable"); add_info("USB", s); }
+	{
+		struct passwd *pw_ = getpwuid(getuid());
+		const char *u = pw_ ? pw_->pw_name : getenv("USER");
+		const char *ip = ra.v4[0] ? ra.v4 : ra.usb4[0] && ra.usb ? ra.usb4 : NULL;
+		if (ip) { snprintf(s, sizeof s, "ssh %s@%s", u ? u : "user", ip); add_info("From a computer", s); }
+	}
+	if (ra.wd >= 0) add_info("Wi‑Fi watchdog", ra.wd ? "On · reconnects after a drop" : "Off");
+	add_note("Connect from a computer on the same network. Log in with your password, or add your computer's key to "
+		"~/.ssh/authorized_keys (ssh-copy-id).");
+}
+
+static void build_defapps(void)
+{
+	for (int c = 0; c < NDACAT; c++) add_nav(A_DACAT, c, IC_NONE, dacat[c].label, da_name(da_cur[c]), NULL);
+	add_note(da_status);
+	add_note("Used when a file or a link is opened (xdg-open).");
+}
+
+static void build_defapp(void)
+{
+	int c = da_sel, any = 0, cur_listed = 0;
+	for (int i = 0; i < nda; i++) {
+		if (!da_handles(&da[i], c)) continue;
+		int on = !strcmp(da[i].id, da_cur[c]);
+		cur_listed |= on;
+		add_radio(A_DAPP, i, da[i].name, NULL, on);
+		any = 1;
+	}
+	if (da_cur[c][0] && !cur_listed) add_info("Current", da_name(da_cur[c]));
+	if (!any) add_note("No installed app opens these files.");
+	if (da_busy) add_note("Saving…");
+	add_note(da_status);
+}
+
+static void build_notif(void)
+{
+	char s[96];
+	add_toggle(A_DND, "Do not disturb", nt.paused < 0 ? "Notifications are not available (dunst is not running)" :
+		nt.paused ? "Notifications wait until you turn it off" : "Notifications pop up", nt.paused > 0, nt.paused < 0 || job_running(T_DNDSET));
+	if (nt.paused > 0 && nt.waiting > 0) { snprintf(s, sizeof s, "%d", nt.waiting); add_info("Waiting", s); }
+	if (nt.history >= 0) { snprintf(s, sizeof s, "%d", nt.history); add_info("In the history", s); }
+	add_section(NULL);
+	add_button(A_NTCLEAR, 0, "Dismiss all notifications", 0, nt.paused < 0);
+	add_note("Do not disturb holds new notifications back; they show when it is turned off.");
+}
+
+static void build_storage(void)
+{
+	char a[32], b[32], s[160];
+	add_section(NULL);
+	human_bytes(stg.used, a, sizeof a); human_bytes(stg.tot, b, sizeof b);
+	snprintf(s, sizeof s, "%s of %s", a, b);
+	add_info("Used", s);
+	human_bytes(stg.fr, a, sizeof a);
+	add_info("Free", a);
+	add_section("Used by");
+	if (!stg.have) add_note("Measuring…");
+	else {
+		static const char *const lab[] = { "Videos", "Pictures", "Music", "Downloads", "Documents" };
+		long long listed = 0;
+		for (int i = SK_VID; i <= SK_DOC; i++) {
+			listed += stg.kb[i];
+			if (stg.kb[i] < 1024) continue;                     /* empty or missing folders are left out */
+			human_bytes((unsigned long long)stg.kb[i] * 1024, a, sizeof a);
+			add_info(lab[i], a);
+		}
+		human_bytes((unsigned long long)stg.kb[SK_CACHE] * 1024, a, sizeof a);
+		add_info("App caches", a);
+		long long other = stg.kb[SK_HOME] - listed - stg.kb[SK_CACHE];
+		human_bytes((unsigned long long)(other > 0 ? other : 0) * 1024, a, sizeof a);
+		add_info("Other files and app data", a);
+		human_bytes((unsigned long long)stg.kb[SK_APK] * 1024, a, sizeof a);
+		add_info("Package cache", a);
+		long long sys = (long long)(stg.used / 1024) - stg.kb[SK_HOME] - stg.kb[SK_APK];
+		human_bytes((unsigned long long)(sys > 0 ? sys : 0) * 1024, a, sizeof a);
+		add_info("System and apps", a);
+	}
+	add_section("Caches");
+	human_bytes((unsigned long long)stg.kb[SK_CLEAR] * 1024, a, sizeof a);
+	if (stg.confirm) {
+		snprintf(s, sizeof s, "Remove %s of thumbnails and download caches? Your own files are not touched; the caches fill again as needed.", a);
+		add_note(s);
+		snprintf(s, sizeof s, "Clear %s", a);
+		add_button(A_STYES, 0, s, 2, job_running(T_CLEAR));
+		add_button(A_STNO, 0, "Cancel", 0, 0);
+	} else {
+		add_button(A_STCLEAR, 0, job_running(T_CLEAR) ? "Clearing…" : "Clear caches", 0, !stg.have || job_running(T_CLEAR));
+		snprintf(s, sizeof s, "Video thumbnails (Smedio), yt-dlp's cache and picture thumbnails: %s.", stg.have ? a : "…");
+		add_note(s);
+	}
+	add_note(stg.status);
+}
+
+static void build_lang(void)
+{
+	char s[160];
+	add_section("Language");
+	lang_name(kb.lang, s, sizeof s);
+	add_info("Language", s);
+	add_info("Locale", kb.lang);
+	add_note("MiLux and its apps are in English for now.");
+	add_section("Keyboard height");
+	add_radio(A_KBH, 0, "Small", NULL, kb.height == 0);
+	add_radio(A_KBH, 1, "Medium", "Default", kb.height == 1);
+	add_radio(A_KBH, 2, "Large", NULL, kb.height == 2);
+	add_section("Extra layouts");
+	for (int i = 0; i < KB_NLAY; i++) add_toggle(A_KBLAY, kb_layname[i], NULL, kb.extra >> i & 1, 0)->arg = i;
+	add_note("English (QWERTY), symbols and emoji are always there; the keyboard's layout key steps through the layouts "
+		"turned on here.");
+}
+
+static void build_update(void)
+{
+	char s[200], d[64];
+	int run_ = up_running(), inst = !strcmp(up.state, "installing"), chk = !strcmp(up.state, "checking");
+	add_section(NULL);
+	if (chk) snprintf(s, sizeof s, "Checking for updates…");
+	else if (inst) snprintf(s, sizeof s, "Installing updates…");
+	else if (!strcmp(up.state, "available")) snprintf(s, sizeof s, "%d update%s available", up.count, up.count == 1 ? "" : "s");
+	else if (!strcmp(up.state, "uptodate")) snprintf(s, sizeof s, "The system is up to date");
+	else if (!strcmp(up.state, "done")) snprintf(s, sizeof s, "Updates installed");
+	else if (!strcmp(up.state, "failed")) snprintf(s, sizeof s, "The last attempt failed");
+	else snprintf(s, sizeof s, "Not checked yet");
+	add_info("Status", s);
+	if (up.checked > 0) {
+		time_t t = up.checked;
+		struct tm tm;
+		localtime_r(&t, &tm);
+		strftime(d, sizeof d, "%e %b, %H:%M", &tm);
+		add_info("Last check", d);
+	}
+	if ((inst || !strcmp(up.state, "failed")) && up.last[0]) add_note(up.last);
+	add_section(NULL);
+	add_button(A_UPCHECK, 0, chk ? "Checking…" : "Check for updates", strcmp(up.state, "available") ? 1 : 0, run_);
+	if (!strcmp(up.state, "available") && up.count > 0) add_button(A_UPAPPLY, 0, inst ? "Installing…" : "Install updates", 1, run_);
+	add_note(up.status);
+	if (!strcmp(up.state, "done")) add_note("Some changes (kernel, graphics, the desktop) take effect after a restart.");
+	if (up.nlist && !inst && strcmp(up.state, "done") && strcmp(up.state, "uptodate")) {
+		add_section("Packages");
+		for (int i = 0; i < up.nlist; i++) add_note(up.list[i]);
+		if (up.count > up.nlist) { snprintf(s, sizeof s, "… and %d more", up.count - up.nlist); add_note(s); }
+	}
+	add_note("Keep the tablet charging while it installs. Packages come from postmarketOS and Alpine Linux.");
+}
+
+static void build_dev(void)
+{
+	char s[160];
+	add_toggle(A_DEVOPTS, "Show developer options", NULL, devopts, 0);
+	add_section("Stay awake");
+	add_toggle(A_DEVMODE, "Development mode", "No auto-suspend and no idle screen-off (milux-devmode)", devmode_on(), job_running(T_DEVMODE));
+	add_toggle(A_NOSUSP, "Prevent suspend", "The tablet stays awake with the screen off", nosuspend, 0);
+	add_toggle(A_NOIDLE, "Keep screen on", "Never dim, lock or turn off the screen when idle", noidle, 0);
+	add_section("Networking");
+	if (ra.usb4[0]) snprintf(s, sizeof s, "%s · %s", ra.usb4, ra.usb ? "cable connected" : "no cable");
+	else snprintf(s, sizeof s, "Not configured");
+	add_info("USB networking", s);
+	add_info("Wi‑Fi address", ra.v4[0] ? ra.v4 : "Not connected");
+	add_section("System log");
+	add_button(A_DEVLOG, 0, devlog_busy ? "Reading…" : ndevlog ? "Read the log again" : "Show recent system log", 0, devlog_busy);
+	if (ndevlog) add_note("Warnings and errors since this boot, newest last:");
+	for (int i = 0; i < ndevlog; i++) add_note(devlog[i]);
 }
 
 static void build_about(void)
@@ -2522,6 +3466,8 @@ static void build_about(void)
 	add_section("Software");
 	snprintf(s, sizeof s, "%s%s%s", ver[0] ? ver : "—", build[0] ? " · build " : "", build);
 	add_info("Version", s);
+	rows[nrows - 1].act = A_VERTAP;
+	add_note(about_note);
 	struct utsname u;
 	if (!uname(&u)) { add_info("Kernel", u.release); add_info("Kernel build", u.version); }
 	add_info("Settings app", "milux-settings " VERSION);
@@ -2630,6 +3576,17 @@ static void build_rows(void)
 	case PG_SOUND: build_sound(); break;
 	case PG_POWER: build_power(); break;
 	case PG_ABOUT: build_about(); break;
+	case PG_TIME: build_time(); break;
+	case PG_TZREG: build_tzreg(); break;
+	case PG_TZ: build_tz(); break;
+	case PG_REMOTE: build_remote(); break;
+	case PG_DEFAPPS: build_defapps(); break;
+	case PG_DEFAPP: build_defapp(); break;
+	case PG_NOTIF: build_notif(); break;
+	case PG_STORAGE: build_storage(); break;
+	case PG_LANG: build_lang(); break;
+	case PG_UPDATE: build_update(); break;
+	case PG_DEV: build_dev(); break;
 	case PG_PIN: build_pin(); break;
 	case PG_PINPAD: build_pinpad(); break;
 	case PG_PRIV: build_priv(); break;
@@ -2750,10 +3707,56 @@ static void draw_icon(int ic, float cx, float cy, float s)
 		fill_tri(cx - .19f * s, cy + .02f * s, cx + .19f * s, cy + .02f * s, cx, cy + .32f * s, c, 255);
 		sd_disc(cx, cy - .08f * s, .08f * s, icon_col[IC_PRIV], 255);
 		break;
+	case IC_TIME:                       /* a clock */
+		sd_arc(cx, cy, .30f * s, .06f * s, -180, 180, c, 255);
+		sd_line(cx, cy, cx, cy - .19f * s, w, c, 255);
+		sd_line(cx, cy, cx + .13f * s, cy + .06f * s, w, c, 255);
+		break;
 	case IC_ABOUT:
 		sd_arc(cx, cy, .30f * s, .06f * s, -180, 180, c, 255);
 		sd_disc(cx, cy - .14f * s, .045f * s, c, 255);
 		sd_line(cx, cy - .03f * s, cx, cy + .16f * s, w, c, 255);
+		break;
+	case IC_REMOTE:                     /* a terminal prompt: ">_" in a frame */
+		sd_rbox_stroke(cx - .30f * s, cy - .24f * s, cx + .30f * s, cy + .24f * s, .06f * s, .05f * s, c, 255);
+		sd_line(cx - .17f * s, cy - .09f * s, cx - .06f * s, cy, w, c, 255);
+		sd_line(cx - .06f * s, cy, cx - .17f * s, cy + .09f * s, w, c, 255);
+		sd_line(cx + .00f * s, cy + .10f * s, cx + .15f * s, cy + .10f * s, w, c, 255);
+		break;
+	case IC_APPS:                       /* four tiles */
+		for (int k = 0; k < 4; k++)
+			round_rect((int)(cx + (k % 2 ? .03f : -.25f) * s), (int)(cy + (k / 2 ? .03f : -.25f) * s), (int)(.22f * s), (int)(.22f * s), (int)(.05f * s), c, 255);
+		break;
+	case IC_NOTIF:                      /* a bell */
+		sd_disc(cx, cy - .04f * s, .17f * s, c, 255);
+		fill_tri(cx - .17f * s, cy - .04f * s, cx + .17f * s, cy - .04f * s, cx + .24f * s, cy + .16f * s, c, 255);
+		fill_tri(cx - .17f * s, cy - .04f * s, cx + .24f * s, cy + .16f * s, cx - .24f * s, cy + .16f * s, c, 255);
+		sd_disc(cx, cy + .23f * s, .06f * s, c, 255);
+		break;
+	case IC_STORAGE:                    /* a disk: three stacked bars */
+		for (int k = 0; k < 3; k++) round_rect((int)(cx - .28f * s), (int)(cy + (k * .18f - .26f) * s), (int)(.56f * s), (int)(.14f * s), (int)(.04f * s), c, 255);
+		break;
+	case IC_LANG:                       /* a keyboard */
+		sd_rbox_stroke(cx - .32f * s, cy - .20f * s, cx + .32f * s, cy + .20f * s, .05f * s, .05f * s, c, 255);
+		for (int k = 0; k < 4; k++) sd_disc(cx + (k - 1.5f) * .13f * s, cy - .06f * s, .03f * s, c, 255);
+		sd_line(cx - .15f * s, cy + .08f * s, cx + .15f * s, cy + .08f * s, w, c, 255);
+		break;
+	case IC_UPDATE:                     /* a down arrow onto a line */
+		sd_line(cx, cy - .26f * s, cx, cy + .10f * s, w, c, 255);
+		sd_line(cx - .13f * s, cy - .03f * s, cx, cy + .10f * s, w, c, 255);
+		sd_line(cx + .13f * s, cy - .03f * s, cx, cy + .10f * s, w, c, 255);
+		sd_line(cx - .24f * s, cy + .25f * s, cx + .24f * s, cy + .25f * s, w, c, 255);
+		break;
+	case IC_DEV:                        /* "{ }" */
+		sd_line(cx - .12f * s, cy - .24f * s, cx - .26f * s, cy, w, c, 255);
+		sd_line(cx - .26f * s, cy, cx - .12f * s, cy + .24f * s, w, c, 255);
+		sd_line(cx + .12f * s, cy - .24f * s, cx + .26f * s, cy, w, c, 255);
+		sd_line(cx + .26f * s, cy, cx + .12f * s, cy + .24f * s, w, c, 255);
+		break;
+	case IC_AIR:                        /* an aeroplane seen from above */
+		sd_line(cx, cy - .30f * s, cx, cy + .26f * s, .05f * s, c, 255);
+		fill_tri(cx, cy - .08f * s, cx - .32f * s, cy + .08f * s, cx + .32f * s, cy + .08f * s, c, 255);
+		fill_tri(cx, cy + .14f * s, cx - .13f * s, cy + .26f * s, cx + .13f * s, cy + .26f * s, c, 255);
 		break;
 	}
 }
@@ -2763,7 +3766,9 @@ static void draw_icon(int ic, float cx, float cy, float s)
 #define PIC 96
 static const char *const ic_name[] = { NULL, "preferences-desktop-wallpaper", "preferences-desktop-display",
 	"preferences-system-network", "preferences-system-bluetooth", "preferences-desktop-sound", "gnome-power-manager",
-	"hardinfo", "preferences-desktop-user-password", "preferences-system-privacy" };
+	"hardinfo", "preferences-desktop-user-password", "preferences-system-privacy", "preferences-system-time",
+	"preferences-desktop-remote-desktop", "preferences-desktop-default-applications", "preferences-desktop-notification", "baobab",
+	"preferences-desktop-locale", "system-software-update", "applications-development", NULL };
 static uint32_t *picon[IC_N];
 
 /* one visual size for every icon (as milux-home): the content's bounding box is fitted, aspect kept and
@@ -2813,7 +3818,7 @@ static void picon_load(void)
 	char png[PATH_MAX], svg[PATH_MAX], script[4096] = "";
 	size_t len = 0;
 	for (int i = 1; i < IC_N; i++) {
-		if (picon[i]) continue;
+		if (picon[i] || !ic_name[i]) continue;          /* no Papirus icon: the drawn glyph */
 		snprintf(png, sizeof png, "%s/pi-%s-%d.png", cachedir, ic_name[i], PIC);
 		int w, h, n;
 		uint8_t *img = stbi_load(png, &w, &h, &n, 4);
@@ -2999,11 +4004,18 @@ static void draw_row(int idx, int ry)
 		break;
 	}
 	case R_TOGGLE: case R_RADIO: {
-		int right = x + w - (r->type == R_TOGGLE ? 84 : 56);
+		int right = x + w - (r->type == R_TOGGLE ? 84 : 56), tx = x + 18;
+		if (r->icon) {                                   /* a toggle among the main page's entries (airplane mode) */
+			if (!draw_picon(r->icon, L(x + 34), L(mid), L(40))) {
+				round_rect(L(x + 14), L(mid - 20), L(40), L(40), L(11), icon_col[r->icon], 255);
+				draw_icon(r->icon, L(x + 34), L(mid), L(40));
+			}
+			tx = x + 68;
+		}
 		if (r->s[0]) {
-			draw_text_fit(r->t, L(x + 18), L(mid - 11), L(18), tc, 0, L(right - x - 18));
-			draw_text_fit(r->s, L(x + 18), L(mid + 14), L(14), C_DIM, 0, L(right - x - 18));
-		} else draw_text_fit(r->t, L(x + 18), L(mid), L(18), tc, 0, L(right - x - 18));
+			draw_text_fit(r->t, L(tx), L(mid - 11), L(18), tc, 0, L(right - tx));
+			draw_text_fit(r->s, L(tx), L(mid + 14), L(14), C_DIM, 0, L(right - tx));
+		} else draw_text_fit(r->t, L(tx), L(mid), L(18), tc, 0, L(right - tx));
 		if (r->type == R_TOGGLE) {
 			/* Material 3 switch: on = filled track + large handle; off = outlined track + small handle */
 			int sx = x + w - 70, sy = mid - 16, on = r->on && !r->dis;
@@ -3198,45 +4210,64 @@ static void draw_header(void)
 }
 
 /* ---- the sidebar (split view) ---- */
+/* the main page's sections (a gap before each); SB_AIR: airplane mode, a switch in place of a page. The list scrolls
+ * (drag) when it is taller than the window. */
+#define SB_AIR (-2)
 static const struct { int pg, icon, gap; const char *label, *kw; } sbe[] = {
+	{ PG_WIFI, IC_WIFI, 0, "Wi‑Fi", "wifi wi-fi network internet wireless wlan connections" },
+	{ PG_BT, IC_BT, 0, "Bluetooth", "bluetooth devices headphones connections" },
+	{ SB_AIR, IC_AIR, 0, "Airplane mode", "airplane flight offline radio" },
+	{ PG_REMOTE, IC_REMOTE, 0, "Remote access", "remote access ssh server reachable address ip screen off" },
+	{ PG_DISPLAY, IC_DISPLAY, 1, "Display", "display brightness rotation screen timeout appearance dark light theme" },
 	{ PG_WALL, IC_WALL, 0, "Wallpaper", "wallpaper background picture image" },
-	{ PG_DISPLAY, IC_DISPLAY, 0, "Display", "display brightness rotation screen timeout appearance dark light theme" },
-	{ PG_WIFI, IC_WIFI, 1, "Wi\u2011Fi", "wifi wi-fi network internet wireless wlan" },
-	{ PG_BT, IC_BT, 0, "Bluetooth", "bluetooth devices headphones" },
-	{ PG_SOUND, IC_SOUND, 1, "Sound", "sound volume audio speaker microphone mute" },
-	{ PG_POWER, IC_BATT, 0, "Battery & power", "battery power charging profile energy" },
-	{ PG_PRIV, IC_PRIV, 1, "Privacy & location", "privacy location gps geoclue weather city beacondb" },
-	{ PG_PIN, IC_LOCK, 0, "PIN & encryption", "pin lock password encryption security passcode" },
+	{ PG_SOUND, IC_SOUND, 0, "Sound", "sound volume audio speaker microphone mute" },
+	{ PG_DEFAPPS, IC_APPS, 1, "Default apps", "default apps browser video player image viewer music text editor open with" },
+	{ PG_NOTIF, IC_NOTIF, 0, "Notifications", "notifications do not disturb dnd quiet" },
+	{ PG_POWER, IC_BATT, 1, "Battery & power", "battery power charging profile energy suspend sleep" },
+	{ PG_PIN, IC_LOCK, 1, "Security & lock screen", "security lock screen pin password encryption passcode" },
+	{ PG_PRIV, IC_PRIV, 0, "Privacy & location", "privacy location gps geoclue weather city beacondb camera microphone" },
+	{ PG_STORAGE, IC_STORAGE, 1, "Storage", "storage disk space free used cache clear" },
+	{ PG_TIME, IC_TIME, 1, "Date & time", "date time clock zone timezone ntp" },
+	{ PG_LANG, IC_LANG, 0, "Language & keyboard", "language keyboard locale layout height on-screen osk wvkbd" },
+	{ PG_UPDATE, IC_UPDATE, 0, "Software update", "software update upgrade apk packages" },
+	{ PG_DEV, IC_DEV, 0, "Developer options", "developer options devmode log usb debug" },
 	{ PG_ABOUT, IC_ABOUT, 0, "About", "about version system kernel device" },
 };
 #define NSBE ((int)(sizeof sbe / sizeof sbe[0]))
 #define SB_SEARCH_Y 22
 #define SB_ITEMS_Y 78
 #define SB_ROW 48
-static int sb_y[NSBE], sb_pressed = -1, sb_touch;
+static int sb_y[NSBE], sb_pressed = -1, sb_touch, sb_h, sb_drag;
+static float sb_scroll, sb_down_scroll;
 
 static int sb_match(int i)
 {
+	if (sbe[i].pg == PG_DEV && !devopts) return 0;            /* until About > Version was tapped 7 times */
 	if (!srch[0]) return 1;
 	return strcasestr(sbe[i].label, srch) || strcasestr(sbe[i].kw, srch);
 }
 
-static void sb_layout(void)             /* y of every visible entry, -1 if filtered out */
+static float sb_max_scroll(void) { float m = sb_h - (H - 20); return m > 0 ? m : 0; }
+
+static void sb_layout(void)             /* y of every visible entry (scrolled), -1 if filtered out */
 {
 	int y = SB_ITEMS_Y, any = 0;
+	if (sb_scroll > sb_max_scroll()) sb_scroll = sb_max_scroll();
+	if (sb_scroll < 0) sb_scroll = 0;
 	for (int i = 0; i < NSBE; i++) {
 		if (!sb_match(i)) { sb_y[i] = -1; continue; }
 		if (sbe[i].gap && any && !srch[0]) y += 14;
-		sb_y[i] = y;
+		sb_y[i] = y - (int)sb_scroll;
 		y += SB_ROW;
 		any = 1;
 	}
+	sb_h = y + 8;
 }
 
 static int sb_hit(float lx, float ly)
 {
-	if (lx < 10 || lx > SBW + 10) return -1;
-	for (int i = 0; i < NSBE; i++) if (sb_y[i] >= 0 && ly >= sb_y[i] && ly < sb_y[i] + SB_ROW - 4) return i;
+	if (lx < 10 || lx > SBW + 10 || ly < SB_ITEMS_Y - 6) return -1;
+	for (int i = 0; i < NSBE; i++) if (sb_match(i) && ly >= sb_y[i] && ly < sb_y[i] + SB_ROW - 4) return i;
 	return -1;
 }
 
@@ -3257,18 +4288,32 @@ static void draw_sidebar(void)
 	if (focus) fill_rect(L(sx + 40) + tw + S, L(sy + 9), L(2), L(sh - 18), C_ACCENT, 255);
 	/* the entries; the selected page: a full-width pill (M3 navigation drawer's active indicator) */
 	int sel = depth >= 1 ? stack[1] : -1, shown = 0;
+	clip_set(L(10), L(SB_ITEMS_Y - 8), L(SBW + 10), L(H - 14));
 	for (int i = 0; i < NSBE; i++) {
-		if (sb_y[i] < 0) continue;
+		if (!sb_match(i)) continue;
 		shown++;
 		int y = sb_y[i], mid = y + (SB_ROW - 4) / 2, on = sbe[i].pg == sel;
+		if (y + SB_ROW < SB_ITEMS_Y - 8 || y > H) continue;
 		if (on) round_rect(L(18), L(y), L(SBW - 16), L(SB_ROW - 4), L((SB_ROW - 4) / 2), th.scont, 255);
 		if (sb_pressed == i) round_rect(L(18), L(y), L(SBW - 16), L(SB_ROW - 4), L((SB_ROW - 4) / 2), C_TEXT, 31);   /* 12 % state layer */
 		if (!draw_picon(sbe[i].icon, L(45), L(mid), L(30))) {
 			round_rect(L(30), L(mid - 15), L(30), L(30), L(8), icon_col[sbe[i].icon], 255);
 			draw_icon(sbe[i].icon, L(45), L(mid), L(30));
 		}
-		draw_text_fit(sbe[i].label, L(72), L(mid), L(17), on ? C_ACCENT : C_TEXT, on, L(SBW - 72 - 6));
+		int lw = SBW - 72 - 6;
+		if (sbe[i].pg == SB_AIR) {                       /* a small M3 switch at the right end */
+			int swx = SBW - 44, a = air_busy ? 120 : 255;
+			lw -= 50;
+			if (air_on) { round_rect(L(swx), L(mid - 12), L(40), L(24), L(12), C_ACCENT, a); sd_disc(L(swx + 28), L(mid), L(9), th.onacc, 255); }
+			else {
+				round_rect(L(swx), L(mid - 12), L(40), L(24), L(12), th.outline, a);
+				round_rect(L(swx + 2), L(mid - 10), L(36), L(20), L(10), th.side, 255);
+				sd_disc(L(swx + 12), L(mid), L(6), th.outline, a);
+			}
+		}
+		draw_text_fit(sbe[i].label, L(72), L(mid), L(17), on ? C_ACCENT : C_TEXT, on, L(lw));
 	}
+	clip_reset();
 	if (!shown) draw_text("No results", L(30), L(SB_ITEMS_Y + 20), L(16), C_DIM);
 }
 
@@ -3419,11 +4464,21 @@ static void refresh_page(int pg)
 	case PG_SOUND: snd_refresh(); break;
 	case PG_POWER: find_power(); read_profile(); break;
 	case PG_ABOUT: load_logo(); break;
+	case PG_TIME: case PG_TZREG: case PG_TZ: read_tz(); load_zones(); break;
 	case PG_PIN: pin_refresh(); break;
-	case PG_PRIV: loc_read(); break;
+	case PG_PRIV: loc_read(); priv_use_refresh(); break;
 	case PG_WELCOME: case PG_DONE: load_logo(); break;
+	case PG_REMOTE: ra_refresh(); break;
+	case PG_DEFAPPS: case PG_DEFAPP: da_refresh(); break;
+	case PG_NOTIF: nt_refresh(); break;
+	case PG_STORAGE: st_refresh(); break;
+	case PG_LANG: kb_read(); break;
+	case PG_UPDATE: up_read(); break;
+	case PG_DEV: read_display(); ra_refresh(); break;
 	}
-	if (pg == PG_MAIN) { pin_refresh(); loc_read(); }
+	if (pg == PG_MAIN) { pin_refresh(); loc_read(); ra_refresh(); nt_refresh(); up_read(); }
+	air_read();
+	devopts_read();
 	dirty = 1;
 }
 
@@ -3436,6 +4491,11 @@ static void push_page(int pg)
 	scroll_y = 0;
 	field_focus = pg == PG_WIFI_PASS;
 	if (pg == PG_PRIV) { cityq[0] = 0; loc.status[0] = 0; }
+	if (pg == PG_STORAGE) { stg.confirm = 0; stg.status[0] = 0; }
+	if (pg == PG_DEFAPPS) { da_free(); da_status[0] = 0; }     /* apps may have been installed since */
+	if (pg == PG_DEFAPP) page_title[PG_DEFAPP] = dacat[da_sel].label;
+	if (pg == PG_TZ) page_title[PG_TZ] = tz_regs[tz_reg];
+	if (pg == PG_ABOUT) { about_note[0] = 0; ver_taps = 0; }
 	refresh_page(pg);
 	ti_update();
 }
@@ -3453,6 +4513,8 @@ static void pop_page(void)
 	if (was == PG_ABOUT) { free(logo); logo = NULL; logo_tried = 0; }
 	if (was == PG_PINPAD) pin_wipe();
 	if (was == PG_PRIV) { cityq[0] = 0; field_focus = 0; }
+	if (was == PG_DEFAPPS) da_free();
+	if (was == PG_DEV) ndevlog = 0;
 	field_focus = PAGE == PG_WIFI_PASS;
 	if (!(nav_quiet && depth == 0)) refresh_page(PAGE);      /* a sidebar switch passes the root page silently */
 	ti_update();
@@ -3603,6 +4665,62 @@ static void activate(row *r, float lx, float ly)
 		run_sh(prof_done, T_PROF, r->arg, J_ERR, "tuned-adm profile \"$1\" 2>/dev/null || exec sudo -n tuned-adm profile \"$1\"", pnm[r->arg], NULL);
 		break;
 	}
+	case A_TZREG:
+		if (r->arg >= 0 && r->arg < TZ_NREG) { tz_reg = r->arg; push_page(PG_TZ); }
+		break;
+	case A_TZ: {
+		const char *z = r->arg < 0 ? "UTC" : r->arg < tz_n ? tz_zone[r->arg] : NULL;
+		if (!z || tz_busy || !strcmp(z, tz_cur)) break;
+		tz_busy = 1;
+		snprintf(tz_cur, sizeof tz_cur, "%s", z);
+		run_sh(tz_done, T_TZ, 0, J_ERR, "timedatectl set-timezone \"$1\" 2>/dev/null || exec sudo -n timedatectl set-timezone \"$1\"", z, NULL);
+		break;
+	}
+	case A_AIR: air_set(!air_on); break;
+	case A_SSH: if (ra.active >= 0) ssh_set(!(ra.active > 0)); break;
+	case A_REACH: reach_set(!ra.reach); break;
+	case A_DACAT: if (r->arg >= 0 && r->arg < NDACAT) { da_sel = r->arg; da_status[0] = 0; push_page(PG_DEFAPP); } break;
+	case A_DAPP:
+		if (r->arg >= 0 && r->arg < nda && !da_busy && strcmp(da[r->arg].id, da_cur[da_sel])) da_set(da_sel, &da[r->arg]);
+		break;
+	case A_DND:
+		if (nt.paused < 0) break;
+		nt.paused = !nt.paused;
+		run(ntset_done, T_DNDSET, 0, J_ERR, "dunstctl", "set-paused", nt.paused ? "true" : "false", NULL);
+		break;
+	case A_NTCLEAR: run(ntset_done, T_DNDSET, 0, J_ERR, "dunstctl", "close-all", NULL); break;
+	case A_STCLEAR: stg.confirm = 1; stg.status[0] = 0; break;
+	case A_STNO: stg.confirm = 0; break;
+	case A_STYES:
+		stg.confirm = 0;
+		run_sh(clear_done, T_CLEAR, 0, J_ERR, /* the folders stay (a running Smedio keeps writing into its thumbs folder) */
+			"c=${XDG_CACHE_HOME:-$HOME/.cache}; for d in " CLEAR_DIRS "; do [ -d \"$c/$d\" ] && find \"$c/$d\" -mindepth 1 -delete; done; exit 0", NULL);
+		break;
+	case A_KBH: if (r->arg >= 0 && r->arg < 3 && r->arg != kb.height) { kb.height = r->arg; kb_write(); } break;
+	case A_KBLAY: if (r->arg >= 0 && r->arg < KB_NLAY) { kb.extra ^= 1 << r->arg; kb_write(); } break;
+	case A_UPCHECK: up_start(0); break;
+	case A_UPAPPLY: up_start(1); break;
+	case A_VERTAP: {
+		long long t = now_ms();
+		if (t - ver_t > 3000) ver_taps = 0;                 /* the taps have to follow each other */
+		ver_t = t;
+		if (devopts) { snprintf(about_note, sizeof about_note, "Developer options are already on (Settings › System)."); break; }
+		if (++ver_taps >= 7) { devopts_set(1); ver_taps = 0; snprintf(about_note, sizeof about_note, "Developer options are on: Settings › System › Developer options."); }
+		else if (ver_taps >= 3) snprintf(about_note, sizeof about_note, "%d more tap%s to turn on developer options.", 7 - ver_taps, 7 - ver_taps == 1 ? "" : "s");
+		break;
+	}
+	case A_DEVOPTS:
+		devopts_set(!devopts);
+		if (!devopts && PAGE == PG_DEV) { if (split) go_page(PG_ABOUT); else pop_page(); }
+		break;
+	case A_DEVMODE:
+		run_sh(devmode_done, T_DEVMODE, 0, J_ERR, "for f in \"$HOME/.local/bin/milux-devmode\" /usr/libexec/milux-shell/milux-devmode; do "
+			"[ -x \"$f\" ] && exec \"$f\" \"$1\"; done; exit 127", devmode_on() ? "off" : "on", NULL);
+		break;
+	case A_DEVLOG:
+		devlog_busy = 1;
+		run(devlog_cb, T_LOG, 0, J_ERR, "journalctl", "-b", "-p", "warning", "-n", "30", "--no-pager", "-q", "-o", "short", NULL);
+		break;
 	case A_PINCHANGE: pin_start(PM_CHANGE); break;
 	case A_PINSETUP: pin_start(PM_SETUP); break;
 	case A_PINKEY: if (pressed_sub >= 0) pin_key(pressed_sub); break;
@@ -3655,6 +4773,7 @@ static void press(float lx, float ly)
 		if (field_focus == 2) { field_focus = 0; ti_update(); }
 		sb_layout();
 		sb_pressed = sb_hit(lx, ly);
+		sb_drag = 0; sb_down_scroll = sb_scroll;
 		dirty = 1;
 		return;
 	}
@@ -3677,7 +4796,12 @@ static void press(float lx, float ly)
 static void motion(float lx, float ly)
 {
 	if (!down) return;
-	if (sb_touch) { if (sb_pressed >= 0 && sb_hit(lx, ly) != sb_pressed) { sb_pressed = -1; dirty = 1; } return; }
+	if (sb_touch) {
+		if (!sb_drag && fabsf(ly - down_y) > 12 && sb_max_scroll() > 0) { sb_drag = 1; sb_pressed = -1; }
+		if (sb_drag) { sb_scroll = sb_down_scroll - (ly - down_y); sb_layout(); dirty = 1; return; }
+		if (sb_pressed >= 0 && sb_hit(lx, ly) != sb_pressed) { sb_pressed = -1; dirty = 1; }
+		return;
+	}
 	if (slider_row >= 0) { slider_set(&rows[slider_row], lx); return; }
 	if (!dragging && PAGE != PG_PINPAD && fabsf(ly - down_y) > 12) { dragging = 1; pressed = -1; pressed_sub = -1; back_pressed = 0; next_pressed = 0; dirty = 1; }
 	if (dragging) {
@@ -3701,7 +4825,8 @@ static void release(float lx, float ly)
 		sb_touch = 0;
 		int i = sb_pressed;
 		sb_pressed = -1;
-		if (i >= 0 && sb_hit(lx, ly) == i && !(depth == 1 && stack[1] == sbe[i].pg)) go_page(sbe[i].pg);
+		if (i >= 0 && sbe[i].pg == SB_AIR) { if (sb_hit(lx, ly) == i) air_set(!air_on); }
+		else if (i >= 0 && sb_hit(lx, ly) == i && !(depth == 1 && stack[1] == sbe[i].pg)) go_page(sbe[i].pg);
 		dirty = 1;
 		return;
 	}
@@ -4030,8 +5155,14 @@ static int page_by_name(const char *n)
 	static const struct { const char *n; int p; } map[] = {
 		{ "wallpaper", PG_WALL }, { "display", PG_DISPLAY }, { "wifi", PG_WIFI }, { "wi-fi", PG_WIFI }, { "bluetooth", PG_BT },
 		{ "bt", PG_BT }, { "sound", PG_SOUND }, { "audio", PG_SOUND }, { "power", PG_POWER }, { "battery", PG_POWER }, { "about", PG_ABOUT },
-		{ "pin", PG_PIN }, { "security", PG_PIN }, { "privacy", PG_PRIV }, { "location", PG_PRIV }, { "pin-change", 100 + PM_CHANGE }, { "pin-setup", 100 + PM_SETUP } };
-	for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) if (!strcasecmp(n, map[i].n)) return map[i].p;
+		{ "pin", PG_PIN }, { "security", PG_PIN }, { "privacy", PG_PRIV }, { "location", PG_PRIV }, { "time", PG_TIME }, { "date", PG_TIME },
+		{ "timezone", PG_TZREG }, { "pin-change", 100 + PM_CHANGE }, { "pin-setup", 100 + PM_SETUP }, { "lock", PG_PIN },
+		{ "lockscreen", PG_PIN }, { "remote", PG_REMOTE }, { "ssh", PG_REMOTE }, { "apps", PG_DEFAPPS }, { "default-apps", PG_DEFAPPS },
+		{ "notifications", PG_NOTIF }, { "dnd", PG_NOTIF }, { "storage", PG_STORAGE }, { "language", PG_LANG },
+		{ "keyboard", PG_LANG }, { "update", PG_UPDATE }, { "updates", PG_UPDATE }, { "developer", PG_DEV }, { "dev", PG_DEV } };
+	devopts_read();
+	for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
+		if (!strcasecmp(n, map[i].n)) return map[i].p == PG_DEV && !devopts ? PG_ABOUT : map[i].p;
 	return -1;
 }
 
@@ -4077,7 +5208,8 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--version")) { puts("milux-settings " VERSION); return 0; }
 		if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-			puts("usage: milux-settings [wallpaper|display|wifi|bluetooth|sound|power|privacy|pin|about|welcome]");
+			puts("usage: milux-settings [wallpaper|display|wifi|bluetooth|remote|sound|apps|notifications|power|security|privacy|\n"
+			     "                       storage|time|timezone|keyboard|update|developer|about|pin-change|pin-setup|welcome]");
 			return 0;
 		}
 		if (!strcmp(argv[i], "welcome")) { wz = 1; continue; }
@@ -4165,6 +5297,7 @@ int main(int argc, char **argv)
 		if (buf && !dirty && !down && !fling) DL(last_draw + (busy ? 4000 : 2000));
 		if (activated && (PAGE == PG_POWER || PAGE == PG_MAIN)) DL(bat_tick);
 		if (bt.scanning && PAGE == PG_BT) DL(t + 1000);
+		if ((PAGE == PG_UPDATE && up_running()) || (PAGE == PG_REMOTE && (ra.reach && !ra.lock))) DL(t + 1000);
 		if (rot_recheck) DL(rot_recheck);
 		int timeout = dl < 0 ? -1 : dl > t ? (int)(dl - t) : 0;
 
@@ -4206,6 +5339,8 @@ int main(int argc, char **argv)
 		if (rot_recheck && t >= rot_recheck) { rot_recheck = 0; if (!job_running(T_ROT)) run(rot_done, T_ROT, 0, 0, "sxmo_jobs.sh", "running", "autorotate", "-q", NULL); }
 		if (t >= bat_tick) { bat_tick = t + 2000; if (activated && (PAGE == PG_POWER || PAGE == PG_MAIN)) { if (PAGE == PG_POWER) read_profile(); dirty = 1; } }
 		if (bt.scanning && PAGE == PG_BT) dirty = 1;
+		if (PAGE == PG_UPDATE && up_running()) { static long long ut; if (t - ut >= 900) { ut = t; up_read(); dirty = 1; } }
+		if (PAGE == PG_REMOTE && ra.reach && !ra.lock) { static long long rt; if (t - rt >= 900) { rt = t; ra_read_reach(); dirty = 1; } }
 		/* idle: give the buffer back (sway keeps its texture) */
 		if (buf && !busy && !dirty && !down && !fling && t - last_draw >= 2000) drop_buffer();
 		if (buf && busy && !dirty && !down && !fling && t - last_draw >= 4000) drop_buffer();

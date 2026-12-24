@@ -1,0 +1,5 @@
+[Unit]
+Description=MiLux Settings: turn the SSH server on (now and at boot)
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl enable --now sshd.service

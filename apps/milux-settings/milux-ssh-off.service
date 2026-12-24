@@ -1,0 +1,6 @@
+[Unit]
+Description=MiLux Settings: turn the SSH server off (now and at boot)
+[Service]
+Type=oneshot
+# open sessions survive (sshd.service has KillMode=process); new logins are refused
+ExecStart=/usr/bin/systemctl disable --now sshd.service

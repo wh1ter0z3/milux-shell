@@ -1,0 +1,7 @@
+// MiLux: users in the wheel group may set the time zone without a password from their own (local, active)
+// session, so the Settings app can change it. The clock itself comes from the network (NTP).
+polkit.addRule(function(action, subject) {
+	if (action.id == "org.freedesktop.timedate1.set-timezone" &&
+	    subject.isInGroup("wheel") && subject.local && subject.active)
+		return polkit.Result.YES;
+});

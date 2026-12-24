@@ -31,6 +31,11 @@ install: milux-settings
 	install -Dm644 milux-settings.desktop $(DESTDIR)$(PREFIX)/share/applications/milux-settings.desktop
 	install -Dm644 milux-settings.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/milux-settings.svg
 	install -Dm644 milux-logo.png $(DESTDIR)$(PREFIX)/share/milux/milux-logo.png
+	install -Dm644 50-milux-timezone.rules $(DESTDIR)$(PREFIX)/share/polkit-1/rules.d/50-milux-timezone.rules
+	install -Dm644 50-milux-settings.rules $(DESTDIR)$(PREFIX)/share/polkit-1/rules.d/50-milux-settings.rules
+	install -Dm755 milux-update $(DESTDIR)$(PREFIX)/libexec/milux-update
+	install -Dm644 milux-ssh-on.service milux-ssh-off.service milux-update-check.service milux-update-apply.service \
+		-t $(DESTDIR)$(PREFIX)/lib/systemd/system/
 
 clean:
 	rm -f milux-settings $(GEN)
