@@ -830,7 +830,7 @@ static const char *page_title[PG_N] = { "Settings", "Wallpaper", "Display", "Wi�
  * by the session for a new user (~/.config/milux/welcome-pending, written at image build); "Start using MiLux"
  * removes that file. Closing the window early leaves it, so the setup comes back at the next login. */
 static int wz;
-static const int wz_steps[] = { PG_WELCOME, PG_WIFI, PG_PIN, PG_DISPLAY, PG_WALL, PG_DONE };
+static const int wz_steps[] = { PG_WELCOME, PG_WIFI, PG_TIME, PG_PIN, PG_DISPLAY, PG_WALL, PG_DONE };
 #define WZ_N ((int)(sizeof wz_steps / sizeof wz_steps[0]))
 static int stack[8], depth;
 static float sstk[8];                    /* the scroll position of each page under the top one */
@@ -3414,6 +3414,7 @@ static void build_time(void)
 	add_info("Set automatically", "From the network (NTP)");
 	add_section(NULL);
 	add_nav(A_PAGE, PG_TZREG, IC_NONE, "Time zone", tz_cur, NULL);
+	if (wz && !tz_busy && !tz_status[0]) add_note("Choose your time zone: the clock is set from the network once Wi‑Fi is on.");
 	if (tz_busy) add_note("Setting the time zone…");
 	add_note(tz_status);
 }
@@ -4895,6 +4896,10 @@ static void activate(row *r, float lx, float ly)
 		tz_busy = 1;
 		snprintf(tz_cur, sizeof tz_cur, "%s", z);
 		run_sh(tz_done, T_TZ, 0, J_ERR, "timedatectl set-timezone \"$1\" 2>/dev/null || exec sudo -n timedatectl set-timezone \"$1\"", z, NULL);
+		if (wz) {                       /* first-run setup: back to the Date & time step, where Next is */
+			while (depth > 1 && PAGE != PG_TIME && stack[depth - 1] != PG_TIME) { int q = nav_quiet; nav_quiet = 1; pop_page(); nav_quiet = q; }
+			if (PAGE != PG_TIME && depth > 0) pop_page();
+		}
 		break;
 	}
 	case A_AIR: air_set(!air_on); break;
