@@ -67,6 +67,7 @@ static struct {
 	int ee_on, ee_k;                     /* EasyEye night light: milux-easyeye running, its temperature */
 	int rd_on, rd_reprobe;               /* reading mode (milux-reading-mode): its state file exists; re-read all */
 	int se_on;                           /* sensors off (milux-sensors, milux-settings): its state file exists */
+	long long se_until;                  /* a milux-sensors run in flight until then (it takes a few seconds) */
 	char ssid[64], bl_name[64];
 	int set_b_want, set_b_sent, set_v_want, set_v_sent;
 	int confirm;
@@ -1053,10 +1054,12 @@ static void q_activate(int e, int longpress)
 	case QE_T0 + T_SENS:
 		/* cameras, microphone, location, auto-rotate, auto-brightness (+ radios with full privacy); long press: Settings */
 		if (longpress) { q_close(); q_run_sway("milux-settings privacy"); break; }
-		Q.se_on = !Q.se_on;
+		/* the state file decides, unless a run of ours is still in flight (a second tap then undoes the first) */
+		Q.se_on = now_ms() < Q.se_until ? !Q.se_on : !se_running();
 		q_run(Q.se_on ? "milux-sensors off" : "milux-sensors on");
-		/* full privacy also switches the radios: everything is read again once it has run */
-		Q.reprobe_at = now_ms() + 4000;
+		/* full privacy also switches the radios: everything is read again once it has run (up to ~5 s) */
+		Q.se_until = now_ms() + 8000;
+		Q.reprobe_at = Q.se_until;
 		Q.rd_reprobe = 1;
 		break;
 	case QE_T0 + T_SHOT:
