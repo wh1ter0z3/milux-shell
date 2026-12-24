@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+"""milux-lostmode: lost mode while the tablet is online (off by default; root).
+
+The owner marks the tablet lost by publishing a command SIGNED with their own Ed25519 key (laptop tool
+milux-antitheft-owner). The tablet fetches commands from one channel the owner set up (an ntfy topic, or any HTTPS
+URL serving the signed lines), checks signature, device id and sequence number, and then:
+
+  lost     lock the screen (milux-lockctl lock), switch the Find My beacon on (if keys exist), and report every run
+           (~5 min) until "found": Wi-Fi location (BeaconDB), public IP, network, battery
+  locate   one report, nothing else changes
+  found    back to normal (does NOT unlock; the owner unlocks with the PIN)
+  sound    reserved: design only, not implemented (see README.md)
+  wipe     reserved: not implemented on purpose (see README.md: plan, separate opt-in, never by default)
+
+Reports are encrypted to the owner's X25519 key before they leave the tablet; the relay sees ciphertext only.
+Nothing runs unless /etc/milux/antitheft.conf exists with enabled=1 (example: /usr/share/milux-antitheft/).
+
+  milux-lostmode poll       (timer) fetch commands, act, report while lost
+  milux-lostmode status     configuration and state
+  milux-lostmode report     build the report and print it in clear (local test, sends nothing)
+  milux-lostmode selftest   verify a signed command given on stdin (sends nothing)
+"""
+import base64, configparser, json, os, re, socket, subprocess, sys, time, urllib.error, urllib.request
+
+CONF = "/etc/milux/antitheft.conf"
+STATE_DIR = "/var/lib/milux-lostmode"
+STATE = STATE_DIR + "/state.json"
+UA = "MiLux-lostmode/0.1 (+https://github.com/wh1ter0z3)"
+BEACONDB = "https://api.beacondb.net/v1/geolocate"
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def b64d(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def b64e(b):
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def conf():
+    c = configparser.ConfigParser()
+    if not c.read(CONF):
+        return None
+    s = c["lostmode"] if c.has_section("lostmode") else None
+    if not s or s.get("enabled", "0") != "1":
+        return None
+    return s
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {"lost": False, "seq": 0, "since": None, "last_poll": 0}
+
+
+def save_state(st):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    with open(STATE + ".new", "w") as f:
+        json.dump(st, f)
+    os.rename(STATE + ".new", STATE)
+
+
+def http(url, data=None, timeout=20, headers=None):
+    h = {"User-Agent": UA}
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=data, headers=h, method="POST" if data is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+# ---- commands ---------------------------------------------------------------------------------------------------
+def verify(line, c, st):
+    """'<b64url json>.<b64url ed25519 sig>' -> command dict, or None."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    m = re.fullmatch(r"\s*([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\s*", line)
+    if not m:
+        return None
+    body, sig = b64d(m.group(1)), b64d(m.group(2))
+    try:
+        Ed25519PublicKey.from_public_bytes(b64d(c["owner_sign_pub"])).verify(sig, b"milux-antitheft-cmd-v1\0" + body)
+    except (InvalidSignature, ValueError):
+        log("rejected: bad signature")
+        return None
+    cmd = json.loads(body)
+    if cmd.get("v") != 1 or cmd.get("device") != c["device_id"]:
+        log("rejected: other device/version")
+        return None
+    if int(cmd.get("seq", 0)) <= int(st["seq"]):
+        return None  # replay or already done (quietly: old messages stay in the channel)
+    return cmd
+
+
+def fetch_lines(c, st):
+    t = c.get("transport", "ntfy")
+    if t == "ntfy":
+        base = c.get("ntfy_server", "https://ntfy.sh").rstrip("/")
+        since = st.get("ntfy_since") or "48h"
+        raw = http("%s/%s/json?poll=1&since=%s" % (base, c["command_topic"], since)).decode()
+        lines = []
+        for ln in raw.splitlines():
+            try:
+                m = json.loads(ln)
+            except ValueError:
+                continue
+            if m.get("event") == "message":
+                lines.append(m.get("message", ""))
+                st["ntfy_since"] = m.get("id")
+        return lines
+    if t == "url":
+        return http(c["command_url"]).decode().splitlines()
+    raise ValueError("transport must be ntfy or url")
+
+
+# ---- report -----------------------------------------------------------------------------------------------------
+def run(*a, timeout=20):
+    try:
+        return subprocess.run(a, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def wifi_scan():
+    out = run("nmcli", "-t", "-e", "yes", "-f", "BSSID,SSID,SIGNAL,FREQ,IN-USE", "dev", "wifi", "list", "--rescan", "yes")
+    aps, cur = [], None
+    for ln in out.splitlines():
+        f = re.split(r"(?<!\\):", ln)
+        if len(f) < 5:
+            continue
+        bssid, ssid = f[0].replace("\\:", ":").lower(), f[1].replace("\\:", ":")
+        if ssid.endswith("_nomap"):  # the owner of that network opted out of location services
+            continue
+        sig = int(f[2] or 0)
+        aps.append({"macAddress": bssid, "signalStrength": int(sig / 2 - 100), "frequency": int(f[3].split()[0] or 0)})
+        if f[4].strip() == "*":
+            cur = ssid
+    return aps, cur
+
+
+def beacondb(aps):
+    if len(aps) < 2:
+        return {"error": "fewer than 2 Wi-Fi networks"}
+    try:
+        r = json.loads(http(BEACONDB, json.dumps({"considerIp": False, "wifiAccessPoints": aps}).encode(),
+                            headers={"Content-Type": "application/json"}))
+        return {"lat": r["location"]["lat"], "lon": r["location"]["lng"], "accuracy_m": r.get("accuracy")}
+    except (urllib.error.URLError, KeyError, ValueError, OSError) as e:
+        return {"error": str(e)[:120]}
+
+
+def battery():
+    for p in ("/sys/class/power_supply/bq27520g4-0", "/sys/class/power_supply/battery"):
+        try:
+            return {"capacity": int(open(p + "/capacity").read()), "status": open(p + "/status").read().strip()}
+        except OSError:
+            pass
+    return None
+
+
+def build_report(c, st, cmd):
+    aps, ssid = wifi_scan()
+    rep = {"v": 1, "device": c["device_id"], "time": int(time.time()), "lost": st["lost"],
+           "cmd_seq": cmd.get("seq") if cmd else None, "ssid": ssid, "wifi_count": len(aps),
+           "location": beacondb(aps) if c.get("use_beacondb", "1") == "1" else None,
+           "local_ip": run("ip", "-4", "-o", "addr", "show", "scope", "global").split()[3:4],
+           "battery": battery(), "uptime_s": int(float(open("/proc/uptime").read().split()[0])),
+           "hostname": socket.gethostname()}
+    if c.get("ip_url"):
+        try:
+            rep["public_ip"] = http(c["ip_url"], timeout=10).decode().strip()[:64]
+        except (urllib.error.URLError, OSError) as e:
+            rep["public_ip"] = "error: %s" % str(e)[:80]
+    if c.get("include_bssids", "0") == "1":
+        rep["wifi"] = aps[:12]
+    return rep
+
+
+def seal(c, rep):
+    """ECIES: ephemeral X25519 + HKDF-SHA256 + ChaCha20-Poly1305 -> 'mlx1.<b64url(eph|nonce|ct)>'."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    owner = X25519PublicKey.from_public_bytes(b64d(c["owner_box_pub"]))
+    eph = X25519PrivateKey.generate()
+    ephpub = eph.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    key = HKDF(hashes.SHA256(), 32, ephpub, b"milux-antitheft-report-v1").derive(eph.exchange(owner))
+    nonce = os.urandom(12)
+    ct = ChaCha20Poly1305(key).encrypt(nonce, json.dumps(rep, separators=(",", ":")).encode(), ephpub)
+    return "mlx1." + b64e(ephpub + nonce + ct)
+
+
+def send_report(c, rep):
+    blob = seal(c, rep).encode()
+    t = c.get("transport", "ntfy")
+    if t == "ntfy":
+        url = "%s/%s" % (c.get("ntfy_server", "https://ntfy.sh").rstrip("/"), c["report_topic"])
+    else:
+        url = c["report_url"]
+    http(url, blob, headers={"Content-Type": "text/plain"})
+    log("report sent (%d bytes, encrypted)" % len(blob))
+
+
+# ---- actions ----------------------------------------------------------------------------------------------------
+def session_user():
+    out = run("loginctl", "list-sessions", "--no-legend")
+    for ln in out.splitlines():
+        f = ln.split()
+        if len(f) >= 4 and f[3] == "seat0":
+            return f[1], f[2]
+    return None, None
+
+
+def lock_screen():
+    uid, user = session_user()
+    if not user:
+        log("lock: no seat0 session")
+        return
+    env = ["env", "XDG_RUNTIME_DIR=/run/user/%s" % uid, "HOME=/home/%s" % user]
+    r = subprocess.run(["runuser", "-u", user, "--"] + env + ["milux-lockctl", "lock"], capture_output=True, text=True)
+    log("lock: %s" % ("ok" if r.returncode == 0 else r.stderr.strip()[:120]))
+
+
+def findmy_on():
+    if os.path.exists("/var/lib/milux-findmy/keys.json"):
+        subprocess.run(["systemctl", "start", "milux-findmy.service"])
+        log("Find My beacon started")
+
+
+def poll():
+    c = conf()
+    if not c:
+        return
+    st = load_state()
+    now = time.time()
+    interval = int(c.get("poll_minutes", "15")) * 60
+    if not st["lost"] and now - st.get("last_poll", 0) < interval - 30:
+        return
+    try:
+        lines = fetch_lines(c, st)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        log("fetch failed: %s" % str(e)[:120])
+        return
+    st["last_poll"] = now
+    report_cmd = None
+    for ln in lines:
+        cmd = verify(ln, c, st)
+        if not cmd:
+            continue
+        st["seq"] = int(cmd["seq"])
+        what = cmd.get("cmd")
+        log("command %s (seq %d)" % (what, st["seq"]))
+        if what == "lost":
+            st["lost"], st["since"] = True, int(now)
+            lock_screen()
+            findmy_on()
+        elif what == "found":
+            st["lost"], st["since"] = False, None
+        elif what in ("locate", "lost"):
+            pass
+        else:
+            log("command %s not supported (ignored)" % what)
+            continue
+        report_cmd = cmd
+    save_state(st)
+    if st["lost"] or (report_cmd and report_cmd.get("cmd") in ("locate", "found")):
+        if st["lost"] and c.get("relock", "1") == "1" and not report_cmd:
+            lock_screen()  # each run while lost: harmless if already locked
+        try:
+            send_report(c, build_report(c, st, report_cmd))
+        except (urllib.error.URLError, OSError) as e:
+            log("report failed: %s" % str(e)[:120])
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    if os.geteuid() != 0:
+        sys.exit("milux-lostmode: run as root")
+    if a[0] == "poll":
+        poll()
+    elif a[0] == "status":
+        c = conf()
+        print("enabled" if c else "disabled (no %s with enabled=1)" % CONF)
+        print(json.dumps(load_state()))
+    elif a[0] == "report":
+        c = conf() or sys.exit("disabled")
+        print(json.dumps(build_report(c, load_state(), None), indent=1))
+    elif a[0] == "selftest":
+        c = conf() or sys.exit("disabled")
+        for ln in sys.stdin:
+            print(verify(ln, c, {"seq": 0}))
+    else:
+        sys.exit("unknown command")
+
+
+if __name__ == "__main__":
+    main()

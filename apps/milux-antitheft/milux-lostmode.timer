@@ -1,0 +1,13 @@
+# MiLux: lost mode poll every 5 min while awake (the poll itself waits poll_minutes unless the tablet is lost).
+# Enabled by the owner: systemctl enable --now milux-lostmode.timer
+[Unit]
+Description=MiLux lost mode poll
+ConditionPathExists=/etc/milux/antitheft.conf
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target

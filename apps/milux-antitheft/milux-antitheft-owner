@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+"""milux-antitheft-owner: the owner's side of MiLux lost mode (runs on the owner's laptop, NOT the tablet).
+
+  milux-antitheft-owner init DEVICE_ID          new owner keys in ~/.config/milux-antitheft-owner/ (0600) and the
+                                                lines to put into the tablet's /etc/milux/antitheft.conf
+  milux-antitheft-owner sign lost|found|locate  print one signed command line (publish it yourself, e.g.
+                                                curl -d "$(milux-antitheft-owner sign lost)" https://ntfy.sh/<command_topic>)
+  milux-antitheft-owner decrypt [FILE]          decrypt reports ('mlx1.' lines or ntfy JSON lines) from FILE/stdin,
+                                                e.g. curl -s "https://ntfy.sh/<report_topic>/json?poll=1&since=24h" | milux-antitheft-owner decrypt
+
+Needs python3-cryptography. Keep ~/.config/milux-antitheft-owner/ private and backed up: without sign.key nobody
+(including the owner) can mark the tablet lost; without box.key the reports cannot be read.
+"""
+import base64, json, os, sys, time
+
+DIR = os.path.expanduser("~/.config/milux-antitheft-owner")
+
+
+def b64e(b):
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def b64d(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def raw_pub(k):
+    from cryptography.hazmat.primitives import serialization
+    return k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+
+def raw_priv(k):
+    from cryptography.hazmat.primitives import serialization
+    return k.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+
+
+def wfile(name, data):
+    fd = os.open(os.path.join(DIR, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(data)
+
+
+def rfile(name):
+    with open(os.path.join(DIR, name)) as f:
+        return f.read().strip()
+
+
+def init(device):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    if os.path.exists(os.path.join(DIR, "sign.key")):
+        sys.exit("keys exist in %s (delete them yourself to start over)" % DIR)
+    s, b = Ed25519PrivateKey.generate(), X25519PrivateKey.generate()
+    topic = lambda: "mlx-" + b64e(os.urandom(15)).replace("_", "x").replace("-", "y")
+    cfg = {"device_id": device, "command_topic": topic(), "report_topic": topic(), "seq": int(time.time())}
+    wfile("sign.key", b64e(raw_priv(s)))
+    wfile("box.key", b64e(raw_priv(b)))
+    wfile("owner.json", json.dumps(cfg, indent=1))
+    print("# /etc/milux/antitheft.conf on the tablet (root:root 0600):\n[lostmode]\nenabled=1\ndevice_id=%s\n"
+          "owner_sign_pub=%s\nowner_box_pub=%s\ntransport=ntfy\nntfy_server=https://ntfy.sh\ncommand_topic=%s\n"
+          "report_topic=%s\npoll_minutes=15\nuse_beacondb=1\n#ip_url=https://api.ipify.org\n"
+          % (device, b64e(raw_pub(s)), b64e(raw_pub(b)), cfg["command_topic"], cfg["report_topic"]))
+
+
+def sign(what):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    cfg = json.loads(rfile("owner.json"))
+    cfg["seq"] = max(int(cfg["seq"]) + 1, int(time.time()))
+    with open(os.path.join(DIR, "owner.json"), "w") as f:
+        json.dump(cfg, f, indent=1)
+    body = json.dumps({"v": 1, "device": cfg["device_id"], "cmd": what, "seq": cfg["seq"], "ts": int(time.time())},
+                      separators=(",", ":")).encode()
+    k = Ed25519PrivateKey.from_private_bytes(b64d(rfile("sign.key")))
+    print(b64e(body) + "." + b64e(k.sign(b"milux-antitheft-cmd-v1\0" + body)))
+
+
+def decrypt(src):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    k = X25519PrivateKey.from_private_bytes(b64d(rfile("box.key")))
+    for ln in src:
+        ln = ln.strip()
+        if ln.startswith("{"):
+            try:
+                ln = json.loads(ln).get("message", "")
+            except ValueError:
+                continue
+        if not ln.startswith("mlx1."):
+            continue
+        try:
+            raw = b64d(ln[5:])
+            eph, nonce, ct = raw[:32], raw[32:44], raw[44:]
+            key = HKDF(hashes.SHA256(), 32, eph, b"milux-antitheft-report-v1").derive(
+                k.exchange(X25519PublicKey.from_public_bytes(eph)))
+            rep = json.loads(ChaCha20Poly1305(key).decrypt(nonce, ct, eph))
+        except Exception as e:  # noqa: BLE001 - one bad line must not stop the rest
+            print("undecryptable line: %s" % e, file=sys.stderr)
+            continue
+        loc = rep.get("location") or {}
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(rep.get("time", 0)))
+        if "lat" in loc:
+            print("%s  %.5f,%.5f ±%s m  https://www.openstreetmap.org/?mlat=%.5f&mlon=%.5f#map=17/%.5f/%.5f" %
+                  (when, loc["lat"], loc["lon"], loc.get("accuracy_m"), loc["lat"], loc["lon"], loc["lat"], loc["lon"]))
+        else:
+            print("%s  no location (%s)" % (when, loc.get("error", "off")))
+        print("    " + json.dumps(rep))
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+    elif a[0] == "init" and len(a) == 2:
+        init(a[1])
+    elif a[0] == "sign" and len(a) == 2 and a[1] in ("lost", "found", "locate"):
+        sign(a[1])
+    elif a[0] == "decrypt":
+        decrypt(open(a[1]) if len(a) > 1 else sys.stdin)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

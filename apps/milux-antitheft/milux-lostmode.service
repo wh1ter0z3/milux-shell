@@ -1,0 +1,13 @@
+# MiLux: lost mode poll (does nothing without /etc/milux/antitheft.conf enabled=1)
+[Unit]
+Description=MiLux lost mode: fetch the owner's signed commands, report while lost
+After=network-online.target
+ConditionPathExists=/etc/milux/antitheft.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/milux-lostmode poll
+StateDirectory=milux-lostmode
+StateDirectoryMode=0700
+TimeoutStartSec=120
+Nice=10

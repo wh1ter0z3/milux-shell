@@ -1,0 +1,23 @@
+# /etc/milux/antitheft.conf (root:root 0600). Generate the real one on the owner's laptop with
+# 'milux-antitheft-owner init <device-id>' (it prints this file with keys and random topic names filled in).
+[lostmode]
+enabled=0
+device_id=mocha-1
+# owner's public keys (base64url, from milux-antitheft-owner init)
+owner_sign_pub=
+owner_box_pub=
+# transport: ntfy (ntfy_server + command_topic + report_topic) or url (command_url + report_url)
+transport=ntfy
+ntfy_server=https://ntfy.sh
+command_topic=
+report_topic=
+#command_url=https://example.org/milux/commands.txt
+#report_url=https://example.org/milux/report
+poll_minutes=15
+# Wi-Fi location from BeaconDB (sends nearby BSSIDs to beacondb.net, only while lost / on "locate")
+use_beacondb=1
+# public IP: an IP echo service of your choice (off when empty), e.g. https://api.ipify.org
+ip_url=
+# 1 = put up to 12 raw BSSIDs into the (encrypted) report as well
+include_bssids=0
+relock=1

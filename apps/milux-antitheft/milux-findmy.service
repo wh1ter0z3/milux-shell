@@ -1,0 +1,21 @@
+# MiLux: Find My (OpenHaystack) beacon, enabled by 'milux-findmy enable' (off by default)
+[Unit]
+Description=MiLux Find My beacon (Bluetooth LE offline-finding advertisement)
+After=bluetooth.service
+ConditionPathExists=/var/lib/milux-findmy/keys.json
+
+[Service]
+ExecStart=/usr/bin/milux-findmy run
+Restart=on-failure
+RestartSec=30
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+RestrictAddressFamilies=AF_BLUETOOTH AF_UNIX
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/milux-findmy
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
