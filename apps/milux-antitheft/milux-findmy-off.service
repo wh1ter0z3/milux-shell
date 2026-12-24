@@ -1,0 +1,5 @@
+[Unit]
+Description=MiLux Settings: turn the Find My beacon off (now and at boot; the keys are kept)
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/milux-findmy disable
