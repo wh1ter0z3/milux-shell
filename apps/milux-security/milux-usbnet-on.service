@@ -1,0 +1,5 @@
+[Unit]
+Description=MiLux Settings: turn USB networking on (172.16.42.1, kept across reboots)
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/milux/milux-security usbnet on

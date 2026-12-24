@@ -4,10 +4,13 @@
  * the connection on stdin/stdout; the caller is identified by SO_PEERCRED, never by what it sends).
  *
  * Requests (one line):
- *   STATUS                 -> "OK encrypted=<0|1> setup=<idle|staged|running|failed>"
+ *   STATUS                 -> "OK encrypted=<0|1> setup=<idle|staged|running|failed> pinset=<0|1>"
  *   CHANGE <old> <new>     check the old PIN (PAM, as root), re-wrap the fscrypt PIN protector of the home
  *                          (fscrypt metadata change-passphrase), then set the login password to the new PIN.
  *                          The protector is changed first and changed back if the password can't be set.
+ *   INIT <new>             first run of a fresh image: set the first PIN without an old one. Only while
+ *                          /etc/milux/pin-unset exists (written at image build, holding the user name; the image's
+ *                          login password is random and known to nobody) and names this user; removes it.
  *   SETUP <new>            first run: encrypt the home with this PIN. Only when the home is not encrypted yet and
  *                          a recovery passphrase was staged by the administrator (milux-encrypt-home --stage).
  *                          Starts milux-encrypt-home in its own unit (it ends the user's session).
@@ -35,6 +38,7 @@
 
 #define STATE_DIR "/run/milux-pinctl"
 #define CONF_DIR "/etc/milux/fscrypt"
+#define PIN_UNSET "/etc/milux/pin-unset"
 #define PIN_MIN 4
 #define PIN_MAX 8
 
@@ -165,6 +169,18 @@ static int encrypted(void)
 	return access(p, F_OK) == 0;
 }
 
+/* the first-run PIN is still to be chosen: PIN_UNSET exists and names this user (or nobody) */
+static int pin_unset(void)
+{
+	char line[96] = "";
+	FILE *f = fopen(PIN_UNSET, "re");
+	if (!f) return 0;
+	if (!fgets(line, sizeof line, f)) line[0] = 0;
+	fclose(f);
+	line[strcspn(line, " \t\r\n")] = 0;
+	return !line[0] || !strcmp(line, user);
+}
+
 static int fscrypt_rewrap(const char *prot, const char *from, const char *to, char *err, size_t n)
 {
 	char arg[96], input[64];
@@ -241,7 +257,25 @@ static void do_change(char *old, char *new)
 		reply("ERR fail Could not set the PIN: %.200s", err);
 		return;
 	}
+	if (pin_unset()) unlink(PIN_UNSET);
 	fprintf(stderr, "milux-pinctl: PIN changed for %s%s\n", user, enc ? " (password and fscrypt protector)" : "");
+	reply("OK");
+}
+
+static void do_init(char *new)
+{
+	if (!pin_unset()) { reply("ERR invalid A PIN is already set; use Change PIN"); return; }
+	if (encrypted()) { reply("ERR invalid Your files are already encrypted; use Change PIN"); return; }
+	if (!valid_pin(new)) { reply("ERR invalid The PIN must have %d to %d digits", PIN_MIN, PIN_MAX); return; }
+	char err[1024] = "";
+	if (set_password(new, err, sizeof err)) {
+		err[strcspn(err, "\n")] = 0;
+		fprintf(stderr, "milux-pinctl: chpasswd failed for %s: %s\n", user, err);
+		reply("ERR fail Could not set the PIN: %.200s", err);
+		return;
+	}
+	if (unlink(PIN_UNSET) && errno != ENOENT) fprintf(stderr, "milux-pinctl: cannot remove " PIN_UNSET ": %s\n", strerror(errno));
+	fprintf(stderr, "milux-pinctl: first PIN set for %s\n", user);
 	reply("OK");
 }
 
@@ -263,6 +297,7 @@ static const char *setup_state(void)
 static void do_setup(char *new)
 {
 	if (encrypted()) { reply("ERR invalid Your files are already encrypted; use Change PIN"); return; }
+	if (pin_unset()) { reply("ERR invalid Choose your PIN first"); return; }
 	if (!valid_pin(new)) { reply("ERR invalid The PIN must have %d to %d digits", PIN_MIN, PIN_MAX); return; }
 	const char *st = setup_state();
 	if (!strcmp(st, "running")) { reply("ERR busy Encryption is already running"); return; }
@@ -317,11 +352,15 @@ int main(void)
 	char *save = NULL, *cmd = strtok_r(line, " ", &save);
 	if (!cmd) { reply("ERR invalid empty request"); return 1; }
 	if (!strcmp(cmd, "STATUS")) {
-		reply("OK encrypted=%d setup=%s", encrypted(), setup_state());
+		reply("OK encrypted=%d setup=%s pinset=%d", encrypted(), setup_state(), !pin_unset());
 	} else if (!strcmp(cmd, "CHANGE")) {
 		char *old = strtok_r(NULL, " ", &save), *new = strtok_r(NULL, " ", &save);
 		if (!old || !new) reply("ERR invalid usage: CHANGE <old> <new>");
 		else do_change(old, new);
+	} else if (!strcmp(cmd, "INIT")) {
+		char *new = strtok_r(NULL, " ", &save);
+		if (!new) reply("ERR invalid usage: INIT <new>");
+		else do_init(new);
 	} else if (!strcmp(cmd, "SETUP")) {
 		char *new = strtok_r(NULL, " ", &save);
 		if (!new) reply("ERR invalid usage: SETUP <new>");

@@ -1,0 +1,5 @@
+[Unit]
+Description=MiLux Settings: turn USB networking off (kept across reboots)
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/milux/milux-security usbnet off

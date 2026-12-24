@@ -17,6 +17,7 @@ device details come from one configuration file (see [Device configuration](#dev
 | `ui/` | `milux-shell` | Sxmo hooks, helper scripts, sway snippets, boot orientation, GeoClue config, `milux-shell-setup` |
 | `apps/milux-home/` | `milux-home` | home screen (wallpaper, clock, battery and radio cards, app grid, dock), quick settings panel, volume/brightness OSD, day/night theme (`milux-theme`) |
 | `apps/milux-lock/` | `milux-lock` | PIN lock screen, greetd greeter, PIN changes, fscrypt home encryption |
+| `apps/milux-security/` | `milux-security` | network defaults: key-only SSH firewalled unless Remote access is on, USB networking only in developer mode, the 10-minute password window |
 | `apps/milux-settings/` | `milux-settings` | settings: wallpaper, display, Wi-Fi, Bluetooth, sound, battery, PIN and encryption, about |
 | `apps/milux-videos/` | `milux-videos` | touch video library and player (GStreamer); `wip-online-tab/` is a parked online tab, reference only |
 | `apps/milux-camera/` | `milux-camera` | V4L2 camera app for devices whose capture nodes deliver YUV420 (hardware ISP) |

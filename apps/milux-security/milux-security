@@ -1,0 +1,119 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# milux-security: the root side of MiLux's network defaults (run by systemd units; not meant to be run by hand).
+#
+#   firewall-sync        fill the MiLux nftables sets from the current state: TCP 22 while sshd runs, usb0 while
+#                        USB networking is on (/etc/milux/usbnet). Run after nftables (re)loads its rules.
+#   ssh-port on|off      open / close TCP 22 (sshd.service's ExecStartPost / ExecStopPost)
+#   require-pin          fails while the first-run PIN is not set yet (/etc/milux/pin-unset): no remote access
+#                        before the owner has chosen a PIN
+#   usbnet on|off|boot|status
+#                        USB networking (the gadget's usb0 at 172.16.42.1 with unudhcpd): on/off from
+#                        Settings > Developer options (polkit-allowed units milux-usbnet-on/-off), boot applies the
+#                        saved state (off unless /etc/milux/usbnet exists)
+#   ssh-password SECONDS | end
+#                        allow SSH password logins for SECONDS (to copy a key with ssh-copy-id), then key-only again
+#                        (milux-ssh-password.service; sshd reloads, open sessions stay)
+set -u
+T="inet filter"
+PINUNSET=/etc/milux/pin-unset
+USBFLAG=/etc/milux/usbnet
+PWCONF=/run/milux-ssh/10-password.conf
+
+log() { echo "milux-security: $*" >&2; logger -t milux-security "$*" 2>/dev/null || true; }
+have_sets() { nft list set $T milux_remote_tcp >/dev/null 2>&1; }
+
+ssh_port() {
+	have_sets || return 0                     # MiLux rules not loaded (nftables off): nothing to do
+	if [ "$1" = on ]; then nft add element $T milux_remote_tcp '{ 22 }'
+	else nft delete element $T milux_remote_tcp '{ 22 }' 2>/dev/null || true; fi
+}
+
+usb_if() {
+	have_sets || return 0
+	if [ "$1" = on ]; then nft add element $T milux_dev_if '{ "usb0" }'
+	else nft delete element $T milux_dev_if '{ "usb0" }' 2>/dev/null || true; fi
+}
+
+firewall_sync() {
+	have_sets || return 0
+	nft flush set $T milux_remote_tcp
+	nft flush set $T milux_dev_if
+	if systemctl -q is-active sshd.service; then ssh_port on; fi
+	if [ -e "$USBFLAG" ]; then usb_if on; fi
+}
+
+# the configfs gadget the initramfs set up (pmOS: g1 with ncm.usb0); bind / unbind it from the USB controller
+gadget_bind() {
+	for g in /sys/kernel/config/usb_gadget/*/; do
+		[ -e "$g/UDC" ] || continue
+		if [ "$1" = on ]; then
+			[ -n "$(cat "$g/UDC" 2>/dev/null)" ] && continue
+			udc=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+			[ -n "$udc" ] && echo "$udc" > "$g/UDC"
+		else
+			[ -n "$(cat "$g/UDC" 2>/dev/null)" ] && echo "" > "$g/UDC"
+		fi
+	done
+	return 0
+}
+
+usbnet() {
+	case $1 in
+	on)
+		mkdir -p /etc/milux
+		echo "on since $(date '+%F %T') (Settings > Developer options)" > "$USBFLAG"
+		usb_if on
+		gadget_bind on
+		systemctl start unudhcpd@usb0.service 2>/dev/null || true
+		log "USB networking on"
+		;;
+	off|boot)
+		if [ "$1" = boot ] && [ -e "$USBFLAG" ]; then usb_if on; return 0; fi
+		[ "$1" = off ] && rm -f "$USBFLAG"
+		usb_if off
+		systemctl stop unudhcpd@usb0.service 2>/dev/null || true
+		gadget_bind off
+		[ "$1" = off ] && log "USB networking off"
+		;;
+	status) if [ -e "$USBFLAG" ]; then echo on; else echo off; fi ;;
+	*) exit 2 ;;
+	esac
+}
+
+reload_sshd() { systemctl -q is-active sshd.service && systemctl reload sshd.service; return 0; }
+
+ssh_password() {
+	case $1 in
+	end)
+		[ -e "$PWCONF" ] || return 0
+		rm -f "$PWCONF"
+		reload_sshd
+		log "SSH password logins off again (key only)"
+		;;
+	*[!0-9]*|'') exit 2 ;;
+	*)
+		[ ! -e "$PINUNSET" ] || { echo "Choose your PIN first (Settings > Security & lock screen)" >&2; exit 1; }
+		mkdir -p "${PWCONF%/*}"
+		chmod 755 "${PWCONF%/*}"
+		printf '# milux-ssh-password.service: removed when the service ends\nPasswordAuthentication yes\n' > "$PWCONF"
+		reload_sshd
+		log "SSH password logins allowed for $1 s"
+		sleep "$1"
+		;;
+	esac
+}
+
+case "${1:-}" in
+firewall-sync) firewall_sync ;;
+ssh-port) ssh_port "${2:-}" ;;
+require-pin)
+	if [ -e "$PINUNSET" ]; then
+		echo "Remote access stays off until a PIN is set (Settings > Security & lock screen)" >&2
+		exit 1
+	fi ;;
+usbnet) usbnet "${2:-}" ;;
+ssh-password) ssh_password "${2:-}" ;;
+*) sed -n '4,/^set -u/s/^# \{0,1\}//p' "$0" | sed '$d'; exit 2 ;;
+esac

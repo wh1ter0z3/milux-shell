@@ -1,0 +1,30 @@
+#!/usr/sbin/nft -f
+# MiLux (milux-security): on top of postmarketOS's firewall (default drop for incoming, established/related, ICMP,
+# DHCPv6 client, the hotspot's DHCP/DNS server ports). Loaded before the other /etc/nftables.d snippets, so these
+# rules come first in the input chain:
+#   - SSH (TCP 22) only while the SSH server runs (Settings > Remote access); openssh-nftrules' "accept SSH"
+#     further down is never reached. milux-security keeps the set in step with sshd.service.
+#   - USB networking (usb*) only while it is on in Settings > Developer options; postmarketOS accepts everything
+#     from usb* (51_usb_inet.nft) and the DHCP server on it (10_dhcp.nft).
+# Open connections are not cut (established/related is accepted before these rules).
+table inet filter {
+	set milux_remote_tcp {
+		type inet_service
+		comment "TCP ports open from the network: 22 while sshd runs"
+	}
+
+	set milux_dev_if {
+		type ifname
+		comment "interfaces of developer mode: usb0 while USB networking is on"
+	}
+
+	chain input {
+		iifname "usb*" iifname != @milux_dev_if drop comment "MiLux: USB networking only in developer mode"
+		tcp dport @milux_remote_tcp accept comment "MiLux: SSH while Remote access is on"
+		tcp dport 22 drop comment "MiLux: no SSH while Remote access is off"
+	}
+
+	chain forward {
+		iifname "usb*" iifname != @milux_dev_if drop comment "MiLux: USB networking only in developer mode"
+	}
+}

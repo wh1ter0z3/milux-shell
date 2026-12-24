@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# Installed on a running tablet (an update, not an image build): keep USB networking on as it always was there; a
+# new image starts with it off (image/customize-rootfs.sh). The firewall rules apply at the next nftables load
+# (boot or `systemctl reload nftables`), the SSH settings at the next sshd reload.
+if [ -d /run/systemd/system ] && [ ! -e /etc/milux/usbnet ]; then
+	mkdir -p /etc/milux
+	echo "kept on when milux-security was installed on a running system" > /etc/milux/usbnet
+fi
+systemctl enable milux-usbnet.service >/dev/null 2>&1
+[ -d /run/systemd/system ] && systemctl daemon-reload >/dev/null 2>&1
+exit 0

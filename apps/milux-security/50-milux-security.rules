@@ -1,0 +1,14 @@
+// MiLux (milux-security): wheel users of the local, active session may start the units behind Settings' switches
+// for USB networking (Developer options) and the 10-minute SSH password window (Remote access), and stop the
+// latter early. Not over SSH (subject.local), no password, no sudo.
+polkit.addRule(function(action, subject) {
+	if (action.id != "org.freedesktop.systemd1.manage-units" ||
+	    !subject.isInGroup("wheel") || !subject.local || !subject.active)
+		return polkit.Result.NOT_HANDLED;
+	var unit = action.lookup("unit"), verb = action.lookup("verb");
+	if (verb == "start" && (unit == "milux-usbnet-on.service" || unit == "milux-usbnet-off.service"))
+		return polkit.Result.YES;
+	if ((verb == "start" || verb == "stop") && unit == "milux-ssh-password.service")
+		return polkit.Result.YES;
+	return polkit.Result.NOT_HANDLED;
+});

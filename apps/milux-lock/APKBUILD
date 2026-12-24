@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-lock
 pkgver=0.1
-pkgrel=11
+pkgrel=12
 pkgdesc="MiLux PIN lock screen and greetd greeter, PIN changes and fscrypt home encryption"
 url="https://postmarketos.org"
 arch="all"
@@ -24,7 +24,7 @@ package() {
 }
 sha512sums="
 a68943cdc152eee3674bf43fadc8cd3b186d5a46a2998f4aebccfa2a9e946282288b6b7afe3695a712ae2275fdd8cdca75ff9aafa4852ab27c77cde9fa243c16  milux-lock.c
-7a762d94811c440bdcf59b8ca3fa445cc017d9baa2b0065064d178b3152a8b2da211add6bc52708aff3202f8032fde1e35b80eb847c7cd8078ecf32edfe4e378  milux-pinctl.c
+d893ed2b3f155ca2a231b7d241f53d33f25795a1e7a7d2579e0b692dfe2d36dedba9956ddf20c95fdf2cbc2ae2601fd88fdda2f1185b8abbdcb2968c4204662e  milux-pinctl.c
 84a8a1f168bd24f891a39f394bcac23ea7351f49b719a48c7d6890d05f8dc9450fd760f19095d31145e008bb6a667d4bf7272612e10095eaeb3bc3f66c646823  milux-ext4-encrypt.c
 99082b1e3d0177dc18ad39cd6b9bd680078602487fa8c1a2c9ec3ad9c2d65697107cdbe726fefdb7c694c828e88deb2b770a3b768bb46a180ea2be161995543d  Makefile
 0d80cfb389b3af0cc92a9331ab84aa8a0fa3b2a47d2c1bc3c6f9ecd4cd37fbc6d30a92f550d53de1c38a90efdfa541f8646d9521f29a997ad778ddb824b650be  milux-lockctl

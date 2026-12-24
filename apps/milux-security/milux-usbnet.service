@@ -1,0 +1,11 @@
+[Unit]
+Description=MiLux: USB networking off unless it is on in Settings > Developer options
+After=usb-gadget.target nftables.service
+Before=unudhcpd@usb0.service sshd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/milux/milux-security usbnet boot
+
+[Install]
+WantedBy=multi-user.target

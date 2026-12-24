@@ -919,7 +919,7 @@ static struct { int want, sent, busy; } co[CO_N] = { { -1, -1, 0 }, { -1, -1, 0 
 enum { T_BL, T_ROT, T_ROTSET, T_WRADIO, T_WLIST, T_WSAVED, T_WDEV, T_WSCAN, T_WACT, T_BTSHOW, T_BTDEV, T_BTPAIRED, T_BTCONN,
 	T_BTSCAN, T_BTACT, T_SVOL, T_SMUTE, T_SINKS, T_SRC, T_SSET, T_PROF, T_THUMBS, T_RELOAD, T_PINST, T_PINREQ, T_LOCKSET, T_PICON,
 	T_GEO, T_LOCSET, T_TZ, T_AIR, T_RA, T_SSHSET, T_REACH, T_DAQ, T_DASET, T_DND, T_DNDSET, T_DU, T_CLEAR, T_KBD, T_UPD, T_DEVMODE,
-	T_LOG, T_MIC };
+	T_LOG, T_MIC, T_SSHPW, T_SSHKEY, T_USBNET };
 
 static void refresh_page(int pg);
 static void push_page(int pg);
@@ -1806,10 +1806,10 @@ static void load_logo(void)
  * the socket by a forked child of this process. */
 #define PIN_MIN 4
 #define PIN_MAX 8
-enum { PM_CHANGE, PM_SETUP };
+enum { PM_CHANGE, PM_SETUP, PM_INIT };     /* PM_INIT: the first PIN of a fresh image (no old one; milux-pinctl INIT) */
 enum { PS_CUR, PS_NEW, PS_CONFIRM, PS_WORKING, PS_DONE };
 static struct {
-	int known, encrypted, lock_on, mode, stage, err;
+	int known, encrypted, lock_on, mode, stage, err, pinset;     /* pinset: 0 while the image's first PIN is unset */
 	char setup[16], cur[PIN_MAX + 1], nw[PIN_MAX + 1], entry[PIN_MAX + 1], msg[200];
 } pn;
 static char pin_req[64];
@@ -1871,9 +1871,11 @@ static void pin_lock_conf(char *p, size_t n)
 static void pinst_done(int tag, int arg, int status, char *out)
 {
 	(void)tag; (void)arg; (void)status;
-	int e = 0;
+	int e = 0, ps = 1;                     /* older milux-pinctl: no pinset field, a PIN is set */
 	char st[16] = "";
-	if (sscanf(out, "OK encrypted=%d setup=%15s", &e, st) == 2) { pn.encrypted = e; snprintf(pn.setup, sizeof pn.setup, "%s", st); pn.known = 1; }
+	if (sscanf(out, "OK encrypted=%d setup=%15s pinset=%d", &e, st, &ps) >= 2) {
+		pn.encrypted = e; snprintf(pn.setup, sizeof pn.setup, "%s", st); pn.known = 1; pn.pinset = ps;
+	}
 	else { pn.known = -1; snprintf(pn.msg, sizeof pn.msg, "%s", out); pn.msg[strcspn(pn.msg, "\n")] = 0; }
 }
 
@@ -1903,7 +1905,9 @@ static void pinreq_done(int tag, int arg, int status, char *out)
 		pn.stage = PS_DONE;
 		snprintf(pn.msg, sizeof pn.msg, "%s", arg == PM_SETUP ?
 			"Encryption has started. Your session closes in a moment; the files are copied into an encrypted folder "
-			"(a few minutes), then the PIN screen appears: enter your new PIN." : "Your PIN has been changed.");
+			"(a few minutes), then the PIN screen appears: enter your new PIN." : arg == PM_INIT ?
+			"Your PIN is set. It unlocks the lock screen and is your password for sudo." : "Your PIN has been changed.");
+		if (arg == PM_INIT) pn.pinset = 1;
 		pin_refresh();
 		return;
 	}
@@ -1918,7 +1922,7 @@ static void pinreq_done(int tag, int arg, int status, char *out)
 		snprintf(pn.msg, sizeof pn.msg, "Too many attempts. Try again in %ld s", s < 1 ? 1 : s);
 	} else {
 		const char *sp = strchr(m, ' ');
-		pn.stage = arg == PM_SETUP ? PS_NEW : PS_CUR; pn.err = 1;
+		pn.stage = arg == PM_CHANGE ? PS_CUR : PS_NEW; pn.err = 1;
 		snprintf(pn.msg, sizeof pn.msg, "%s", sp ? sp + 1 : m);
 	}
 }
@@ -1927,7 +1931,7 @@ static void pin_start(int mode)
 {
 	pin_wipe();
 	pn.mode = mode;
-	pn.stage = mode == PM_SETUP ? PS_NEW : PS_CUR;
+	pn.stage = mode == PM_CHANGE ? PS_CUR : PS_NEW;
 	pn.err = 0; pn.msg[0] = 0;
 	push_page(PG_PINPAD);
 }
@@ -1954,6 +1958,7 @@ static void pin_submit(void)
 			break;
 		}
 		if (pn.mode == PM_SETUP) snprintf(pin_req, sizeof pin_req, "SETUP %s\n", pn.nw);
+		else if (pn.mode == PM_INIT) snprintf(pin_req, sizeof pin_req, "INIT %s\n", pn.nw);
 		else snprintf(pin_req, sizeof pin_req, "CHANGE %s %s\n", pn.cur, pn.nw);
 		pin_wipe();
 		pn.stage = PS_WORKING;
@@ -2148,7 +2153,7 @@ static void air_set(int on)
  * Stay reachable: ~/.config/milux/reachable + the kernel wakelock milux_reachable (sxmo_wakelock.sh, Sxmo's doas rule),
  * taken again at login by sxmo_hook_start.sh: the tablet never suspends, so Wi-Fi stays up with the screen off (power
  * saving on the BCM4354 is off anyway: device-xiaomi-mocha's NetworkManager config). */
-static struct { int active, enabled, busy, reach, lock, wd, usb; char v4[64], v6[80], usb4[64], status[200]; } ra = { .active = -1, .enabled = -1, .wd = -1 };
+static struct { int active, enabled, busy, reach, lock, wd, usb, pw, nkeys; char v4[64], v6[80], usb4[64], status[200], pwend[16], keymsg[200]; } ra = { .active = -1, .enabled = -1, .wd = -1, .nkeys = -1 };
 
 static void ra_cb(int tag, int arg, int status, char *out)
 {
@@ -2160,6 +2165,17 @@ static void ra_cb(int tag, int arg, int status, char *out)
 		else if (!strncmp(l, "en ", 3)) ra.enabled = !strcmp(l + 3, "enabled");
 		else if (!strncmp(l, "wd ", 3)) ra.wd = !strcmp(l + 3, "active") ? 1 : !strcmp(l + 3, "inactive") || !strcmp(l + 3, "failed") ? 0 : -1;
 		else if (!strncmp(l, "usb ", 4)) ra.usb = atoi(l + 4) == 1;
+		else if (!strncmp(l, "pw ", 3)) {            /* "pw active 13:02:11": the password window, started at */
+			char st[16] = "", t0[16] = "";
+			int hh, mm, ss;
+			sscanf(l + 3, "%15s %15s", st, t0);
+			ra.pw = !strcmp(st, "active") || !strcmp(st, "activating");
+			ra.pwend[0] = 0;
+			if (ra.pw && sscanf(t0, "%d:%d:%d", &hh, &mm, &ss) == 3) {
+				int e = (hh * 3600 + mm * 60 + ss + 600) % 86400;
+				snprintf(ra.pwend, sizeof ra.pwend, "%02d:%02d", e / 3600, e / 60 % 60);
+			}
+		}
 		else {
 			char ifn[32], fam[16], addr[80];                 /* ip -o addr: "3: wlan0    inet 10.0.0.2/24 brd ... scope global ..." */
 			if (sscanf(l, "%*s %31s %15s %79s", ifn, fam, addr) != 3) continue;
@@ -2184,6 +2200,19 @@ static void ra_read_reach(void)
 	ra.lock = strstr(wl, "milux_reachable") != NULL;
 }
 
+/* keys that may log in: the lines of ~/.ssh/authorized_keys that look like a public key */
+static void ra_keys(void)
+{
+	char p[PATH_MAX], line[8192];
+	snprintf(p, sizeof p, "%s/.ssh/authorized_keys", homedir);
+	FILE *f = fopen(p, "re");
+	ra.nkeys = 0;
+	if (!f) return;
+	while (fgets(line, sizeof line, f))
+		if (strstr(line, "ssh-") || strstr(line, "ecdsa-") || strstr(line, "sk-")) ra.nkeys++;
+	fclose(f);
+}
+
 static void ra_refresh(void)
 {
 	ra_read_reach();
@@ -2191,7 +2220,11 @@ static void ra_refresh(void)
 		run_sh(ra_cb, T_RA, 0, 0, "echo \"ssh $(systemctl is-active sshd.service 2>/dev/null)\"; "
 			"echo \"en $(systemctl is-enabled sshd.service 2>/dev/null)\"; "
 			"echo \"wd $(systemctl is-active mocha-wifi-watchdog.service 2>/dev/null)\"; "
-			"echo \"usb $(cat /sys/class/net/usb0/carrier 2>/dev/null)\"; ip -o addr show 2>/dev/null", NULL);
+			"echo \"usb $(cat /sys/class/net/usb0/carrier 2>/dev/null)\"; "
+			"echo \"pw $(systemctl is-active milux-ssh-password.service 2>/dev/null) "
+			"$(systemctl show -P ExecMainStartTimestamp milux-ssh-password.service 2>/dev/null | cut -d' ' -f3)\"; "
+			"ip -o addr show 2>/dev/null", NULL);
+	ra_keys();
 }
 
 static void ssh_done(int tag, int arg, int status, char *out)
@@ -2226,6 +2259,53 @@ static void reach_set(int on)
 	else unlink(p);
 	ra.reach = on;
 	run(reach_done, T_REACH, on, J_ERR, "sxmo_wakelock.sh", on ? "lock" : "unlock", "milux_reachable", on ? "infinite" : NULL, NULL);
+}
+
+/* SSH password logins for 10 minutes (milux-ssh-password.service, polkit: start/stop): long enough for ssh-copy-id;
+ * otherwise sshd only takes keys (milux-security's sshd_config.d/40-milux.conf) */
+static void sshpw_done(int tag, int arg, int status, char *out)
+{
+	(void)tag;
+	if (status) {
+		char l[160];
+		last_line(out, l, sizeof l);
+		snprintf(ra.status, sizeof ra.status, "Couldn’t %s password login: %s", arg ? "allow" : "end", l[0] ? l : "error");
+	} else ra.status[0] = 0;
+	ra_refresh();
+}
+
+static void sshpw_set(int on)
+{
+	if (job_running(T_SSHPW)) return;
+	run(sshpw_done, T_SSHPW, on, J_ERR, "systemctl", on ? "start" : "stop", "milux-ssh-password.service", NULL);
+}
+
+/* a public key from the clipboard (wl-paste) into ~/.ssh/authorized_keys: one line, a known key type, not there yet */
+static void sshkey_done(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg;
+	char l[200];
+	last_line(out, l, sizeof l);
+	snprintf(ra.keymsg, sizeof ra.keymsg, "%s", l[0] ? l : status ? "Couldn’t add the key" : "Key added");
+	ra_keys();
+	dirty = 1;
+}
+
+static void sshkey_add(void)
+{
+	if (job_running(T_SSHKEY)) return;
+	ra.keymsg[0] = 0;
+	run_sh(sshkey_done, T_SSHKEY, 0, J_ERR,
+		"set -f\n"
+		"k=$(wl-paste -n 2>/dev/null | head -c 16384 | tr -d '\\r' | head -n 1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')\n"
+		"case $k in \"ssh-ed25519 \"*|\"ssh-rsa \"*|\"ecdsa-sha2-\"*|\"sk-ssh-ed25519@openssh.com \"*|\"sk-ecdsa-sha2-\"*) ;;\n"
+		"*) echo 'The clipboard holds no public key: copy the one line of your id_ed25519.pub'; exit 1 ;; esac\n"
+		"if command -v ssh-keygen >/dev/null && ! printf '%s\\n' \"$k\" | ssh-keygen -l -f - >/dev/null 2>&1; then echo 'That is not a valid public key'; exit 1; fi\n"
+		"umask 077; mkdir -p \"$HOME/.ssh\" && chmod 700 \"$HOME/.ssh\" || exit 1\n"
+		"f=\"$HOME/.ssh/authorized_keys\"\n"
+		"set -- $k\n"
+		"if [ -f \"$f\" ] && grep -qF -- \"$2\" \"$f\"; then echo 'This key is already there'; exit 0; fi\n"
+		"printf '%s\\n' \"$k\" >> \"$f\" && chmod 600 \"$f\" && echo \"Key added: ${3:-$1}\"\n", NULL);
 }
 
 /* ================= default apps ================= */
@@ -2604,6 +2684,29 @@ static void devopts_set(int on)
 	devopts = on;
 }
 
+/* USB networking (usb0, 172.16.42.1, DHCP for the computer): off unless switched on here; milux-security's
+ * milux-usbnet-on/-off units (polkit) bind/unbind the USB gadget and open/close usb0 in the firewall. The state is
+ * /etc/milux/usbnet (kept across reboots). Turning developer options off turns it off too. */
+static int usbnet_on(void) { return access("/etc/milux/usbnet", F_OK) == 0; }
+static char usbnet_msg[200];
+
+static void usbnet_done(int tag, int arg, int status, char *out)
+{
+	(void)tag;
+	if (status) {
+		char l[160];
+		last_line(out, l, sizeof l);
+		snprintf(usbnet_msg, sizeof usbnet_msg, "Couldn’t turn USB networking %s: %s", arg ? "on" : "off", l[0] ? l : "error");
+	} else usbnet_msg[0] = 0;
+	dirty = 1;
+}
+
+static void usbnet_set(int on)
+{
+	if (job_running(T_USBNET)) return;
+	run(usbnet_done, T_USBNET, on, J_ERR, "systemctl", "start", on ? "milux-usbnet-on.service" : "milux-usbnet-off.service", NULL);
+}
+
 static int devmode_on(void)
 {
 	char p[PATH_MAX];
@@ -2705,7 +2808,7 @@ enum { A_NONE, A_PAGE, A_WALL, A_BL, A_ROT, A_NOIDLE, A_NOSUSP, A_WRADIO, A_WSCA
 	A_PWCONNECT, A_FIELD, A_BTPOWER, A_BTSCAN, A_BTDEV, A_BTCONNECT, A_BTDISC, A_BTREMOVE, A_BTPAIR, A_VOL, A_MUTE, A_MIC, A_MICMUTE, A_PROF,
 	A_PINCHANGE, A_PINSETUP, A_LOCK, A_PINKEY, A_THEME, A_LOC, A_GEOFIND, A_WXCLEAR, A_AUTOBL, A_WZNEXT, A_WZDONE, A_TZREG, A_TZ,
 	A_AIR, A_SSH, A_REACH, A_DACAT, A_DAPP, A_DND, A_NTCLEAR, A_STCLEAR, A_STYES, A_STNO, A_KBH, A_KBLAY, A_UPCHECK, A_UPAPPLY,
-	A_VERTAP, A_DEVOPTS, A_DEVMODE, A_DEVLOG };
+	A_VERTAP, A_DEVOPTS, A_DEVMODE, A_DEVLOG, A_PININIT, A_SSHPW, A_SSHKEY, A_USBNET };
 typedef struct {
 	int type, act, arg, icon, on, val, dis, style, sig, lock;
 	char t[128], s[480], v[200];
@@ -2831,7 +2934,7 @@ static void build_main(void)
 	}
 	add_section("Security & privacy");
 	add_nav(A_PAGE, PG_PIN, IC_LOCK, "Security & lock screen",
-		pn.known == 1 ? (pn.encrypted ? (pn.lock_on ? "Files encrypted · lock on" : "Files encrypted") : (pn.lock_on ? "Lock on · files not encrypted" : "Not set up")) : "", NULL);
+		pn.known == 1 && !pn.pinset ? "No PIN yet · choose one" : pn.known == 1 ? (pn.encrypted ? (pn.lock_on ? "Files encrypted · lock on" : "Files encrypted") : (pn.lock_on ? "Lock on · files not encrypted" : "Not set up")) : "", NULL);
 	add_nav(A_PAGE, PG_PRIV, IC_PRIV, "Privacy & location", loc.on ? "Wi‑Fi location on" : "Location off", NULL);
 	add_section(NULL);
 	{
@@ -2885,6 +2988,15 @@ static void build_main(void)
 
 static void build_pin(void)
 {
+	if (pn.known == 1 && !pn.pinset) {      /* fresh image: no PIN yet (the login password is random, known to nobody) */
+		add_section("PIN");
+		add_info("Login and lock screen", "No PIN yet");
+		add_section(NULL);
+		add_button(A_PININIT, 0, "Choose your PIN", 1, 0);
+		add_note("Choose a PIN of 4 to 8 digits. It unlocks the lock screen, is your password for sudo and has to be "
+			"set before Remote access (SSH) can be turned on. The lock screen and encryption can be set up once it is set.");
+		return;
+	}
 	add_section("PIN");
 	add_info("Login and lock screen", "PIN (4–8 digits)");
 	add_info("Your files", pn.known == 1 ? (pn.encrypted ? "Encrypted" : "Not encrypted") : pn.known < 0 ? "Unknown" : "…");
@@ -2921,7 +3033,7 @@ static void build_welcome(void)
 	snprintf(rows[nrows - 1].s, sizeof rows[0].s, "Linux for the Xiaomi Mi Pad 1");
 	add_section(NULL);
 	add_note("A few steps to get the tablet ready: Wi‑Fi, your PIN, light or dark look and a wallpaper. "
-		"Every step can be skipped and changed later in Settings.");
+		"Every step but the PIN can be skipped, and all of it can be changed later in Settings.");
 	add_section(NULL);
 	add_button(A_WZNEXT, 0, "Get started", 1, 0);
 }
@@ -2941,6 +3053,7 @@ static void build_done(void)
 static void wz_next(void)
 {
 	int i = wz_step(PAGE);
+	if (PAGE == PG_PIN && pn.known == 1 && !pn.pinset) return;
 	if (i >= 0 && i + 1 < WZ_N) push_page(wz_steps[i + 1]);
 }
 
@@ -3267,10 +3380,12 @@ static void build_tz(void)
 static void build_remote(void)
 {
 	char s[200];
+	int nopin = pn.known == 1 && !pn.pinset;
 	add_section("SSH");
 	if (ra.active < 0) snprintf(s, sizeof s, "Checking…");
+	else if (nopin && !ra.active) snprintf(s, sizeof s, "Choose your PIN first (Security & lock screen)");
 	else snprintf(s, sizeof s, "%s", ra.active ? (ra.enabled > 0 ? "Running · starts with the tablet" : "Running") : "Off");
-	add_toggle(A_SSH, "SSH server", s, ra.active > 0, ra.active < 0 || ra.busy);
+	add_toggle(A_SSH, "SSH server", s, ra.active > 0, ra.active < 0 || ra.busy || (nopin && !ra.active));
 	add_toggle(A_REACH, "Stay reachable when the screen is off", ra.reach ? (ra.lock ? "The tablet does not sleep; Wi‑Fi stays connected" : "On · waiting for the wakelock") : "Off · the tablet may sleep with the screen off", ra.reach, job_running(T_REACH));
 	if (ra.reach) add_note("The tablet stays awake with the screen off, which uses more battery.");
 	add_note(ra.status);
@@ -3285,8 +3400,18 @@ static void build_remote(void)
 		if (ip) { snprintf(s, sizeof s, "ssh %s@%s", u ? u : "user", ip); add_info("From a computer", s); }
 	}
 	if (ra.wd >= 0) add_info("Wi‑Fi watchdog", ra.wd ? "On · reconnects after a drop" : "Off");
-	add_note("Connect from a computer on the same network. Log in with your password, or add your computer's key to "
-		"~/.ssh/authorized_keys (ssh-copy-id).");
+	add_section("Keys");
+	snprintf(s, sizeof s, "%d", ra.nkeys < 0 ? 0 : ra.nkeys);
+	add_info("Computers that can log in", ra.nkeys > 0 ? s : "None yet");
+	add_button(A_SSHKEY, 0, job_running(T_SSHKEY) ? "Adding…" : "Add a key from the clipboard", 0, job_running(T_SSHKEY));
+	add_note(ra.keymsg);
+	if (ra.active > 0 && !nopin) {
+		if (ra.pw) snprintf(s, sizeof s, "Password login is on until %s · tap to end it now", ra.pwend[0] ? ra.pwend : "10 minutes after it started");
+		add_button(A_SSHPW, 0, ra.pw ? s : "Allow password login for 10 minutes", 0, job_running(T_SSHPW));
+	}
+	add_note("Only computers whose public key is in ~/.ssh/authorized_keys can log in; passwords are not accepted. "
+		"To add your computer: copy its public key (the one line of ~/.ssh/id_ed25519.pub) to the tablet's clipboard and "
+		"tap Add, or allow password login for 10 minutes and run ssh-copy-id with the address above (your PIN is the password).");
 }
 
 static void build_defapps(void)
@@ -3432,9 +3557,13 @@ static void build_dev(void)
 	add_toggle(A_NOSUSP, "Prevent suspend", "The tablet stays awake with the screen off", nosuspend, 0);
 	add_toggle(A_NOIDLE, "Keep screen on", "Never dim, lock or turn off the screen when idle", noidle, 0);
 	add_section("Networking");
-	if (ra.usb4[0]) snprintf(s, sizeof s, "%s · %s", ra.usb4, ra.usb ? "cable connected" : "no cable");
-	else snprintf(s, sizeof s, "Not configured");
-	add_info("USB networking", s);
+	if (!usbnet_on()) snprintf(s, sizeof s, "Off · a computer on USB can't reach the tablet");
+	else if (ra.usb4[0]) snprintf(s, sizeof s, "%s · %s", ra.usb4, ra.usb ? "cable connected" : "no cable");
+	else snprintf(s, sizeof s, "On");
+	add_toggle(A_USBNET, "USB networking", s, usbnet_on(), job_running(T_USBNET));
+	if (usbnet_on()) add_note("A computer connected by USB gets an address from the tablet and can reach it at 172.16.42.1 "
+		"(SSH too, when it is on in Remote access). Turn it off when you are not developing.");
+	add_note(usbnet_msg);
 	add_info("Wi‑Fi address", ra.v4[0] ? ra.v4 : "Not connected");
 	add_section("System log");
 	add_button(A_DEVLOG, 0, devlog_busy ? "Reading…" : ndevlog ? "Read the log again" : "Show recent system log", 0, devlog_busy);
@@ -3596,7 +3725,8 @@ static void build_rows(void)
 	if (wz && PAGE != PG_WELCOME && PAGE != PG_DONE && wz_step(PAGE) > 0) {     /* a setup step: Next / Skip */
 		char t[64];
 		add_section(NULL);
-		snprintf(t, sizeof t, "Step %d of %d · Next is at the top right · you can change this later in Settings", wz_step(PAGE), WZ_N - 2);
+		if (PAGE == PG_PIN && pn.known == 1 && !pn.pinset) snprintf(t, sizeof t, "Step %d of %d · choose your PIN to continue", wz_step(PAGE), WZ_N - 2);
+		else snprintf(t, sizeof t, "Step %d of %d · Next is at the top right · you can change this later in Settings", wz_step(PAGE), WZ_N - 2);
 		add_note(t);
 	}
 	regions();
@@ -4079,10 +4209,10 @@ static void draw_row(int idx, int ry)
 		int tcx = land ? (int)(PX0 + CW * 0.25f) : PX0 + CW / 2;
 		const char *title =
 			pn.stage == PS_CUR ? "Enter your current PIN" :
-			pn.stage == PS_NEW ? (pn.mode == PM_SETUP ? "Choose a PIN" : "Enter a new PIN") :
-			pn.stage == PS_CONFIRM ? "Enter the new PIN again" :
-			pn.stage == PS_WORKING ? (pn.mode == PM_SETUP ? "Starting the encryption…" : "Changing the PIN…") :
-			(pn.mode == PM_SETUP ? "Encryption started" : "PIN changed");
+			pn.stage == PS_NEW ? (pn.mode == PM_SETUP ? "Choose a PIN" : pn.mode == PM_INIT ? "Choose your PIN" : "Enter a new PIN") :
+			pn.stage == PS_CONFIRM ? (pn.mode == PM_INIT ? "Enter the PIN again" : "Enter the new PIN again") :
+			pn.stage == PS_WORKING ? (pn.mode == PM_SETUP ? "Starting the encryption…" : pn.mode == PM_INIT ? "Setting the PIN…" : "Changing the PIN…") :
+			(pn.mode == PM_SETUP ? "Encryption started" : pn.mode == PM_INIT ? "PIN set" : "PIN changed");
 		int tw = text_width_b(title, L(22), 1);
 		draw_text_b(title, L(tcx) - tw / 2, L(top), L(22), C_TEXT, 1);
 		if (pn.stage <= PS_CONFIRM) {
@@ -4185,7 +4315,12 @@ static void draw_row(int idx, int ry)
 
 static int back_shown(void) { return split ? depth > 1 : depth > 0; }
 static int wz_step(int pg);
-static int wz_next_shown(void) { int i = wz ? wz_step(PAGE) : -1; return i > 0 && i + 1 < WZ_N; }
+static int wz_next_shown(void)
+{
+	int i = wz ? wz_step(PAGE) : -1;
+	if (wz && PAGE == PG_PIN && pn.known == 1 && !pn.pinset) return 0;     /* the first PIN can't be skipped */
+	return i > 0 && i + 1 < WZ_N;
+}
 static void wz_next(void);
 
 static void draw_header(void)
@@ -4677,7 +4812,7 @@ static void activate(row *r, float lx, float ly)
 		break;
 	}
 	case A_AIR: air_set(!air_on); break;
-	case A_SSH: if (ra.active >= 0) ssh_set(!(ra.active > 0)); break;
+	case A_SSH: if (ra.active >= 0 && (ra.active > 0 || pn.known != 1 || pn.pinset)) ssh_set(!(ra.active > 0)); break;
 	case A_REACH: reach_set(!ra.reach); break;
 	case A_DACAT: if (r->arg >= 0 && r->arg < NDACAT) { da_sel = r->arg; da_status[0] = 0; push_page(PG_DEFAPP); } break;
 	case A_DAPP:
@@ -4711,6 +4846,7 @@ static void activate(row *r, float lx, float ly)
 	}
 	case A_DEVOPTS:
 		devopts_set(!devopts);
+		if (!devopts && usbnet_on()) usbnet_set(0);          /* USB networking belongs to developer mode */
 		if (!devopts && PAGE == PG_DEV) { if (split) go_page(PG_ABOUT); else pop_page(); }
 		break;
 	case A_DEVMODE:
@@ -4723,8 +4859,13 @@ static void activate(row *r, float lx, float ly)
 		break;
 	case A_PINCHANGE: pin_start(PM_CHANGE); break;
 	case A_PINSETUP: pin_start(PM_SETUP); break;
+	case A_PININIT: pin_start(PM_INIT); break;
+	case A_SSHPW: sshpw_set(!ra.pw); break;
+	case A_SSHKEY: sshkey_add(); break;
+	case A_USBNET: usbnet_set(!usbnet_on()); break;
 	case A_PINKEY: if (pressed_sub >= 0) pin_key(pressed_sub); break;
 	case A_LOCK:
+		if (!pn.lock_on && pn.known == 1 && !pn.pinset) break;     /* no lock before the first PIN: nobody knows it */
 		if (pn.lock_on) run(lockset_done, T_LOCKSET, 0, J_ERR, "milux-lockctl", "disable", NULL);
 		else run_sh(lockset_done, T_LOCKSET, 0, J_ERR, "milux-lockctl enable && milux-lockctl install-hooks", NULL);
 		pn.lock_on = !pn.lock_on;

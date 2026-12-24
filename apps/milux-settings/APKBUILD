@@ -1,8 +1,8 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-settings
 pkgver=0.1
-pkgrel=14
-pkgdesc="MiLux settings app: connections, remote access, display, sound, default apps, notifications, battery, security, storage, date & time, keyboard, software update, about"
+pkgrel=15
+pkgdesc="MiLux settings app: connections, remote access, display, sound, apps, security, storage, updates, developer options"
 url="https://postmarketos.org"
 arch="all"
 license="GPL-3.0-or-later"
@@ -22,7 +22,7 @@ package() {
 	make DESTDIR="$pkgdir" PREFIX=/usr install
 }
 sha512sums="
-2240188a950acdd1b05ea583bd071e8a1364764358c296f6b0a5af55bb18cceabc5a2f50128c260b61a41b63d24cd6dfaa14507c6ae519a0a0f08ef711153916  milux-settings.c
+bf0169787e9f872445d546b280ee11e4992b29c2adb6a47d5986d398e2a50cd3d9fa5cdb83129d9f331a2f3dd3b8589976f57fc811f51676daa429e15d9b9cab  milux-settings.c
 a8abd32227e2cea0ddb490f049c51861f914e604beca0075632812c5f0999974b749a819451e9ae62362d6412dea8a206164ec6795d07ac9ff6e588b9f8de757  milux-device.h
 c5ea96e7e96eb4dc5ef65b857cc78aac8fc059bc5ed44ac832b927ce14ead896df530e03ce44a41a23cf6dd891e41d436d6e1826e2547e110dca81cc24a1742e  Makefile
 00a75edae4a45bcf0db085f625ee5232340504444ae451257f172fed28e3c3307fc8eee27e2f923ce03b7457b144addb8c546d981936a30024b8351ce3213e2d  milux-settings.desktop
