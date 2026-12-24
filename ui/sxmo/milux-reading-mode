@@ -1,0 +1,197 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# milux-reading-mode on|off|toggle|status: a low-power mode for reading e-books and PDFs (KOReader, Papers).
+# On:
+#  - backlight to the reading level (remembered apart from the normal level: whatever it was set to while
+#    reading is kept for next time), automatic brightness paused, EasyEye warm tint on
+#  - airplane mode, the same one as Settings (~/.config/milux/airplane, wifi= and bt= from before): Wi-Fi off in
+#    NetworkManager (the device's Wi-Fi watchdog leaves a disabled radio alone), Bluetooth powered off. Already in
+#    airplane mode: left as it is, also on off.
+#  - CPU: the tuned profile "powersave" (the device's power manager caps CPU and GPU clocks for it)
+#  - display refresh halved: the panel's 30 Hz mode when the kernel lists one, else MILUX_LOW_REFRESH_MODELINE
+#    from the device config
+#  - background work paused: auto-rotation stopped (rotation stays as it is, the accelerometer is no longer
+#    polled), a longer screen timeout (idle=, 0 = none)
+# Off restores exactly what was there before; a setting changed by hand while reading is kept (an airplane mode
+# turned off in Settings, another power profile).
+# The state lives in ~/.config/milux/reading-state while it is on, so it survives a reboot: after one, "on"
+# puts back the parts a reboot drops (refresh rate, rotation, timeout); "off" restores everything.
+# Settings: ~/.config/milux/reading, key=value lines (defaults in brackets): brightness [40/255 of max, raw
+# backlight steps], easyeye [1], airplane [1], cpu [powersave; "" keeps the profile], refresh [1], idle [600 s].
+# Measured on the Mi Pad 1 (2026-12-24, battery only, a static page, normal backlight 120/255): 3.0 W -> 1.7 W
+# with everything: Wi-Fi/Bluetooth off -0.6 W, backlight 120 -> 40 -0.45 W, 30 Hz -0.2 W, no auto-rotation
+# -0.03 W; EasyEye and the power profile cost or save nothing while idle (the profile matters on page renders).
+# The GPU rail gating (kernel, opt-in for now) adds to this once it is on by default.
+. /usr/share/milux-shell/device.sh
+CFG=${XDG_CONFIG_HOME:-$HOME/.config}/milux
+CONF=$CFG/reading
+STATE=$CFG/reading-state
+AIR=$CFG/airplane
+EE=$CFG/easyeye
+ABR=$CFG/autobrightness
+RD=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+IDLE=$RD/milux-reading-idle
+ME=$(readlink -f "$0")
+export SWAYSOCK="${SWAYSOCK:-$(cat "$RD/sxmo.swaysock" 2>/dev/null)}"
+[ -S "$SWAYSOCK" ] || SWAYSOCK=$(ls "$RD"/sway-ipc.*.sock 2>/dev/null | head -1)
+
+conf() { if grep -q "^$1=" "$CONF" 2>/dev/null; then sed -n "s/^$1=//p" "$CONF" | tail -n 1; else echo "$2"; fi; }
+st() { sed -n "s/^$1=//p" "$STATE" 2>/dev/null | tail -n 1; }
+setconf() {   # key value: keeps the other lines
+	mkdir -p "$CFG"
+	{ grep -v "^$1=" "$CONF" 2>/dev/null; echo "$1=$2"; } > "$CONF.tmp" && mv "$CONF.tmp" "$CONF"
+}
+
+# ---- backlight: with the screen off (0) the level is the one milux-backlight brings back
+bl=$(milux_backlight)
+bget() {
+	[ -n "$bl" ] || return
+	b=$(cat "$bl/brightness")
+	[ "$b" -gt 0 ] && echo "$b" || cat "$RD/milux-backlight.saved" 2>/dev/null
+}
+bset() {
+	[ -n "$bl" ] && [ -n "$1" ] || return
+	if [ "$(cat "$bl/brightness")" -eq 0 ]; then echo "$1" > "$RD/milux-backlight.saved"; return; fi
+	busctl --system call org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.login1.Session \
+		SetBrightness ssu backlight "${bl##*/}" "$1" >/dev/null 2>&1 || brightnessctl -q -d "${bl##*/}" s "$1" 2>/dev/null ||
+		echo "$1" > "$bl/brightness"
+}
+
+# ---- display refresh (sway)
+out=$(milux_output)
+cur_mode() {   # WxH@mHz of the panel now
+	swaymsg -t get_outputs -r 2>/dev/null | jq -r --arg o "$out" \
+		'.[] | select(.name == $o) | .current_mode | "\(.width)x\(.height)@\(.refresh)"'
+}
+hz() { awk -v r="${1#*@}" 'BEGIN { printf "%.3f", r / 1000 }'; }
+set_mode() {   # WxH@mHz; a mode change right after a custom modeline is sometimes dropped: check, retry
+	for _ in 1 2 3 4 5; do
+		swaymsg -q output "$out" mode "${1%@*}@$(hz "$1")Hz" 2>/dev/null
+		m=$(cur_mode); [ -n "$m" ] || return 1
+		[ "${m#*@}" -ge $(( ${1#*@} - 500 )) ] && [ "${m#*@}" -le $(( ${1#*@} + 500 )) ] && return 0
+		sleep 0.3
+	done
+	return 1
+}
+low_refresh() {
+	m=$(cur_mode); [ -n "$m" ] || return
+	[ "${m#*@}" -le 31000 ] && return
+	# a mode the kernel lists: same size, 31 Hz or less, the fastest of those
+	low=$(swaymsg -t get_outputs -r | jq -r --arg o "$out" --arg s "${m%@*}" '[.[] | select(.name == $o) | .modes[] |
+		select("\(.width)x\(.height)" == $s and .refresh <= 31000)] | max_by(.refresh) // empty | "\(.width)x\(.height)@\(.refresh)"')
+	if [ -n "$low" ]; then set_mode "$low"
+	elif [ -n "${MILUX_LOW_REFRESH_MODELINE:-}" ]; then
+		# shellcheck disable=SC2086
+		swaymsg -q output "$out" modeline $MILUX_LOW_REFRESH_MODELINE
+	fi
+}
+
+# ---- screen timeout: sxmo_hook_unlock.sh reads $IDLE; while unlocked the idle job restarts now
+idle_job() {
+	exec 9>&-                                     # the idle job must not hold our lock
+	t=${SXMO_UNLOCK_IDLE_TIME:-120}
+	[ -r "$IDLE" ] && t=$(cat "$IDLE")
+	[ "$(cat "$RD/sxmo.state" 2>/dev/null)" = unlock ] || return 0
+	[ -e "${XDG_CACHE_HOME:-$HOME/.cache}/sxmo/sxmo.noidle" ] && return 0
+	if [ "$t" = 0 ]; then sxmo_jobs.sh stop idle_locker
+	else sxmo_jobs.sh start idle_locker sxmo_idle.sh -w timeout "$t" 'sh -c "swaymsg mode default; exec sxmo_state.sh idle"'
+	fi
+}
+# long-lived jobs belong to sway, not to the caller (Settings, quick settings, an ssh session)
+in_sway() { swaymsg -q -- exec "$1" 2>/dev/null || setsid -f sh -c "$1" >/dev/null 2>&1 9>&-; }
+
+ee_on() { pidof milux-easyeye >/dev/null; }
+ee_k() { k=$(cut -d' ' -f2 "$EE" 2>/dev/null); echo "${k:-3500}"; }
+
+# the parts a reboot or a new session drops
+session_on() {
+	[ "$(conf refresh 1)" = 1 ] && low_refresh
+	[ -e "$RD/sxmo_jobs/autorotate" ] && sxmo_jobs.sh stop autorotate
+	conf idle 600 > "$IDLE"
+	in_sway "$ME _idle"
+}
+
+on() {
+	if [ -e "$STATE" ]; then session_on; return; fi
+	mkdir -p "$CFG"
+	m=$(cur_mode); air=; rot=0; eye=0; prof=$(cat /etc/tuned/active_profile 2>/dev/null)
+	[ -e "$RD/sxmo_jobs/autorotate" ] && rot=1
+	ee_on && eye=1
+	if [ "$(conf airplane 1)" = 1 ]; then [ -e "$AIR" ] && air=prior || air=own; fi
+	{
+		echo "brightness=$(bget)"
+		echo "autobrightness=$(cat "$ABR" 2>/dev/null || echo none)"
+		echo "easyeye=$eye"
+		echo "airplane=$air"
+		echo "profile=$prof"
+		echo "mode=$m"
+		echo "rotate=$rot"
+	} > "$STATE"
+	# backlight and tint
+	echo off > "$ABR"
+	max=$(cat "$bl/max_brightness" 2>/dev/null || echo 255)
+	bset "$(conf brightness $((max * 40 / 255)))"
+	if [ "$(conf easyeye 1)" = 1 ] && [ $eye = 0 ]; then
+		echo "on $(ee_k)" > "$EE"
+		in_sway milux-easyeye
+	fi
+	# airplane mode: what milux-settings does
+	if [ "$air" = own ]; then
+		w=$(nmcli -t radio wifi 2>/dev/null); b=off
+		timeout 5 bluetoothctl show 2>/dev/null | grep -q 'Powered: yes' && b=on
+		printf 'wifi=%s\nbt=%s\n' "${w:-enabled}" "$b" > "$AIR"
+		nmcli radio wifi off
+		[ $b = on ] && timeout 10 bluetoothctl power off >/dev/null
+	fi
+	# CPU: mocha-powercap and the like read the tuned profile
+	p=$(conf cpu powersave)
+	[ -n "$p" ] && [ "$p" != "$prof" ] && { tuned-adm profile "$p" 2>/dev/null || sudo -n tuned-adm profile "$p" 2>/dev/null; }
+	session_on
+}
+
+off() {
+	[ -e "$STATE" ] || return 0
+	# the level used while reading is the next reading level
+	b=$(bget); [ -n "$b" ] && [ "$b" -gt 0 ] && setconf brightness "$b"
+	m=$(st mode); [ -n "$m" ] && [ "$(cur_mode)" != "$m" ] && set_mode "$m"
+	rm -f "$IDLE"
+	in_sway "$ME _idle"
+	[ "$(st rotate)" = 1 ] && [ ! -e "$RD/sxmo_jobs/autorotate" ] && in_sway "sxmo_jobs.sh start autorotate sxmo_autorotate.sh"
+	p=$(st profile); c=$(conf cpu powersave)
+	[ -n "$p" ] && [ -n "$c" ] && [ "$(cat /etc/tuned/active_profile 2>/dev/null)" = "$c" ] && [ "$p" != "$c" ] &&
+		{ tuned-adm profile "$p" 2>/dev/null || sudo -n tuned-adm profile "$p" 2>/dev/null; }
+	if [ "$(st airplane)" = own ] && [ -e "$AIR" ]; then
+		w=$(sed -n 's/^wifi=//p' "$AIR"); b=$(sed -n 's/^bt=//p' "$AIR"); rm -f "$AIR"
+		[ "$w" != disabled ] && nmcli radio wifi on
+		[ "$b" = on ] && { rfkill unblock bluetooth 2>/dev/null; timeout 10 bluetoothctl power on >/dev/null; }
+	fi
+	if [ "$(st easyeye)" = 0 ] && ee_on; then
+		echo "off $(ee_k)" > "$EE"
+		pkill -x milux-easyeye
+	fi
+	a=$(st autobrightness)
+	case "$a" in none) rm -f "$ABR" ;; on|off) echo "$a" > "$ABR" ;; esac
+	bset "$(st brightness)"
+	rm -f "$STATE"
+}
+
+status() {
+	if [ -e "$STATE" ]; then
+		echo "on (refresh $(hz "$(cur_mode)") Hz, profile $(cat /etc/tuned/active_profile 2>/dev/null), wifi $(nmcli -t radio wifi 2>/dev/null))"
+		return 0
+	fi
+	echo off
+	return 1
+}
+
+[ "$1" = _idle ] && { idle_job; exit; }
+exec 9>>"$RD/milux-reading.lock"
+flock -w 20 9 || true
+case "$1" in
+	on) on ;;
+	off) off ;;
+	toggle) if [ -e "$STATE" ]; then off; else on; fi ;;
+	status) status ;;
+	*) echo "usage: milux-reading-mode on|off|toggle|status" >&2; exit 2 ;;
+esac

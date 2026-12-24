@@ -16,6 +16,9 @@
 #MILUX_OUTPUT=
 # sway scale written to the Sxmo profile by milux-shell-setup (unset: Sxmo's default or the device profile's)
 #MILUX_SCALE=
+# reading mode (milux-reading-mode) switches the panel to its slowest listed refresh of 31 Hz or less; without
+# such a mode, this sway modeline (clock MHz, h: display sync-start sync-end total, v: the same, sync polarities)
+#MILUX_LOW_REFRESH_MODELINE=
 
 ## Input
 # sway input identifier of a touch-key array (Home, Menu, Back below the screen); unset: no navigation keys

@@ -23,19 +23,22 @@ sxmo_jobs.sh stop periodic_blink
 sxmo_jobs.sh stop periodic_wakelock_check
 
 # Go to the next idle state after 120 seconds of inactivity
-if [ -e "$XDG_CACHE_HOME/sxmo/sxmo.noidle" ]; then
+# MiLux: reading mode (milux-reading-mode) sets its own timeout in $XDG_RUNTIME_DIR/milux-reading-idle, 0 = none
+idle_s="${SXMO_UNLOCK_IDLE_TIME:-120}"
+[ -r "$XDG_RUNTIME_DIR/milux-reading-idle" ] && idle_s="$(cat "$XDG_RUNTIME_DIR/milux-reading-idle")"
+if [ -e "$XDG_CACHE_HOME/sxmo/sxmo.noidle" ] || [ "$idle_s" = 0 ]; then
 	sxmo_jobs.sh stop idle_locker
 else
 	case "$SXMO_WM" in
 		river)
 			sxmo_jobs.sh start idle_locker sxmo_idle.sh -w \
-				timeout "${SXMO_UNLOCK_IDLE_TIME:-120}" 'sh -c "
+				timeout "$idle_s" 'sh -c "
 					exec sxmo_state.sh idle
 				"'
 			;;
 		sway)
 			sxmo_jobs.sh start idle_locker sxmo_idle.sh -w \
-				timeout "${SXMO_UNLOCK_IDLE_TIME:-120}" 'sh -c "
+				timeout "$idle_s" 'sh -c "
 					swaymsg mode default;
 					exec sxmo_state.sh idle
 				"'
@@ -43,12 +46,12 @@ else
 		i3)
 			# Idle fails to trigger if formatted like sway
 			sxmo_jobs.sh start idle_locker sxmo_idle.sh -w \
-				timeout "${SXMO_UNLOCK_IDLE_TIME:-120}" \
+				timeout "$idle_s" \
 					'sh -c "i3-msg mode default; exec sxmo_state.sh idle"'
 			;;
 		dwm)
 			sxmo_jobs.sh start idle_locker sxmo_idle.sh -w \
-				timeout "${SXMO_UNLOCK_IDLE_TIME:-120}" "sxmo_state.sh idle"
+				timeout "$idle_s" "sxmo_state.sh idle"
 			;;
 	esac
 fi
