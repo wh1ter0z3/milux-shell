@@ -851,9 +851,9 @@ static float scroll_y;
 #define PAGE (stack[depth])
 
 enum { IC_NONE, IC_WALL, IC_DISPLAY, IC_WIFI, IC_BT, IC_SOUND, IC_BATT, IC_ABOUT, IC_LOCK, IC_PRIV, IC_TIME, IC_REMOTE, IC_APPS,
-	IC_NOTIF, IC_STORAGE, IC_LANG, IC_UPDATE, IC_DEV, IC_AIR, IC_N };
+	IC_NOTIF, IC_STORAGE, IC_LANG, IC_UPDATE, IC_DEV, IC_AIR, IC_SENS, IC_N };
 static const uint32_t icon_col[] = { 0, 0x8f62f0, 0xf09a1f, 0x3d7bff, 0x2563d8, 0xf0507f, 0x2fb457, 0x7d7f8c, 0x5b6170, 0x1f9d8f,
-	0xe5533d, 0x2a9d8f, 0x7a5af8, 0xef4444, 0x6b7280, 0x0ea5e9, 0x22a06b, 0x64748b, 0xf59e0b };
+	0xe5533d, 0x2a9d8f, 0x7a5af8, 0xef4444, 0x6b7280, 0x0ea5e9, 0x22a06b, 0x64748b, 0xf59e0b, 0x8b5cf6 };
 
 /* ---- wallpapers ---- */
 typedef struct { char path[PATH_MAX]; char name[96]; char cache[PATH_MAX]; uint32_t *img; int iw, ih, state, user; } wpitem;
@@ -919,7 +919,7 @@ static struct { int want, sent, busy; } co[CO_N] = { { -1, -1, 0 }, { -1, -1, 0 
 enum { T_BL, T_ROT, T_ROTSET, T_WRADIO, T_WLIST, T_WSAVED, T_WDEV, T_WSCAN, T_WACT, T_BTSHOW, T_BTDEV, T_BTPAIRED, T_BTCONN,
 	T_BTSCAN, T_BTACT, T_SVOL, T_SMUTE, T_SINKS, T_SRC, T_SSET, T_PROF, T_THUMBS, T_RELOAD, T_PINST, T_PINREQ, T_LOCKSET, T_PICON,
 	T_GEO, T_LOCSET, T_TZ, T_AIR, T_RA, T_SSHSET, T_REACH, T_DAQ, T_DASET, T_DND, T_DNDSET, T_DU, T_CLEAR, T_KBD, T_UPD, T_DEVMODE,
-	T_LOG, T_MIC, T_SSHPW, T_SSHKEY, T_USBNET };
+	T_LOG, T_MIC, T_SSHPW, T_SSHKEY, T_USBNET, T_SENS };
 
 static void refresh_page(int pg);
 static void push_page(int pg);
@@ -2147,6 +2147,65 @@ static void air_set(int on)
 		"[ \"$b\" = on ] && { rfkill unblock bluetooth 2>/dev/null; timeout 10 bluetoothctl power on >/dev/null; }; exit 0", p, NULL);
 }
 
+/* ================= sensors off ================= */
+/* milux-sensors (this package): "off" closes the cameras and the microphone at the device level (milux-sensors-root
+ * through polkit-allowed units), stops the location agent, auto-rotate and automatic brightness; with full privacy
+ * (~/.config/milux/sensors-full) also the radios (as airplane mode, ~/.config/milux/airplane) and the FM radio. "on"
+ * puts back exactly what it turned off. ~/.config/milux/sensors-off exists while the sensors are off. The quick
+ * settings tile runs the same command. */
+static int sens_on, sens_busy, sens_full;
+static char sens_msg[200];
+
+static void sens_read(void)
+{
+	char p[PATH_MAX], b[16];
+	milux_cfg_path("sensors-off", p, sizeof p);
+	sens_on = access(p, F_OK) == 0;
+	milux_cfg_path("sensors-full", p, sizeof p);
+	read_line(p, b, sizeof b);
+	sens_full = !strcmp(b, "on");
+}
+
+static void sens_done(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg;
+	sens_busy = 0;
+	if (status) {
+		char *l = strrchr(out, '\n');
+		while (l && l > out && !l[1]) { *l = 0; l = strrchr(out, '\n'); }
+		snprintf(sens_msg, sizeof sens_msg, "Could not switch: %s", l ? l + 1 : out[0] ? out : "milux-sensors failed");
+	} else sens_msg[0] = 0;
+	sens_read();
+	refresh_page(PAGE);
+}
+
+static void sens_set(int on)                  /* on: the switch "Sensors off" on */
+{
+	if (sens_busy) return;
+	sens_busy = 1;
+	sens_on = on;
+	sens_msg[0] = 0;
+	run(sens_done, T_SENS, on, J_ERR, "milux-sensors", on ? "off" : "on", NULL);
+}
+
+static void sens_full_set(int on)
+{
+	char p[PATH_MAX], d[PATH_MAX];
+	milux_cfg_path("", d, sizeof d);
+	mkdirs(d);
+	milux_cfg_path("sensors-full", p, sizeof p);
+	FILE *f = fopen(p, "we");
+	if (f) { fputs(on ? "on\n" : "off\n", f); fclose(f); }
+	sens_full = on;
+	dirty = 1;
+}
+
+static const char *sens_sub(void)
+{
+	if (sens_on) return sens_full ? "Cameras, microphone, location, radios off" : "Cameras, microphone, location off";
+	return sens_full ? "Turns sensors and radios off" : "Turns cameras, microphone, location off";
+}
+
 /* ================= remote access ================= */
 /* SSH server: sshd.service, switched (and enabled / disabled for the next boots) by the oneshot units milux-ssh-on /
  * milux-ssh-off, which polkit lets wheel users of the local active session start (50-milux-settings.rules); no sudo.
@@ -2607,7 +2666,7 @@ static void lang_name(const char *l, char *out, size_t n)
  * run /usr/libexec/milux-update, which writes its progress to /run/milux-update/: state (checking, available, uptodate,
  * installing, done, failed), count, list (one "pkg (old -> new)" per line), checked (epoch s) and log. */
 #define UPD_DIR "/run/milux-update"
-static struct { char state[32], last[200], status[200], list[40][120]; int count, nlist; long checked; long long poll_until; time_t started; } up;
+static struct { char state[32], last[200], status[200], list[40][120]; int count, nlist, confirm; long checked; long long poll_until; time_t started; } up;
 
 static void up_read(void)
 {
@@ -2807,7 +2866,7 @@ enum { R_SECTION, R_NAV, R_TOGGLE, R_SLIDER, R_INFO, R_BUTTON, R_RADIO, R_NOTE, 
 enum { A_NONE, A_PAGE, A_WALL, A_BL, A_ROT, A_NOIDLE, A_NOSUSP, A_WRADIO, A_WSCAN, A_WNET, A_WCONNECT, A_WDISC, A_WFORGET, A_PWSHOW,
 	A_PWCONNECT, A_FIELD, A_BTPOWER, A_BTSCAN, A_BTDEV, A_BTCONNECT, A_BTDISC, A_BTREMOVE, A_BTPAIR, A_VOL, A_MUTE, A_MIC, A_MICMUTE, A_PROF,
 	A_PINCHANGE, A_PINSETUP, A_LOCK, A_PINKEY, A_THEME, A_LOC, A_GEOFIND, A_WXCLEAR, A_AUTOBL, A_WZNEXT, A_WZDONE, A_TZREG, A_TZ,
-	A_AIR, A_SSH, A_REACH, A_DACAT, A_DAPP, A_DND, A_NTCLEAR, A_STCLEAR, A_STYES, A_STNO, A_KBH, A_KBLAY, A_UPCHECK, A_UPAPPLY,
+	A_AIR, A_SENS, A_SENSFULL, A_SSH, A_REACH, A_DACAT, A_DAPP, A_DND, A_NTCLEAR, A_STCLEAR, A_STYES, A_STNO, A_KBH, A_KBLAY, A_UPCHECK, A_UPAPPLY, A_UPYES, A_UPNO,
 	A_VERTAP, A_DEVOPTS, A_DEVMODE, A_DEVLOG, A_PININIT, A_SSHPW, A_SSHKEY, A_USBNET };
 typedef struct {
 	int type, act, arg, icon, on, val, dis, style, sig, lock;
@@ -2910,6 +2969,7 @@ static void build_main(void)
 		add_nav(A_PAGE, PG_BT, IC_BT, "Bluetooth", s, NULL);
 	}
 	add_toggle(A_AIR, "Airplane mode", air_on ? "Wi‑Fi and Bluetooth off" : "Turns Wi‑Fi and Bluetooth off", air_on, air_busy)->icon = IC_AIR;
+	add_toggle(A_SENS, "Sensors off", sens_sub(), sens_on, sens_busy)->icon = IC_SENS;
 	add_nav(A_PAGE, PG_REMOTE, IC_REMOTE, "Remote access", ra.active < 0 ? "SSH" : ra.active ? (ra.reach ? "SSH on · stays reachable" : "SSH on") : "SSH off", NULL);
 	add_section("Display & sound");
 	if (bl_cur >= 0 && bl_max > 0) snprintf(s, sizeof s, "Brightness %d %%", (bl_cur * 100 + bl_max / 2) / bl_max);
@@ -3070,6 +3130,13 @@ static void wz_finish(void)
 static void build_priv(void)
 {
 	char s[200];
+	add_section("Sensors off");
+	add_toggle(A_SENS, "Sensors off", sens_sub(), sens_on, sens_busy);
+	add_toggle(A_SENSFULL, "Full privacy", "Sensors off also turns Wi‑Fi, Bluetooth and the FM radio off", sens_full, sens_busy || sens_on);
+	add_note(sens_msg[0] ? sens_msg : "Sensors off closes both cameras to every app (the video decoder keeps working), switches the "
+		"microphones off in the sound chip and mutes them, stops Wi‑Fi location, and pauses auto-rotate (the screen stays as it "
+		"is) and automatic brightness. Speakers and headphones keep playing. Turning it back on restores exactly what was on. "
+		"Change Full privacy while Sensors off is off.");
 	add_section("Location");
 	add_toggle(A_LOC, "Use Wi‑Fi location", loc.on ? "Apps may ask where the tablet is" : "Off · no app can see where you are", loc.on, job_running(T_LOCSET));
 	add_note("This tablet has no GPS. With Wi‑Fi location on, when an app (such as the weather on the home screen) asks "
@@ -3537,7 +3604,16 @@ static void build_update(void)
 	if ((inst || !strcmp(up.state, "failed")) && up.last[0]) add_note(up.last);
 	add_section(NULL);
 	add_button(A_UPCHECK, 0, chk ? "Checking…" : "Check for updates", strcmp(up.state, "available") ? 1 : 0, run_);
-	if (!strcmp(up.state, "available") && up.count > 0) add_button(A_UPAPPLY, 0, inst ? "Installing…" : "Install updates", 1, run_);
+	if (!strcmp(up.state, "available") && up.count > 0) {
+		if (up.confirm && !run_) {             /* a confirmation step before apk upgrade */
+			snprintf(s, sizeof s, "Install %d update%s? It takes a few minutes; keep the tablet charging and don’t turn it off. "
+				"Apps keep running meanwhile.", up.count, up.count == 1 ? "" : "s");
+			add_note(s);
+			snprintf(s, sizeof s, "Install %d update%s", up.count, up.count == 1 ? "" : "s");
+			add_button(A_UPYES, 0, s, 1, 0);
+			add_button(A_UPNO, 0, "Cancel", 0, 0);
+		} else add_button(A_UPAPPLY, 0, inst ? "Installing…" : "Install updates", 1, run_);
+	}
 	add_note(up.status);
 	if (!strcmp(up.state, "done")) add_note("Some changes (kernel, graphics, the desktop) take effect after a restart.");
 	if (up.nlist && !inst && strcmp(up.state, "done") && strcmp(up.state, "uptodate")) {
@@ -3888,6 +3964,11 @@ static void draw_icon(int ic, float cx, float cy, float s)
 		fill_tri(cx, cy - .08f * s, cx - .32f * s, cy + .08f * s, cx + .32f * s, cy + .08f * s, c, 255);
 		fill_tri(cx, cy + .14f * s, cx - .13f * s, cy + .26f * s, cx + .13f * s, cy + .26f * s, c, 255);
 		break;
+	case IC_SENS:                       /* a camera lens, struck through */
+		sd_arc(cx, cy, .24f * s, w, -180, 180, c, 255);
+		sd_disc(cx, cy, .09f * s, c, 255);
+		sd_line(cx - .30f * s, cy - .30f * s, cx + .30f * s, cy + .30f * s, w, c, 255);
+		break;
 	}
 }
 
@@ -3898,7 +3979,7 @@ static const char *const ic_name[] = { NULL, "preferences-desktop-wallpaper", "p
 	"preferences-system-network", "preferences-system-bluetooth", "preferences-desktop-sound", "gnome-power-manager",
 	"hardinfo", "preferences-desktop-user-password", "preferences-system-privacy", "preferences-system-time",
 	"preferences-desktop-remote-desktop", "preferences-desktop-default-applications", "preferences-desktop-notification", "baobab",
-	"preferences-desktop-locale", "system-software-update", "applications-development", NULL };
+	"preferences-desktop-locale", "system-software-update", "applications-development", NULL, NULL };
 static uint32_t *picon[IC_N];
 
 /* one visual size for every icon (as milux-home): the content's bounding box is fitted, aspect kept and
@@ -4345,13 +4426,15 @@ static void draw_header(void)
 }
 
 /* ---- the sidebar (split view) ---- */
-/* the main page's sections (a gap before each); SB_AIR: airplane mode, a switch in place of a page. The list scrolls
+/* the main page's sections (a gap before each); SB_AIR, SB_SENS: airplane mode, sensors off, switches in place of pages. The list scrolls
  * (drag) when it is taller than the window. */
 #define SB_AIR (-2)
+#define SB_SENS (-3)
 static const struct { int pg, icon, gap; const char *label, *kw; } sbe[] = {
 	{ PG_WIFI, IC_WIFI, 0, "Wi‑Fi", "wifi wi-fi network internet wireless wlan connections" },
 	{ PG_BT, IC_BT, 0, "Bluetooth", "bluetooth devices headphones connections" },
 	{ SB_AIR, IC_AIR, 0, "Airplane mode", "airplane flight offline radio" },
+	{ SB_SENS, IC_SENS, 0, "Sensors off", "sensors off privacy camera microphone mic location rotation brightness" },
 	{ PG_REMOTE, IC_REMOTE, 0, "Remote access", "remote access ssh server reachable address ip screen off" },
 	{ PG_DISPLAY, IC_DISPLAY, 1, "Display", "display brightness rotation screen timeout appearance dark light theme" },
 	{ PG_WALL, IC_WALL, 0, "Wallpaper", "wallpaper background picture image" },
@@ -4436,10 +4519,11 @@ static void draw_sidebar(void)
 			draw_icon(sbe[i].icon, L(45), L(mid), L(30));
 		}
 		int lw = SBW - 72 - 6;
-		if (sbe[i].pg == SB_AIR) {                       /* a small M3 switch at the right end */
-			int swx = SBW - 44, a = air_busy ? 120 : 255;
+		if (sbe[i].pg == SB_AIR || sbe[i].pg == SB_SENS) {   /* a small M3 switch at the right end */
+			int sw_on = sbe[i].pg == SB_AIR ? air_on : sens_on, swx = SBW - 44;
+			int a = (sbe[i].pg == SB_AIR ? air_busy : sens_busy) ? 120 : 255;
 			lw -= 50;
-			if (air_on) { round_rect(L(swx), L(mid - 12), L(40), L(24), L(12), C_ACCENT, a); sd_disc(L(swx + 28), L(mid), L(9), th.onacc, 255); }
+			if (sw_on) { round_rect(L(swx), L(mid - 12), L(40), L(24), L(12), C_ACCENT, a); sd_disc(L(swx + 28), L(mid), L(9), th.onacc, 255); }
 			else {
 				round_rect(L(swx), L(mid - 12), L(40), L(24), L(12), th.outline, a);
 				round_rect(L(swx + 2), L(mid - 10), L(36), L(20), L(10), th.side, 255);
@@ -4613,6 +4697,7 @@ static void refresh_page(int pg)
 	}
 	if (pg == PG_MAIN) { pin_refresh(); loc_read(); ra_refresh(); nt_refresh(); up_read(); }
 	air_read();
+	sens_read();
 	devopts_read();
 	dirty = 1;
 }
@@ -4627,6 +4712,7 @@ static void push_page(int pg)
 	field_focus = pg == PG_WIFI_PASS;
 	if (pg == PG_PRIV) { cityq[0] = 0; loc.status[0] = 0; }
 	if (pg == PG_STORAGE) { stg.confirm = 0; stg.status[0] = 0; }
+	if (pg == PG_UPDATE) up.confirm = 0;
 	if (pg == PG_DEFAPPS) { da_free(); da_status[0] = 0; }     /* apps may have been installed since */
 	if (pg == PG_DEFAPP) page_title[PG_DEFAPP] = dacat[da_sel].label;
 	if (pg == PG_TZ) page_title[PG_TZ] = tz_regs[tz_reg];
@@ -4812,6 +4898,8 @@ static void activate(row *r, float lx, float ly)
 		break;
 	}
 	case A_AIR: air_set(!air_on); break;
+	case A_SENS: sens_set(!sens_on); break;
+	case A_SENSFULL: if (!sens_on && !sens_busy) sens_full_set(!sens_full); break;
 	case A_SSH: if (ra.active >= 0 && (ra.active > 0 || pn.known != 1 || pn.pinset)) ssh_set(!(ra.active > 0)); break;
 	case A_REACH: reach_set(!ra.reach); break;
 	case A_DACAT: if (r->arg >= 0 && r->arg < NDACAT) { da_sel = r->arg; da_status[0] = 0; push_page(PG_DEFAPP); } break;
@@ -4833,8 +4921,10 @@ static void activate(row *r, float lx, float ly)
 		break;
 	case A_KBH: if (r->arg >= 0 && r->arg < 3 && r->arg != kb.height) { kb.height = r->arg; kb_write(); } break;
 	case A_KBLAY: if (r->arg >= 0 && r->arg < KB_NLAY) { kb.extra ^= 1 << r->arg; kb_write(); } break;
-	case A_UPCHECK: up_start(0); break;
-	case A_UPAPPLY: up_start(1); break;
+	case A_UPCHECK: up.confirm = 0; up_start(0); break;
+	case A_UPAPPLY: if (!up_running()) up.confirm = 1; break;
+	case A_UPYES: up.confirm = 0; up_start(1); break;
+	case A_UPNO: up.confirm = 0; break;
 	case A_VERTAP: {
 		long long t = now_ms();
 		if (t - ver_t > 3000) ver_taps = 0;                 /* the taps have to follow each other */
@@ -4967,6 +5057,7 @@ static void release(float lx, float ly)
 		int i = sb_pressed;
 		sb_pressed = -1;
 		if (i >= 0 && sbe[i].pg == SB_AIR) { if (sb_hit(lx, ly) == i) air_set(!air_on); }
+		else if (i >= 0 && sbe[i].pg == SB_SENS) { if (sb_hit(lx, ly) == i) sens_set(!sens_on); }
 		else if (i >= 0 && sb_hit(lx, ly) == i && !(depth == 1 && stack[1] == sbe[i].pg)) go_page(sbe[i].pg);
 		dirty = 1;
 		return;

@@ -1,0 +1,129 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# milux-sensors-root off|on [fm] | guard: the root half of the Settings app's "Sensors off" switch, run by
+# milux-sensors-off.service / milux-sensors-full.service / milux-sensors-on.service (polkit lets the tablet's owner
+# start them: 50-milux-settings.rules). The user half (location agent, auto-rotate, auto-brightness, PulseAudio,
+# radios) is milux-sensors, which starts these units.
+#   off: cameras: a udev rule (/etc/udev/rules.d/72-milux-sensors-off.rules, so it holds across reboots) gives every
+#        camera node (video4linux and media devices, except the tegra-vde video decoder, which keeps working) mode
+#        0000, owner root and no "uaccess" tag (logind would grant the seat user an ACL again): nothing but root can
+#        open them, and processes that have a camera open are stopped (camera apps).
+#        Microphone: the codec's microphone switches (internal mics, headset mic, their record-mixer inputs, the
+#        stereo ADC capture switch: MIC_CONTROLS) off, their values kept in /var/lib/milux/sensors-mixer.
+#        PulseAudio's UCM sets them again whenever it switches ports or starts, so milux-sensors-guard.service
+#        ("guard": alsactl monitor) puts them back off at every change; it is enabled while the sensors are off, so it
+#        also runs from the next boots. Nothing else of the sound card is touched (no device node permissions, no
+#        udev events: PulseAudio drops and re-probes the whole card, speakers included, when its capture device
+#        changes or cannot be opened).
+#        With "fm": the FM radio off (mocha-fm off) when it plays, remembered.
+#   on:  the rule removed, the nodes added again (udev gives back the normal mode, group and seat ACL), the guard
+#        stopped, the mixer switches put back as they were, the FM radio back on if "off" turned it off.
+R=/etc/udev/rules.d/72-milux-sensors-off.rules
+D=/run/milux-sensors
+V=/var/lib/milux
+CARD=${CARD:-0}
+# rt5671 (Xiaomi Mi Pad 1, mainline rt5670 names); controls the card lacks are skipped. /etc/milux/sensors.conf
+# may set MIC_CONTROLS (one name per line) for another codec. Never a playback control.
+MIC_CONTROLS="Internal Mic 1 Switch
+Internal Mic 2 Switch
+Int Mic Switch
+Headset Mic Switch
+Mic Jack Switch
+RECMIXL BST1 Switch
+RECMIXR BST1 Switch
+RECMIXL BST2 Switch
+RECMIXR BST4 Switch
+ADC Capture Switch"
+[ -r /etc/milux/sensors.conf ] && . /etc/milux/sensors.conf
+mic_off() {   # every saved control that is not off already: off (an unchanged value raises no event)
+	while IFS='|' read -r c v; do
+		cur=$(amixer -c $CARD cget name="$c" 2>/dev/null | sed -n 's/^ *: values=//p')
+		off=$(echo "$v" | sed 's/[^,]*/off/g')
+		[ -n "$cur" ] && [ "$cur" != "$off" ] && amixer -q -c $CARD cset name="$c" "$off" 2>/dev/null
+	done < $V/sensors-mixer
+}
+mic_save() {
+	: > $V/sensors-mixer.new
+	echo "$MIC_CONTROLS" | while IFS= read -r c; do
+		[ -n "$c" ] || continue
+		v=$(amixer -c $CARD cget name="$c" 2>/dev/null | sed -n 's/^ *: values=//p')
+		[ -n "$v" ] && printf '%s|%s\n' "$c" "$v" >> $V/sensors-mixer.new
+	done
+	mv $V/sensors-mixer.new $V/sensors-mixer
+}
+if [ "$1" = guard ]; then
+	[ -s $V/sensors-mixer ] || mic_save
+	mic_off
+	# one line per control event; the switches are checked again after each burst of events
+	alsactl monitor hw:$CARD 2>/dev/null | while read -r l; do
+		case "$l" in *Mic*|*BST*|*"ADC Capture"*) mic_off ;; esac
+	done
+	exit 0
+fi
+mkdir -p $D $V /etc/udev/rules.d
+exec 9>$D/lock
+flock -w 30 9 || { echo "milux-sensors-root: busy" >&2; exit 1; }
+
+nodes() {   # the camera device nodes as the kernel names them now
+	for d in /sys/class/video4linux/*; do
+		[ -e "$d" ] || continue
+		case "$(cat $d/name 2>/dev/null)" in tegra-vde*) continue ;; esac
+		echo /dev/${d##*/}
+	done
+	for d in /sys/bus/media/devices/*; do
+		[ -e "$d" ] || continue
+		case "$(cat $d/model 2>/dev/null)" in tegra-vde*) continue ;; esac
+		echo /dev/${d##*/}
+	done
+}
+
+retrigger() {   # $1: change (the rule applies) or add (the default rules give back group, mode and seat ACL)
+	udevadm control --reload
+	for n in $(nodes); do udevadm trigger --action=$1 --name-match="$n"; done
+	udevadm settle -t 10
+}
+
+case "$1" in
+off)
+	cat > $R.new <<'EOF'
+# MiLux "Sensors off" (Settings, milux-sensors-root): the cameras closed to everyone but root (not the tegra-vde
+# video decoder). Removed by "Sensors off" off.
+SUBSYSTEM=="video4linux", ATTR{name}!="tegra-vde*", OWNER="root", GROUP="root", MODE="0000", TAG-="uaccess"
+SUBSYSTEM=="media", ATTR{model}!="tegra-vde*", OWNER="root", GROUP="root", MODE="0000", TAG-="uaccess"
+EOF
+	mv $R.new $R
+	retrigger change
+	# camera apps holding a node keep their open file: stopped (never the decoder's users: its node is not listed)
+	cams=" $(nodes | tr '\n' ' ')"
+	ls -l /proc/[0-9]*/fd/ 2>/dev/null | awk -v cams="$cams" '
+		/^\/proc\/[0-9]+\/fd\/?:$/ { split($0, a, "/"); pid = a[3]; next }
+		$NF ~ /^\/dev\// && index(cams, " " $NF " ") && !(pid in done) { done[pid] = 1; print pid, $NF }' |
+	while read -r pid n; do echo "stopping $(cat /proc/$pid/comm 2>/dev/null) ($pid): $n open"; kill $pid; done
+	# FM first: "mocha-fm off" puts back the whole mixer as it was before the radio
+	if [ "$2" = fm ] && [ -f /run/mocha-fm/hold.pid ] && kill -0 $(cat /run/mocha-fm/hold.pid) 2>/dev/null; then
+		mocha-fm off && echo fm > $D/fm
+	fi
+	[ -s $V/sensors-mixer ] || mic_save
+	mic_off
+	systemctl enable --now --no-block milux-sensors-guard.service
+	echo off > $D/state
+	echo "milux-sensors-root: cameras and microphone capture closed, $(wc -l < $V/sensors-mixer) mixer switch(es) off"
+	;;
+on)
+	rm -f $R
+	systemctl disable --now milux-sensors-guard.service
+	retrigger add
+	if [ -s $V/sensors-mixer ]; then
+		while IFS='|' read -r c v; do amixer -q -c $CARD cset name="$c" "$v" 2>/dev/null; done < $V/sensors-mixer
+	fi
+	rm -f $V/sensors-mixer
+	if [ -f $D/fm ]; then
+		rm -f $D/fm
+		mocha-fm on >/dev/null && echo "FM radio back on"
+	fi
+	echo on > $D/state
+	echo "milux-sensors-root: cameras and microphone capture open again"
+	;;
+*) echo "usage: milux-sensors-root off [fm] | on | guard" >&2; exit 2 ;;
+esac

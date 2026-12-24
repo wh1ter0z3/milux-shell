@@ -1,0 +1,9 @@
+[Unit]
+Description=MiLux Settings: sensors off, the codec's microphone switches kept off
+After=sound.target
+[Service]
+ExecStart=/usr/libexec/milux-sensors-root guard
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

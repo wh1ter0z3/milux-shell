@@ -1,0 +1,95 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# milux-sensors on|off|toggle|status: "Sensors off" (Settings > Connections, quick settings). Words as on Android:
+# "milux-sensors off" turns the sensors OFF (the switch on), "milux-sensors on" brings back exactly what was on.
+#   off: cameras and microphone capture closed at the device level (milux-sensors-root through the polkit-allowed
+#        unit milux-sensors-off.service, or milux-sensors-full.service), every PulseAudio microphone muted, the
+#        GeoClue agent stopped (GeoClue then refuses every app) and Wi-Fi location set off, auto-rotate stopped
+#        (the screen keeps its current orientation), automatic brightness paused.
+#        Full privacy (~/.config/milux/sensors-full: "on", Settings > Privacy & location): also the radios, as
+#        airplane mode does (Wi-Fi and Bluetooth off, in ~/.config/milux/airplane like the Settings switch), and
+#        the FM radio.
+#   on:  each of those put back only if this turned it off.
+# State: ~/.config/milux/sensors-off exists while the sensors are off and holds what was on before.
+# Exit status of status: 0 sensors off, 1 on.
+C=${XDG_CONFIG_HOME:-$HOME/.config}/milux
+S=$C/sensors-off
+A=$C/airplane
+AGENT=/usr/libexec/geoclue-2.0/demos/agent
+mkdir -p "$C"
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/milux-sensors.lock"
+flock -w 60 9 || { echo "milux-sensors: busy" >&2; exit 1; }
+
+# long-lived programs belong to sway (not to the Settings app or the home screen that ran this), else detached
+in_sway() { { [ -n "$SWAYSOCK" ] && swaymsg -q -- exec "$*" 2>/dev/null; } || setsid -f sh -c "exec $*" </dev/null >/dev/null 2>&1 9>&-; }
+agent_pids() { for p in $(pidof agent); do [ "$(readlink /proc/$p/exe)" = "$AGENT" ] && echo $p; done; }
+val() { sed -n "s/^$1=//p" "$S" 2>/dev/null | head -n 1; }
+
+off() {
+	[ -e "$S" ] && { echo "milux-sensors: already off"; return 0; }
+	full=0; grep -qs '^on' "$C/sensors-full" && full=1
+	: > "$S.new"
+	echo "full=$full" >> "$S.new"
+	# cameras and microphone at the device level (root); nothing else happens without it
+	unit=milux-sensors-off.service; [ $full = 1 ] && unit=milux-sensors-full.service
+	if ! systemctl start "$unit"; then rm -f "$S.new"; echo "milux-sensors: $unit failed" >&2; return 1; fi
+	# PulseAudio: every microphone (not the monitors) muted, its previous mute kept
+	pactl list short sources 2>/dev/null | awk '$2 !~ /\.monitor$/ { print $2 }' | while read -r src; do
+		echo "src=$src $(pactl get-source-mute "$src" 2>/dev/null | awk '{ print $2 }')" >> "$S.new"
+		pactl set-source-mute "$src" 1
+	done
+	# location: the agent stopped, Wi-Fi location off (so it stays off at the next login)
+	echo "loc=$(head -n 1 "$C/location" 2>/dev/null || echo none)" >> "$S.new"
+	[ -n "$(agent_pids)" ] && { echo agent=1 >> "$S.new"; kill $(agent_pids); }
+	echo off > "$C/location"
+	rm -f "${XDG_CACHE_HOME:-$HOME/.cache}/milux/location"
+	# auto-rotate: the Sxmo job stopped; also when only the lock screen paused it
+	if sxmo_jobs.sh running autorotate -q 2>/dev/null; then echo rot=1 >> "$S.new"; sxmo_jobs.sh stop autorotate
+	elif [ -e "${XDG_RUNTIME_DIR:-/tmp}/mocha-autorotate-paused" ]; then echo rot=1 >> "$S.new"; rm -f "${XDG_RUNTIME_DIR:-/tmp}/mocha-autorotate-paused"; fi
+	# automatic brightness: milux-autobrightness watches ~/.config/milux/autobrightness
+	if [ -x /usr/libexec/milux-autobrightness ]; then
+		echo "abl=$(head -n 1 "$C/autobrightness" 2>/dev/null || echo none)" >> "$S.new"
+		echo off > "$C/autobrightness"
+	fi
+	# full privacy: the radios as airplane mode turns them off (unless airplane mode is on already)
+	if [ $full = 1 ] && [ ! -e "$A" ]; then
+		w=$(nmcli -t radio wifi 2>/dev/null); b=off
+		timeout 5 bluetoothctl show 2>/dev/null | grep -q 'Powered: yes' && b=on
+		printf 'wifi=%s\nbt=%s\n' "${w:-enabled}" "$b" > "$A"
+		nmcli radio wifi off
+		[ $b = on ] && timeout 10 bluetoothctl power off >/dev/null
+		echo air=1 >> "$S.new"
+	fi
+	mv "$S.new" "$S"
+	echo "milux-sensors: sensors off$( [ $full = 1 ] && echo ' (full privacy)')"
+}
+
+on() {
+	[ -e "$S" ] || { echo "milux-sensors: already on"; return 0; }
+	if [ "$(val air)" = 1 ] && [ -e "$A" ]; then
+		w=$(sed -n 's/^wifi=//p' "$A"); b=$(sed -n 's/^bt=//p' "$A"); rm -f "$A"
+		[ "$w" != disabled ] && nmcli radio wifi on
+		[ "$b" = on ] && { rfkill unblock bluetooth 2>/dev/null; timeout 10 bluetoothctl power on >/dev/null; }
+	fi
+	l=$(val abl)
+	case "$l" in none) rm -f "$C/autobrightness" ;; "") ;; *) echo "$l" > "$C/autobrightness" ;; esac
+	[ "$(val rot)" = 1 ] && in_sway "sxmo_jobs.sh start autorotate sxmo_autorotate.sh"
+	l=$(val loc)
+	case "$l" in none) rm -f "$C/location" ;; "") ;; *) echo "$l" > "$C/location" ;; esac
+	[ "$(val agent)" = 1 ] && [ -z "$(agent_pids)" ] && [ -x "$AGENT" ] && in_sway "$AGENT"
+	sed -n 's/^src=//p' "$S" | while read -r src m; do
+		[ "$m" = no ] && pactl set-source-mute "$src" 0
+	done
+	if ! systemctl start milux-sensors-on.service; then echo "milux-sensors: milux-sensors-on.service failed" >&2; return 1; fi
+	rm -f "$S"
+	echo "milux-sensors: sensors on"
+}
+
+case "$1" in
+off) off ;;
+on) on ;;
+toggle) if [ -e "$S" ]; then on; else off; fi ;;
+status) if [ -e "$S" ]; then echo off; exit 0; else echo on; exit 1; fi ;;
+*) echo "usage: milux-sensors off|on|toggle|status" >&2; exit 2 ;;
+esac

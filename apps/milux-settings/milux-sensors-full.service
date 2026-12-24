@@ -1,0 +1,5 @@
+[Unit]
+Description=MiLux Settings: sensors off with full privacy (also the FM radio)
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/milux-sensors-root off fm

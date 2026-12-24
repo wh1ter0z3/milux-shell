@@ -1,12 +1,14 @@
 // MiLux: users in the wheel group may start, from their own (local, active) session, exactly the units behind the
 // Settings app's system switches: the SSH server on/off (milux-ssh-on/-off: enable/disable --now sshd.service) and the
-// software update (milux-update-check/-apply: apk update / apk upgrade as root). No password, no sudo.
+// software update (milux-update-check/-apply: apk update / apk upgrade as root) and "Sensors off" (milux-sensors-off/
+// -full/-on: milux-sensors-root closes or reopens the cameras and microphone capture). No password, no sudo.
 polkit.addRule(function(action, subject) {
 	if (action.id != "org.freedesktop.systemd1.manage-units" ||
 	    !subject.isInGroup("wheel") || !subject.local || !subject.active)
 		return polkit.Result.NOT_HANDLED;
 	var units = [ "milux-ssh-on.service", "milux-ssh-off.service",
-		      "milux-update-check.service", "milux-update-apply.service" ];
+		      "milux-update-check.service", "milux-update-apply.service",
+		      "milux-sensors-off.service", "milux-sensors-full.service", "milux-sensors-on.service" ];
 	if (action.lookup("verb") == "start" && units.indexOf(action.lookup("unit")) >= 0)
 		return polkit.Result.YES;
 	return polkit.Result.NOT_HANDLED;

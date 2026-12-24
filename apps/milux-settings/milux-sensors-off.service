@@ -1,0 +1,5 @@
+[Unit]
+Description=MiLux Settings: sensors off (cameras and microphone capture closed)
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/milux-sensors-root off
