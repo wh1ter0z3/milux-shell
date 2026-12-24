@@ -56,7 +56,7 @@ install -d "$H/.config/sxmo/hooks" "$H/.config/sxmo/userscripts" "$H/.config/ser
 
 # helper scripts: links, so package upgrades reach them (they must not live in ~/.config/sxmo/hooks: Sxmo renames
 # every file there to sxmo_hook_*.sh at login)
-for f in mocha_back.sh mocha_home.sh mocha_left.sh mocha_recents.sh mocha_vol.sh mocha_volkeys.sh milux-kbd milux_soundmonitor.sh \
+for f in mocha_back.sh mocha_home.sh mocha_left.sh mocha_recents.sh mocha_vol.sh mocha_volkeys.sh milux-dunstrc milux-kbd milux_soundmonitor.sh \
 	milux-backlight milux-display milux-devmode milux-powermenu milux-reading-mode mocha-touchbar; do
 	ln -sfn "$LX/$f" "$H/.local/bin/$f"
 done

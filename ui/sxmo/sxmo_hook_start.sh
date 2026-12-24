@@ -54,6 +54,8 @@ sxmo_jobs.sh start statusbar_periodics sxmo_run_aligned.sh 60 \
 	sxmo_hook_statusbar.sh periodics
 
 # dunst is required for warnings.
+# MiLux: the notification popups in the MiLux style (colours from the palette), before dunst starts
+[ -x "$HOME/.local/bin/milux-dunstrc" ] && "$HOME/.local/bin/milux-dunstrc"
 superctl start dunst
 
 # Sensors off (milux-sensors, Settings / quick settings): the location agent and auto-rotate stay stopped
