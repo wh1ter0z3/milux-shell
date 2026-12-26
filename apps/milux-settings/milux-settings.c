@@ -28,6 +28,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <glob.h>
@@ -50,6 +51,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include "xdg-shell-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
+#include "viewporter-client-protocol.h"
 #include "milux-device.h"
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -138,6 +140,27 @@ static long long now_ms(void)
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+
+/* MILUX_SETTINGS_STATS=1: one line per presented frame on stderr at exit (bench/tools: start time, render time, damaged px) */
+static int stats_on, dbg;
+static struct { long long t, us, px; } *stats;
+static int nstats;
+static long long now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+}
+static void stat_frame(long long t0, long long px)
+{
+	if (!stats_on) return;
+	if (!stats) stats = calloc(20000, sizeof *stats);
+	if (stats && nstats < 20000) { stats[nstats].t = t0; stats[nstats].us = now_us() - t0; stats[nstats].px = px; nstats++; }
+}
+static void stat_dump(void)
+{
+	for (int i = 0; i < nstats; i++) fprintf(stderr, "F %lld %lld %lld\n", stats[i].t, stats[i].us, stats[i].px);
 }
 
 /* ================= small helpers ================= */
@@ -255,20 +278,25 @@ static struct xkb_state *xstate;
 static int W = 768, H = 1024, S = 1, out_scale = 1, forced_scale;
 static int mode_w, mode_h;
 static int configured, quit, activated;
-static struct wl_buffer *buf;
+static struct wl_subcompositor *subc;
+static struct wp_viewporter *vporter;
+/* the drawing target: one layer buffer seen through a window onto the whole surface (device px). pix is offset so
+ * that pix[y * pstride + x] addresses window coordinates; the clip never leaves [tx0,tx1) x [ty0,ty1). */
 static uint32_t *pix;
-static size_t pixsize;
-static int bufw, bufh, busy, frame_pending, dirty = 1;
+static int pstride, tx0, ty0, tx1, ty1;
+static int frame_pending, dirty = 1;
+static int sdirty, sbdirty;              /* only the page's scroll / only the sidebar changed */
+static int shown;                        /* something was presented (page slides only from then on) */
 static long long last_draw;
 
 /* ================= drawing primitives (device px, XRGB target) ================= */
 static int cx0, cy0, cx1, cy1;
 static void clip_set(int x0, int y0, int x1, int y1)
 {
-	cx0 = x0 < 0 ? 0 : x0; cy0 = y0 < 0 ? 0 : y0;
-	cx1 = x1 > bufw ? bufw : x1; cy1 = y1 > bufh ? bufh : y1;
+	cx0 = x0 < tx0 ? tx0 : x0; cy0 = y0 < ty0 ? ty0 : y0;
+	cx1 = x1 > tx1 ? tx1 : x1; cy1 = y1 > ty1 ? ty1 : y1;
 }
-static void clip_reset(void) { clip_set(0, 0, bufw, bufh); }
+static void clip_reset(void) { clip_set(tx0, ty0, tx1, ty1); }
 
 static inline uint32_t mul8(uint32_t a, uint32_t b) { uint32_t t = a * b + 128; return (t + (t >> 8)) >> 8; }
 
@@ -286,7 +314,7 @@ static inline void px_over(uint32_t *d, uint32_t rgb, int A)
 static inline void blend(int x, int y, uint32_t rgb, int a)
 {
 	if (x < cx0 || y < cy0 || x >= cx1 || y >= cy1 || a <= 0) return;
-	px_over(&pix[y * bufw + x], rgb, a);
+	px_over(&pix[y * pstride + x], rgb, a);
 }
 
 static void fill_rect(int x, int y, int w, int h, uint32_t rgb, int a)
@@ -296,11 +324,11 @@ static void fill_rect(int x, int y, int w, int h, uint32_t rgb, int a)
 	if (x1 <= x0 || y1 <= y0) return;
 	if (a >= 255) {
 		uint32_t v = 0xff000000u | rgb;
-		for (int j = y0; j < y1; j++) { uint32_t *p = &pix[j * bufw + x0]; for (int i = x0; i < x1; i++) *p++ = v; }
+		for (int j = y0; j < y1; j++) { uint32_t *p = &pix[j * pstride + x0]; for (int i = x0; i < x1; i++) *p++ = v; }
 		return;
 	}
 	for (int j = y0; j < y1; j++)
-		for (int i = x0; i < x1; i++) px_over(&pix[j * bufw + i], rgb, a);
+		for (int i = x0; i < x1; i++) px_over(&pix[j * pstride + i], rgb, a);
 }
 
 /* corner mask: 1 = top-left, 2 = top-right, 4 = bottom-left, 8 = bottom-right */
@@ -546,7 +574,7 @@ static int draw_text_b(const char *s, int x, int cy, int px, uint32_t c, int bol
 					int yy = oy + j;
 					if (yy < cy0 || yy >= cy1) continue;
 					const uint8_t *r = e->bm + j * e->w;
-					uint32_t *d = &pix[yy * bufw];
+					uint32_t *d = &pix[yy * pstride];
 					for (int i = 0; i < e->w; i++) {
 						int xx = ox + i;
 						if (r[i] && xx >= cx0 && xx < cx1) px_over(&d[xx], c, r[i]);
@@ -649,7 +677,7 @@ static void blit_img(const uint32_t *img, int iw, int ih, int x, int y, int w, i
 		int yy = y + j;
 		if (yy < cy0 || yy >= cy1) continue;
 		const uint32_t *srow = img + (size_t)(j * ih / h) * iw;
-		uint32_t *d = &pix[yy * bufw];
+		uint32_t *d = &pix[yy * pstride];
 		int cy_ = j < r ? r - j : (j >= h - r ? j - (h - r - 1) : 0);
 		for (int i = 0; i < w; i++) {
 			int xx = x + i;
@@ -843,7 +871,7 @@ static int split, SBW, CX0, CW, PX0;
 static void regions(void);
 /* push / pop slide: the new page comes in from the right over the old one (Material 3 emphasized
  * decelerate), back slides it out (emphasized accelerate); both pages are drawn into the one buffer */
-static struct { int on, push, from; long long t0; } nav;
+static struct { int on, push, from, redo; long long t0; } nav;
 static int nav_quiet;                    /* no slide (sidebar selection, startup, external page changes) */
 static char srch[64];                    /* the sidebar's search text */
 static void go_page(int pg);
@@ -4279,7 +4307,7 @@ static int draw_picon(int ic, float cx, float cy, float s)
 			int a = 0, r = 0, g = 0, b = 0;
 			for (int k = 0; k < 4; k++) { int qa = q[k] >> 24; a += qa; r += (q[k] >> 16 & 255) * qa; g += (q[k] >> 8 & 255) * qa; b += (q[k] & 255) * qa; }
 			if (!a) continue;
-			px_over(&pix[yy * bufw + xx], (uint32_t)(r / a) << 16 | (g / a) << 8 | b / a, a / 4);
+			px_over(&pix[yy * pstride + xx], (uint32_t)(r / a) << 16 | (g / a) << 8 | b / a, a / 4);
 		}
 	}
 	return 1;
@@ -4805,36 +4833,208 @@ static void draw_sidebar(void)
 	if (!shown) draw_text("No results", L(30), L(SB_ITEMS_Y + 20), L(16), C_DIM);
 }
 
-static void buf_release(void *d, struct wl_buffer *b) { (void)d; if (b == buf) busy = 0; else wl_buffer_destroy(b); }
-static const struct wl_buffer_listener buf_l = { buf_release };
+/* ================= layers =================
+ * The window is a tree of subsurfaces, so scrolling and page slides are position / crop changes that sway composites
+ * on the GPU; pixels are only drawn and uploaded where something new appears:
+ *   - the root surface: a 1x1 page-colour buffer stretched over the window (wp_viewport), takes all input;
+ *   - the sidebar (split view): one buffer;
+ *   - a page set (two of them: the current page and, during a slide, the other page): a header buffer plus a ring of
+ *     tiles of TILE logical rows. Tile k holds the page's content rows [k*TILE, (k+1)*TILE) and lives in slot k % n;
+ *     scrolling moves the tiles and crops the edge ones with wp_viewport; a tile is drawn only when it scrolls in;
+ *   - the slide's dim (1x1 black, alpha per frame) and the edge shadow (a 10x1 gradient), stretched.
+ * Redraws of a whole layer go through a scratch buffer and only the rows that changed are copied and damaged, so a
+ * pressed row or a ticking battery percentage uploads a strip, not 12.6 MB.
+ * Buffers: written only after the frame callback (sway has uploaded the previous contents by then); all are freed
+ * after 2 s idle (sway keeps the textures). Memory: one page set is the visible content area plus one tile. */
+#define TILE 96
+#define MAXT 24
+typedef struct { struct wl_buffer *b; uint32_t *px; int w, h; } lbuf;      /* device px */
+typedef struct {
+	struct wl_surface *s;
+	struct wl_subsurface *ss;
+	struct wp_viewport *vp;
+	struct wl_buffer *att;          /* the buffer last attached (NULL: none, or it was freed) */
+	int mapped, dirty;              /* a buffer is shown; a commit is due */
+	int x, y, sx, sy, sw, sh, dw, dh;   /* position, source crop and size (logical) */
+} sub;
+typedef struct {
+	sub hs, ts[MAXT];
+	lbuf hb, tb[MAXT];
+	int tk[MAXT];                   /* the content tile a slot holds, -1: none */
+	uint64_t th[MAXT];              /* and a hash of what it was drawn from */
+	int hok, shadow;                /* header drawn, with the scrolled-separator state */
+	int n, d, pg, gen;              /* slots; page (stack depth, page id) and geometry generation it holds */
+	void *mem; size_t memsz;
+} pset;
+static pset ps[2];
+static int cur_set, geo_gen = 1, lay_w, lay_h, lay_s, lay_split, lay_cw;
+static sub sb_s, dim_s, shd_s;
+static lbuf sbb;
+static int sb_ok, sb_gen;
+static uint64_t sb_hash;
+static void *sb_mem; static size_t sb_memsz;
+static uint32_t *scratch; static size_t scratch_sz;
+static struct wp_viewport *root_vp;
+static lbuf bg_b, dim_b[64], shd_b;
+static uint32_t bg_col = 1;             /* (an impossible XRGB value: not created yet) */
+static void *dim_mem;
+static struct wl_region *no_input;
+static long long dmg_px;                 /* damaged px this frame (stats) */
 
-static void drop_buffer(void)
+static struct wl_buffer *shm_buffers(void **mem, size_t *sz, size_t size, int n, const int *w, const int *h, uint32_t fmt, struct wl_buffer **out, uint32_t **px)
 {
-	if (!buf) return;
-	if (busy) busy = 0;            /* sway still holds it: destroyed on release (buf_release) */
-	else wl_buffer_destroy(buf);
-	buf = NULL;
-	munmap(pix, pixsize);
-	pix = NULL;
-}
-
-static int make_buffer(void)
-{
-	int bw = W * S, bh = H * S;
-	if (buf && bw == bufw && bh == bufh) return 1;
-	drop_buffer();
-	bufw = bw; bufh = bh;
-	pixsize = (size_t)bw * bh * 4;
 	int fd = memfd_create("milux-settings", MFD_CLOEXEC);
-	if (fd < 0 || ftruncate(fd, pixsize) < 0) { if (fd >= 0) close(fd); return 0; }
-	pix = mmap(NULL, pixsize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (pix == MAP_FAILED) { pix = NULL; close(fd); return 0; }
-	struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, pixsize);
-	buf = wl_shm_pool_create_buffer(pool, 0, bw, bh, bw * 4, WL_SHM_FORMAT_XRGB8888);
-	wl_buffer_add_listener(buf, &buf_l, NULL);
+	if (fd < 0 || ftruncate(fd, size) < 0) { if (fd >= 0) close(fd); return NULL; }
+	void *m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (m == MAP_FAILED) { close(fd); return NULL; }
+	struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
+	size_t off = 0;
+	for (int i = 0; i < n; i++) {
+		out[i] = wl_shm_pool_create_buffer(pool, off, w[i], h[i], w[i] * 4, fmt);
+		if (px) px[i] = (uint32_t *)((char *)m + off);
+		off += (size_t)w[i] * h[i] * 4;
+	}
 	wl_shm_pool_destroy(pool);
 	close(fd);
+	*mem = m; *sz = size;
+	return out[0];
+}
+
+static void sub_init(sub *u)
+{
+	u->s = wl_compositor_create_surface(comp);
+	u->ss = wl_subcompositor_get_subsurface(subc, u->s, surf);
+	u->vp = wp_viewporter_get_viewport(vporter, u->s);
+	wl_surface_set_input_region(u->s, no_input);
+	u->x = u->y = u->sx = u->sy = u->sw = u->sh = u->dw = u->dh = -1;
+}
+
+static void sub_hide(sub *u)
+{
+	if (u->s && u->mapped) { wl_surface_attach(u->s, NULL, 0, 0); u->mapped = 0; u->att = NULL; u->dirty = 1; }
+}
+
+/* show b (scale sc) at window position x,y: its logical source rect sx,sy,sw,sh stretched to dw x dh */
+static void sub_show2(sub *u, lbuf *b, int sc, int x, int y, int sx, int sy, int sw, int sh, int dw, int dh)
+{
+	if (!b || !b->b || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) { sub_hide(u); return; }
+	if (!u->s) sub_init(u);
+	if (u->att != b->b || !u->mapped) {
+		wl_surface_set_buffer_scale(u->s, sc);
+		wl_surface_attach(u->s, b->b, 0, 0);
+		wl_surface_damage_buffer(u->s, 0, 0, b->w, b->h);
+		dmg_px += (long long)b->w * b->h;
+		u->att = b->b; u->mapped = 1; u->dirty = 1;
+	}
+	if (x != u->x || y != u->y) { wl_subsurface_set_position(u->ss, x, y); u->x = x; u->y = y; u->dirty = 1; }
+	if (sx != u->sx || sy != u->sy || sw != u->sw || sh != u->sh) {
+		wp_viewport_set_source(u->vp, wl_fixed_from_int(sx), wl_fixed_from_int(sy), wl_fixed_from_int(sw), wl_fixed_from_int(sh));
+		u->sx = sx; u->sy = sy; u->sw = sw; u->sh = sh; u->dirty = 1;
+	}
+	if (dw != u->dw || dh != u->dh) { wp_viewport_set_destination(u->vp, dw, dh); u->dw = dw; u->dh = dh; u->dirty = 1; }
+}
+static void sub_show(sub *u, lbuf *b, int x, int y, int sx, int sy, int w, int h) { sub_show2(u, b, S, x, y, sx, sy, w, h, w, h); }
+
+/* new pixels in rows [y0,y1) of b: uploaded now if b is the shown buffer, else by its next attach */
+static void sub_damage(sub *u, lbuf *b, int y0, int y1)
+{
+	if (y1 <= y0 || !u->s || !u->mapped || u->att != b->b) return;
+	dmg_px += (long long)(y1 - y0) * b->w;
+	wl_surface_attach(u->s, b->b, 0, 0);
+	wl_surface_damage_buffer(u->s, 0, y0, b->w, y1 - y0);
+	u->dirty = 1;
+}
+
+static int committed;                    /* this frame changed something (else no commit: sway would send no frame done) */
+static void sub_commit(sub *u) { if (u->s && u->dirty) { wl_surface_commit(u->s); u->dirty = 0; committed = 1; } }
+
+/* the drawing target: buffer b, whose (0,0) is window device px (x0,y0) */
+static void target(lbuf *b, int x0, int y0)
+{
+	pstride = b->w;
+	pix = b->px - (ptrdiff_t)y0 * b->w - x0;
+	tx0 = x0; ty0 = y0; tx1 = x0 + b->w; ty1 = y0 + b->h;
+	clip_reset();
+}
+
+/* draw fn into b; with keep, b already holds the previous picture: draw into the scratch buffer and copy only the
+ * rows that changed. Returns the changed rows in [*r0,*r1). */
+static void paint(lbuf *b, int x0, int y0, int keep, void (*fn)(void *), void *arg, int *r0, int *r1)
+{
+	size_t sz = (size_t)b->w * b->h * 4;
+	lbuf t = *b;
+	if (keep) {
+		if (sz > scratch_sz) { free(scratch); scratch = malloc(sz); scratch_sz = scratch ? sz : 0; }
+		if (!scratch) keep = 0;
+		else t.px = scratch;
+	}
+	target(&t, x0, y0);
+	fill_rect(tx0, ty0, b->w, b->h, C_BG, 255);
+	fn(arg);
+	clip_reset();
+	if (!keep) { *r0 = 0; *r1 = b->h; return; }
+	size_t row = (size_t)b->w * 4;
+	int a = 0, z = b->h;
+	while (a < z && !memcmp((char *)scratch + a * row, (char *)b->px + a * row, row)) a++;
+	while (z > a && !memcmp((char *)scratch + (z - 1) * row, (char *)b->px + (z - 1) * row, row)) z--;
+	if (z > a) memcpy((char *)b->px + a * row, (char *)scratch + a * row, (z - a) * row);
+	*r0 = a; *r1 = z;
+}
+
+static void sub_forget(sub *u) { u->att = NULL; }     /* its buffer is freed: the next show attaches anew */
+static void pset_free(pset *P)
+{
+	sub_forget(&P->hs);
+	for (int i = 0; i < MAXT; i++) sub_forget(&P->ts[i]);
+	if (!P->mem) return;
+	for (int i = 0; i < P->n; i++) { wl_buffer_destroy(P->tb[i].b); P->tb[i].b = NULL; }
+	wl_buffer_destroy(P->hb.b); P->hb.b = NULL;
+	munmap(P->mem, P->memsz);
+	P->mem = NULL; P->n = 0; P->hok = 0; P->gen = 0;
+	for (int i = 0; i < MAXT; i++) P->tk[i] = -1;
+}
+
+static void pset_hide(pset *P)
+{
+	sub_hide(&P->hs);
+	for (int i = 0; i < MAXT; i++) sub_hide(&P->ts[i]);
+}
+
+static int pset_alloc(pset *P)
+{
+	if (P->mem && P->gen == geo_gen) return 1;
+	pset_free(P);
+	int vh = H - HDR, n = (vh + TILE - 1) / TILE + 1;
+	if (n > MAXT) n = MAXT;
+	int w[MAXT + 1], h[MAXT + 1];
+	struct wl_buffer *bb[MAXT + 1];
+	uint32_t *px[MAXT + 1];
+	w[0] = L(CW); h[0] = L(HDR);
+	for (int i = 1; i <= n; i++) { w[i] = L(CW); h[i] = L(TILE); }
+	size_t size = (size_t)L(CW) * (L(HDR) + n * L(TILE)) * 4;
+	if (!shm_buffers(&P->mem, &P->memsz, size, n + 1, w, h, WL_SHM_FORMAT_XRGB8888, bb, px)) return 0;
+	P->hb = (lbuf){ bb[0], px[0], w[0], h[0] };
+	for (int i = 0; i < n; i++) { P->tb[i] = (lbuf){ bb[i + 1], px[i + 1], w[i + 1], h[i + 1] }; P->tk[i] = -1; }
+	P->n = n; P->gen = geo_gen; P->hok = 0; P->d = -1;
 	return 1;
+}
+
+static void layers_free(void)
+{
+	pset_free(&ps[0]); pset_free(&ps[1]);
+	sub_forget(&sb_s);
+	if (sb_mem) { wl_buffer_destroy(sbb.b); sbb.b = NULL; munmap(sb_mem, sb_memsz); sb_mem = NULL; sb_ok = 0; }
+	free(scratch); scratch = NULL; scratch_sz = 0;
+}
+
+/* idle: the other page and the scratch buffer after 2 s; everything 2 s after losing focus (while focused the page
+ * stays, so a redraw request that changes nothing costs no drawing). sway keeps showing its textures; the next
+ * frame draws what it needs again. */
+static void idle_free(int all)
+{
+	pset_free(&ps[cur_set ^ 1]);
+	free(scratch); scratch = NULL; scratch_sz = 0;
+	if (all) layers_free();
 }
 
 static void frame_done(void *d, struct wl_callback *cb, uint32_t t) { (void)d; (void)t; wl_callback_destroy(cb); frame_pending = 0; }
@@ -4863,72 +5063,262 @@ static float bezier(float x1, float y1, float x2, float y2, float t)   /* Materi
 	return 3 * v * v * u * y1 + 3 * v * u * u * y2 + u * u * u;
 }
 
-/* one page (stack level d) drawn with its left edge at CX0 + off; dim: the page underneath (0..255) */
-static void draw_page(int d, float off, int dim)
+/* page context: stack level d with its own scroll, rows built (as if it were the current page) */
+static int pc_sd, rows_other;
+static float pc_ss;
+static void page_enter(int d)
 {
-	int sd = depth;
-	float ss = scroll_y;
+	pc_sd = depth; pc_ss = scroll_y;
+	if (d != depth) rows_other = 1;
 	depth = d;
-	if (d != sd) scroll_y = sstk[d];
-	PX0 = CX0 + (int)off;
+	if (d != pc_sd) scroll_y = sstk[d];
+	PX0 = CX0;
 	build_rows();
 	float ms = max_scroll();
 	if (scroll_y > ms) scroll_y = ms;
 	if (scroll_y < 0) scroll_y = 0;
-	clip_set(L(CX0), 0, L(CX0 + CW), bufh);
-	fill_rect(L(PX0), 0, L(CW), bufh, C_BG, 255);
-	clip_set(L(CX0 > PX0 ? CX0 : PX0), L(HDR), L(CX0 + CW), bufh);
-	int sy = (int)scroll_y;
+}
+static void page_leave(int d)
+{
+	if (d != pc_sd) { sstk[d] = scroll_y; scroll_y = pc_ss; }
+	depth = pc_sd;
+}
+
+static void draw_tile_fn(void *a)                 /* content rows of tile k, drawn as if scrolled to k * TILE */
+{
+	int k = (int)(intptr_t)a, sy = k * TILE;
 	for (int i = 0; i < nrows; i++) {
 		int ry = rows[i].y - sy;
-		if (ry + rows[i].h < HDR || ry > H) continue;
+		if (ry + rows[i].h < HDR - 16 || ry > HDR + TILE + 16) continue;
 		draw_row(i, ry);
 	}
-	clip_set(L(CX0), 0, L(CX0 + CW), bufh);
-	draw_header();
-	if (dim) fill_rect(L(CX0), 0, L(CW), bufh, 0x000000, dim);
-	if (off > 0)                                        /* a soft shadow along the sliding page's edge */
-		for (int k = 0; k < 10; k++) fill_rect(L(PX0) - L(k + 1), 0, L(1), bufh, 0x000000, 40 - k * 4);
-	clip_reset();
-	if (d != sd) { sstk[d] = scroll_y; scroll_y = ss; }
-	depth = sd;
-	PX0 = CX0;
+}
+static void draw_header_fn(void *a) { (void)a; draw_header(); }
+static void draw_sidebar_fn(void *a) { (void)a; draw_sidebar(); }
+
+/* What a tile shows is a function of its rows (plain data) plus a little global state, so a redraw request only
+ * repaints the tiles whose inputs changed. Rows drawn from other state (thumbnails, logo, text field, keypad) are
+ * always repainted. */
+static int vol_gen;
+static uint64_t lh_fnv(uint64_t h, const void *p, size_t n) { const unsigned char *c = p; while (n--) { h ^= *c++; h *= 1099511628211ULL; } return h; }
+static uint64_t lh_fnv_i(uint64_t h, int v) { return lh_fnv(h, &v, sizeof v); }
+static uint64_t lh_fnv_s(uint64_t h, const char *t) { return lh_fnv(h, t, strlen(t) + 1); }
+static uint64_t glob_hash(void)
+{
+	int npic = 0;
+	for (int i = 0; i < IC_N; i++) npic += picon[i] != NULL;
+	uint64_t h = lh_fnv(1469598103934665603ULL, &th, sizeof th);
+	int v[] = { S, W, H, CW, colx, colw, field_focus, split, wz, npic, devopts };
+	return lh_fnv(h, v, sizeof v);
+}
+static uint64_t tile_hash(int k)
+{
+	uint64_t h = glob_hash();
+	int y0 = HDR + k * TILE - 16, y1 = HDR + k * TILE + TILE + 16;
+	for (int i = 0; i < nrows; i++) {
+		row *r = &rows[i];
+		if (r->y + r->h < y0 || r->y > y1) continue;
+		h = lh_fnv(h, &r->type, 10 * sizeof(int));
+		h = lh_fnv_s(h, r->t); h = lh_fnv_s(h, r->s); h = lh_fnv_s(h, r->v);
+		h = lh_fnv(h, &r->y, 6 * sizeof(int));
+		h = lh_fnv_i(h, i == pressed ? 1 + pressed_sub : 0);
+		if (r->type == R_THUMBS || r->type == R_LOGO || r->type == R_FIELD || r->type == R_KEYPAD) h = lh_fnv_i(h, vol_gen);
+	}
+	return h;
+}
+
+static int tile_needed(int k) { return k >= 0 && HDR + k * TILE < content_h + 16; }
+
+/* bring page set P up to date for the page in context (page_enter done); all: its contents may have changed */
+static void pset_update(pset *P, int all)
+{
+	int r0, r1, sy = (int)scroll_y, sh = scroll_y > 1;
+	if (P->d != depth || P->pg != PAGE) { P->hok = 0; for (int i = 0; i < P->n; i++) P->tk[i] = -1; P->d = depth; P->pg = PAGE; }
+	if (!P->hok || all || P->shadow != sh) {
+		paint(&P->hb, L(CX0), 0, P->hok, draw_header_fn, NULL, &r0, &r1);
+		sub_damage(&P->hs, &P->hb, r0, r1);
+		P->hok = 1; P->shadow = sh;
+	}
+	int k0 = sy / TILE, k1 = (sy + H - HDR - 1) / TILE;
+	if (all) vol_gen++;
+	for (int k = k0; k <= k1; k++) {
+		int i = k % P->n, keep = P->tk[i] == k;
+		if (!tile_needed(k)) { if (keep) P->tk[i] = -1; continue; }     /* below the content: the page colour */
+		uint64_t h = tile_hash(k);                         /* (a tile off screen may have missed a change) */
+		if (keep && h == P->th[i]) continue;
+		if (dbg) fprintf(stderr, "milux-settings: tile page %d k %d %s\n", PAGE, k, keep ? "changed" : "new");
+		paint(&P->tb[i], L(CX0), L(HDR), keep, draw_tile_fn, (void *)(intptr_t)k, &r0, &r1);
+		sub_damage(&P->ts[i], &P->tb[i], r0, r1);
+		P->tk[i] = k; P->th[i] = h;
+	}
+}
+
+/* place page set P with its left edge at CX0 + off (cropped to the content column), scrolled to sy */
+static void pset_place(pset *P, int off, int sy)
+{
+	int x0 = off < 0 ? -off : 0, x1 = off > 0 ? CW - off : CW;     /* the visible part, page-local */
+	sub_show(&P->hs, &P->hb, CX0 + off + x0, 0, x0, 0, x1 - x0, HDR);
+	int k0 = sy / TILE, k1 = (sy + H - HDR - 1) / TILE;
+	for (int i = 0; i < P->n; i++) {
+		int k = P->tk[i];
+		if (k < k0 || k > k1 || k < 0) { sub_hide(&P->ts[i]); continue; }
+		int y = HDR + k * TILE - sy, c0 = y < HDR ? HDR - y : 0, c1 = y + TILE > H ? H - y : TILE;
+		sub_show(&P->ts[i], &P->tb[i], CX0 + off + x0, y + c0, x0, c0, x1 - x0, c1 - c0);
+	}
+}
+
+
+static void restack(pset *under, pset *over)       /* bottom to top: sidebar, under page, dim, shadow, over page */
+{
+	struct wl_surface *prev = surf;
+	sub *l[2 * (MAXT + 1) + 3];
+	int n = 0;
+	l[n++] = &sb_s;
+	l[n++] = &under->hs; for (int i = 0; i < MAXT; i++) l[n++] = &under->ts[i];
+	l[n++] = &dim_s; l[n++] = &shd_s;
+	l[n++] = &over->hs; for (int i = 0; i < MAXT; i++) l[n++] = &over->ts[i];
+	for (int i = 0; i < n; i++) {
+		if (!l[i]->s) sub_init(l[i]);
+		wl_subsurface_place_above(l[i]->ss, prev);
+		prev = l[i]->s;
+	}
+}
+
+static void deco_buffers(void)                     /* the dim levels and the shadow gradient (premultiplied ARGB) */
+{
+	if (dim_mem) return;
+	size_t sz;
+	int w[65], h[65];
+	struct wl_buffer *bb[65];
+	uint32_t *px[65];
+	for (int i = 0; i < 64; i++) { w[i] = 1; h[i] = 1; }
+	w[64] = 10; h[64] = 1;
+	if (!shm_buffers(&dim_mem, &sz, 64 * 4 + 40, 65, w, h, WL_SHM_FORMAT_ARGB8888, bb, px)) return;
+	for (int i = 0; i < 64; i++) { dim_b[i] = (lbuf){ bb[i], px[i], 1, 1 }; px[i][0] = (uint32_t)i << 24; }
+	shd_b = (lbuf){ bb[64], px[64], 10, 1 };
+	for (int i = 0; i < 10; i++) px[64][i] = (uint32_t)(4 * (i + 1)) << 24;   /* 4 at the far end .. 40 at the edge */
+}
+
+static void set_bg(void)
+{
+	if (bg_b.b && bg_col == (uint32_t)C_BG) return;
+	void *m; size_t sz; int w = 1, h = 1; uint32_t *px;
+	struct wl_buffer *b;
+	if (!shm_buffers(&m, &sz, 4, 1, &w, &h, WL_SHM_FORMAT_XRGB8888, &b, &px)) return;
+	px[0] = 0xff000000u | C_BG;
+	munmap(m, sz);                                  /* sway copies it on commit */
+	if (bg_b.b) wl_buffer_destroy(bg_b.b);
+	bg_b = (lbuf){ b, NULL, 1, 1 }; bg_col = C_BG;
+	wl_surface_set_buffer_scale(surf, 1);
+	wl_surface_attach(surf, b, 0, 0);
+	wl_surface_damage_buffer(surf, 0, 0, 1, 1);
+	committed = 1;
 }
 
 static void draw(void)
 {
+	long long st0 = now_us();
+	dmg_px = 0; committed = 0;
 	regions();
 	if (split && depth == 0) { nav_quiet = 1; push_page(PG_DISPLAY); nav_quiet = 0; }   /* a page is always shown */
-	if (busy) drop_buffer();          /* sway still reads the old one */
-	if (!make_buffer()) return;
-	clip_reset();
-	fill_rect(0, 0, bufw, bufh, C_BG, 255);
+	if (W != lay_w || H != lay_h || S != lay_s || split != lay_split || CW != lay_cw) {   /* rotated / rescaled */
+		pset_hide(&ps[cur_set ^ 1]);
+		layers_free();
+		lay_w = W; lay_h = H; lay_s = S; lay_split = split; lay_cw = CW;
+		geo_gen++;
+		wp_viewport_set_destination(root_vp, W, H);
+		struct wl_region *op = wl_compositor_create_region(comp);
+		wl_region_add(op, 0, 0, W, H);
+		wl_surface_set_opaque_region(surf, op);
+		wl_region_destroy(op);
+		xdg_surface_set_window_geometry(xsurf, 0, 0, W, H);
+		committed = 1;
+	}
+	set_bg();
+	int all = dirty;
+
+	/* the sidebar */
+	if (split) {
+		if (!sb_mem || sb_gen != geo_gen) {
+			if (sb_mem) { wl_buffer_destroy(sbb.b); munmap(sb_mem, sb_memsz); sb_mem = NULL; }
+			int w = L(CX0), h = L(H);
+			uint32_t *px;
+			if (shm_buffers(&sb_mem, &sb_memsz, (size_t)w * h * 4, 1, &w, &h, WL_SHM_FORMAT_XRGB8888, &sbb.b, &px)) {
+				sbb.px = px; sbb.w = w; sbb.h = h; sb_gen = geo_gen; sb_ok = 0;
+			}
+		}
+		uint64_t sh = lh_fnv_s(glob_hash(), srch);         /* what the sidebar is drawn from */
+		int sv[] = { (int)sb_scroll, sb_pressed, depth >= 1 ? stack[1] : -1, air_on, air_busy, sens_on, sens_busy };
+		sh = lh_fnv(sh, sv, sizeof sv);
+		if (sb_mem && (!sb_ok || sbdirty || (all && sh != sb_hash))) {
+			int r0, r1;
+			sb_hash = sh;
+			paint(&sbb, 0, 0, sb_ok, draw_sidebar_fn, NULL, &r0, &r1);
+			sub_damage(&sb_s, &sbb, r0, r1);
+			sb_ok = 1;
+		}
+		if (sb_mem) sub_show(&sb_s, &sbb, 0, 0, 0, 0, CX0, H);
+	} else sub_hide(&sb_s);
+
+	pset *C = &ps[cur_set], *O = &ps[cur_set ^ 1];
 	if (nav.on) {
 		long long t = now_ms();
-		if (!nav.t0) nav.t0 = t - 16;                   /* the first frame already moves */
+		if (!nav.t0) {                               /* the slide starts: the page shown so far moves to the other set */
+			cur_set ^= 1; C = &ps[cur_set]; O = &ps[cur_set ^ 1];
+			if (pset_alloc(O)) { page_enter(nav.from); pset_update(O, 1); page_leave(nav.from); }   /* e.g. the tapped row */
+			if (pset_alloc(C)) { page_enter(depth); pset_update(C, 0); page_leave(depth); }
+			t = now_ms();
+			nav.t0 = t - 16;                         /* (after drawing the new page) the first frame already moves */
+			if (nav.push) restack(O, C); else restack(C, O);
+			deco_buffers();
+			nav.redo = 0;
+		} else if (all) nav.redo = 1;                /* something changed meanwhile: redrawn after the slide */
 		float k = (t - nav.t0) / (nav.push ? 320.0f : 230.0f);
 		if (k >= 1) { k = 1; nav.on = 0; }
 		float e = nav.push ? bezier(0.05f, 0.7f, 0.1f, 1.0f, k) : bezier(0.3f, 0.0f, 0.8f, 0.15f, k);
 		if (nav.on) {
-			int over = nav.push ? depth : nav.from, under = nav.push ? nav.from : depth;
-			float p = nav.push ? 1 - e : e;                 /* how far the upper page is out (0 = in place) */
-			draw_page(under, -CW * 0.25f * (1 - p), (int)(60 * (1 - p)));
-			draw_page(over, CW * p, 0);
-			build_rows();                               /* the rows of the current page, for the input */
-		} else draw_page(depth, 0, 0);
-	} else draw_page(depth, 0, 0);
-	if (split) draw_sidebar();
-	build_rows();
-	wl_surface_set_buffer_scale(surf, S);
-	wl_surface_attach(surf, buf, 0, 0);
-	wl_surface_damage_buffer(surf, 0, 0, bufw, bufh);
-	struct wl_callback *cb = wl_surface_frame(surf);
-	wl_callback_add_listener(cb, &frame_l, NULL);
-	frame_pending = 1;
-	wl_surface_commit(surf);
-	busy = 1;
-	dirty = nav.on;
-	last_draw = now_ms();
+			pset *over = nav.push ? C : O, *under = nav.push ? O : C;
+			int dover = nav.push ? depth : nav.from, dunder = nav.push ? nav.from : depth;
+			float p = nav.push ? 1 - e : e;          /* how far the upper page is out (0 = in place) */
+			int uoff = (int)(-CW * 0.25f * (1 - p)), ooff = (int)(CW * p), dim = (int)(60 * (1 - p));
+			pset_place(under, uoff, (int)(dunder == depth ? scroll_y : sstk[dunder]));
+			pset_place(over, ooff, (int)(dover == depth ? scroll_y : sstk[dover]));
+			if (dim > 0 && dim_mem) sub_show2(&dim_s, &dim_b[dim], 1, CX0, 0, 0, 0, 1, 1, CW, H);
+			else sub_hide(&dim_s);
+			int s0 = ooff < 10 ? 10 - ooff : 0;     /* the shadow left of the sliding page, cut at the column edge */
+			if (ooff > 0 && dim_mem) sub_show2(&shd_s, &shd_b, 1, CX0 + ooff - 10 + s0, 0, s0, 0, 10 - s0, 1, 10 - s0, H);
+			else sub_hide(&shd_s);
+		} else all = all || nav.redo;
+	}
+	if (!nav.on) {
+		sub_hide(&dim_s); sub_hide(&shd_s);
+		pset_hide(O);                /* its pixels are kept until idle: going back needs no drawing, only an upload */
+		if (pset_alloc(C)) {
+			page_enter(depth);
+			pset_update(C, all);
+			pset_place(C, 0, (int)scroll_y);
+			page_leave(depth);
+		}
+	}
+	if (rows_other || nav.on) { build_rows(); rows_other = 0; }   /* the rows of the current page, for the input */
+	/* the frame callback goes on the page header: sway sends frame done only to surfaces it shows, and the root
+	 * surface is completely covered by the opaque layers */
+	sub *fs = ps[cur_set].hs.mapped ? &ps[cur_set].hs : NULL;
+	sub_commit(&sb_s); sub_commit(&dim_s); sub_commit(&shd_s);
+	for (int j = 0; j < 2; j++) {
+		if (&ps[j].hs != fs) sub_commit(&ps[j].hs);
+		for (int i = 0; i < MAXT; i++) sub_commit(&ps[j].ts[i]);
+	}
+	if (committed || (fs && fs->dirty)) {
+		struct wl_callback *cb = wl_surface_frame(fs ? fs->s : surf);
+		wl_callback_add_listener(cb, &frame_l, NULL);
+		if (fs) { wl_surface_commit(fs->s); fs->dirty = 0; }
+		frame_pending = 1;
+		wl_surface_commit(surf);
+		shown = 1; committed = 1;
+	}
+	dirty = 0; sdirty = 0; sbdirty = 0;
+	if (committed) { last_draw = now_ms(); stat_frame(st0, dmg_px); }
 }
 
 /* ================= navigation & actions ================= */
@@ -4975,7 +5365,7 @@ static void push_page(int pg)
 {
 	if (depth >= 7) return;
 	sstk[depth] = scroll_y;
-	if (!nav_quiet && buf) { nav.on = 1; nav.push = 1; nav.from = depth; nav.t0 = 0; }
+	if (!nav_quiet && shown) { nav.on = 1; nav.push = 1; nav.from = depth; nav.t0 = 0; }
 	stack[++depth] = pg;
 	scroll_y = 0;
 	field_focus = pg == PG_WIFI_PASS || (pg == PG_PINPAD && pn.etype == ET_PASSWORD);
@@ -4994,7 +5384,7 @@ static void pop_page(void)
 {
 	if (depth == 0 || (split && depth == 1 && !nav_quiet)) { quit = 1; return; }   /* split: the sidebar is the root */
 	int was = PAGE;
-	if (!nav_quiet && buf) { nav.on = 1; nav.push = 0; nav.from = depth; nav.t0 = 0; }
+	if (!nav_quiet && shown) { nav.on = 1; nav.push = 0; nav.from = depth; nav.t0 = 0; }
 	sstk[depth] = scroll_y;
 	depth--;
 	scroll_y = sstk[depth];
@@ -5267,7 +5657,6 @@ static int thumb_at(row *r, float lx, float ly)
 	return -1;
 }
 
-static int dbg;
 static void press(float lx, float ly)
 {
 	if (dbg) fprintf(stderr, "milux-settings: press %.0f,%.0f page %d\n", lx, ly, PAGE);
@@ -5315,7 +5704,7 @@ static void motion(float lx, float ly)
 	if (!down) return;
 	if (sb_touch) {
 		if (!sb_drag && fabsf(ly - down_y) > 12 && sb_max_scroll() > 0) { sb_drag = 1; sb_pressed = -1; }
-		if (sb_drag) { sb_scroll = sb_down_scroll - (ly - down_y); sb_layout(); dirty = 1; return; }
+		if (sb_drag) { sb_scroll = sb_down_scroll - (ly - down_y); sb_layout(); sbdirty = 1; return; }
 		if (sb_pressed >= 0 && sb_hit(lx, ly) != sb_pressed) { sb_pressed = -1; dirty = 1; }
 		return;
 	}
@@ -5331,7 +5720,7 @@ static void motion(float lx, float ly)
 		float ms = max_scroll();
 		if (scroll_y < 0) scroll_y = 0;
 		if (scroll_y > ms) scroll_y = ms;
-		dirty = 1;
+		sdirty = 1;
 	}
 }
 
@@ -5384,7 +5773,7 @@ static void fling_step(void)
 	if (scroll_y < 0) { scroll_y = 0; vel = 0; }
 	if (scroll_y > ms) { scroll_y = ms; vel = 0; }
 	if (fabsf(vel) < 0.02f) fling = 0;
-	dirty = 1;
+	sdirty = 1;
 }
 
 /* touch */
@@ -5441,7 +5830,7 @@ static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_
 	float ms = max_scroll();
 	if (scroll_y < 0) scroll_y = 0;
 	if (scroll_y > ms) scroll_y = ms;
-	dirty = 1;
+	sdirty = 1;
 }
 static void p_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
 static void p_asrc(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
@@ -5660,6 +6049,8 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
 	(void)d;
 	if (!strcmp(iface, wl_compositor_interface.name)) comp = wl_registry_bind(r, name, &wl_compositor_interface, ver < 4 ? ver : 4);
 	else if (!strcmp(iface, wl_shm_interface.name)) shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
+	else if (!strcmp(iface, wl_subcompositor_interface.name)) subc = wl_registry_bind(r, name, &wl_subcompositor_interface, 1);
+	else if (!strcmp(iface, wp_viewporter_interface.name)) vporter = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
 	else if (!strcmp(iface, xdg_wm_base_interface.name)) { wm = wl_registry_bind(r, name, &xdg_wm_base_interface, ver < 4 ? ver : 4); xdg_wm_base_add_listener(wm, &wm_l, NULL); }
 	else if (!strcmp(iface, wl_seat_interface.name) && !seat) { seat = wl_registry_bind(r, name, &wl_seat_interface, ver < 5 ? ver : 5); wl_seat_add_listener(seat, &seat_l, NULL); }
 	else if (!strcmp(iface, wl_output_interface.name) && !output && ver >= 2) { output = wl_registry_bind(r, name, &wl_output_interface, 2); wl_output_add_listener(output, &out_l, NULL); }
@@ -5769,6 +6160,7 @@ int main(int argc, char **argv)
 	const char *fs = getenv("MILUX_SETTINGS_SCALE");
 	if (fs && atoi(fs) > 0 && atoi(fs) <= 3) forced_scale = atoi(fs);
 	dbg = getenv("MILUX_SETTINGS_DEBUG") != NULL;
+	stats_on = getenv("MILUX_SETTINGS_STATS") != NULL;
 	theme_load();
 	char thd[PATH_MAX];
 	theme_path("", thd, sizeof thd);
@@ -5790,7 +6182,7 @@ int main(int argc, char **argv)
 	struct wl_registry *reg = wl_display_get_registry(dpy);
 	wl_registry_add_listener(reg, &reg_l, NULL);
 	wl_display_roundtrip(dpy);
-	if (!comp || !shm || !wm) { fprintf(stderr, "milux-settings: compositor lacks wl_shm/xdg-shell\n"); return 1; }
+	if (!comp || !shm || !wm || !subc || !vporter) { fprintf(stderr, "milux-settings: compositor lacks wl_shm/xdg-shell/subsurfaces/viewporter\n"); return 1; }
 	wl_display_roundtrip(dpy);             /* output scale, seat caps */
 	set_scale();
 	if (tim && seat) { ti = zwp_text_input_manager_v3_get_text_input(tim, seat); zwp_text_input_v3_add_listener(ti, &ti_l, NULL); }
@@ -5803,6 +6195,8 @@ int main(int argc, char **argv)
 	}
 
 	surf = wl_compositor_create_surface(comp);
+	root_vp = wp_viewporter_get_viewport(vporter, surf);
+	no_input = wl_compositor_create_region(comp);
 	xsurf = xdg_wm_base_get_xdg_surface(wm, surf);
 	xdg_surface_add_listener(xsurf, &xs_l, NULL);
 	top = xdg_surface_get_toplevel(xsurf);
@@ -5821,7 +6215,7 @@ int main(int argc, char **argv)
 	while (!quit) {
 		long long t = now_ms();
 		if (fling && !frame_pending) fling_step();
-		if (configured && dirty && !frame_pending) draw();
+		if (configured && (dirty || sdirty || sbdirty || nav.on) && !frame_pending) draw();
 		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
 		if (wl_display_flush(dpy) < 0 && errno != EAGAIN) { wl_display_cancel_read(dpy); break; }
 
@@ -5829,7 +6223,12 @@ int main(int argc, char **argv)
 		long long dl = -1;
 #define DL(v) do { long long _v = (v); if (_v > 0 && (dl < 0 || _v < dl)) dl = _v; } while (0)
 		if (fling || nav.on) DL(t + 16);
-		if (buf && !dirty && !down && !fling) DL(last_draw + (busy ? 4000 : 2000));
+		int want = dirty || sdirty || sbdirty || nav.on;
+		if (!want && !down && !fling) {
+			if (ps[cur_set ^ 1].mem || scratch) DL(last_draw + 2000);
+			else if (!activated && (ps[cur_set].mem || sb_mem)) DL(last_draw + 2000);
+		}
+		if (want && frame_pending) DL(last_draw + 500);   /* a frame done that never comes (hidden window): retry slowly */
 		if (activated && (PAGE == PG_POWER || PAGE == PG_MAIN)) DL(bat_tick);
 		if (bt.scanning && PAGE == PG_BT) DL(t + 1000);
 		if ((PAGE == PG_UPDATE && up_running()) || (0)) DL(t + 1000);
@@ -5877,9 +6276,12 @@ int main(int argc, char **argv)
 		if (bt.scanning && PAGE == PG_BT) dirty = 1;
 		if ((PAGE == PG_CRYPT || PAGE == PG_PIN) && !strcmp(pn.files, "running")) { static long long ft; if (t - ft >= 2000) { ft = t; pin_refresh(); dirty = 1; } }
 		if (PAGE == PG_UPDATE && up_running()) { static long long ut; if (t - ut >= 900) { ut = t; up_read(); dirty = 1; } }
-		/* idle: give the buffer back (sway keeps its texture) */
-		if (buf && !busy && !dirty && !down && !fling && t - last_draw >= 2000) drop_buffer();
-		if (buf && busy && !dirty && !down && !fling && t - last_draw >= 4000) drop_buffer();
+		/* idle: give the buffers back (sway keeps the textures) */
+		if ((dirty || sdirty || sbdirty || nav.on) && frame_pending && t - last_draw >= 500) frame_pending = 0;
+		if (!dirty && !sdirty && !sbdirty && !down && !fling && !nav.on) {
+			if (t - last_draw >= 2000 && (ps[cur_set ^ 1].mem || scratch)) idle_free(0);
+			if (!activated && t - last_draw >= 2000 && (ps[cur_set].mem || sb_mem)) idle_free(1);
+		}
 	}
 	{
 		char p[PATH_MAX];
@@ -5888,5 +6290,6 @@ int main(int argc, char **argv)
 	}
 	if (ti_enabled && ti) { zwp_text_input_v3_disable(ti); zwp_text_input_v3_commit(ti); wl_display_flush(dpy); }
 	if (osk_shown) run(NULL, 0, 0, 0, "pkill", "-USR1", "-x", "wvkbd-mobintl", NULL);
+	stat_dump();
 	return 0;
 }
