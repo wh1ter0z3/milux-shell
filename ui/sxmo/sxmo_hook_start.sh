@@ -22,6 +22,13 @@ done
 # Not dangerous if "locker" isn't an available state
 sxmo_state.sh set locker
 
+# MiLux: start locked, and lock FIRST, before the home screen or anything else is drawn, so the lock screen is the
+# first picture after the boot text. With a PIN set (milux-lock enabled: ~/.config/milux/lock.conf) the session comes
+# up behind it, so a restarted or stolen tablet never opens unlocked. With file encryption on (files-encrypted) always:
+# entering the secret there is what unlocks the encrypted folders.
+{ [ -e "$XDG_CONFIG_HOME/milux/lock.conf" ] || [ -e "$XDG_CONFIG_HOME/milux/files-encrypted" ]; } &&
+	command -v milux-lockctl >/dev/null && milux-lockctl lock &
+
 if [ -n "$SXMO_ROTATE_START" ]; then
 	sxmo_rotate.sh
 fi
@@ -204,9 +211,3 @@ sxmo_migrate.sh state || sxmo_notify_user.sh --urgency=critical \
 
 # mocha: on-screen keyboard always running hidden; it shows itself on text fields (--auto)
 if [ -x "$HOME/.local/bin/milux-kbd" ]; then "$HOME/.local/bin/milux-kbd" start & else sxmo_keyboard.sh open & fi
-
-# MiLux: start locked. With a PIN set (milux-lock enabled: ~/.config/milux/lock.conf) the session comes up behind the
-# lock screen, so a restarted or stolen tablet never opens unlocked. With file encryption on (files-encrypted) always:
-# entering the secret there is what unlocks the encrypted folders.
-{ [ -e "$XDG_CONFIG_HOME/milux/lock.conf" ] || [ -e "$XDG_CONFIG_HOME/milux/files-encrypted" ]; } &&
-	command -v milux-lockctl >/dev/null && (sleep 2; milux-lockctl lock) &
