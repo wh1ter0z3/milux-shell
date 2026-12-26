@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# milux-bugreport: collect what a bug report needs into one archive in the user's home (run with sudo for the kernel
+# log and the crash records). Contents: versions, the last crash records (pstore/heartbeat), dmesg, the journal tail,
+# battery / thermal / memory / power state. Left out on purpose: Wi-Fi profiles and passwords, keys, shell history,
+# user files.
+set -u
+U=${SUDO_USER:-$(id -un)}
+H=$(getent passwd "$U" | cut -d: -f6)
+T=$(mktemp -d /var/tmp/milux-bugreport.XXXXXX) || exit 1
+D=$T/milux-bugreport-$(date +%Y%m%d-%H%M%S)
+mkdir -p "$D"
+run() { f=$1; shift; { echo "\$ $*"; "$@" 2>&1; } > "$D/$f" 2>&1; }
+run system.txt sh -c 'uname -a; cat /etc/os-release; uptime; cat /proc/cmdline'
+run packages.txt sh -c 'apk info -v 2>/dev/null | grep -E "^(milux|linux-postmarketos|device-|sxmo|sway|wlroots|mesa|smedio|postmarketos-base)" | sort'
+run memory.txt sh -c 'free -m; echo; cat /proc/pressure/memory 2>/dev/null; echo; ps -o pid,rss,comm | sort -k2 -n -r | head -25'
+run power.txt sh -c 'for p in /sys/class/power_supply/*; do echo "== $p"; grep . $p/status $p/capacity $p/voltage_now $p/current_now $p/temp $p/online 2>/dev/null; done; cat /sys/module/tegra_pm/parameters/lp0 2>/dev/null; cat /etc/tuned/active_profile 2>/dev/null'
+run thermal.txt sh -c 'for z in /sys/class/thermal/thermal_zone*; do echo "$(cat $z/type) $(cat $z/temp)"; done; cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq; cat /sys/class/devfreq/*/cur_freq 2>/dev/null'
+run gpu.txt sh -c 'grep . /sys/module/nouveau/parameters/tegra_* 2>/dev/null; cat /sys/bus/platform/devices/57000000.gpu/power/runtime_status 2>/dev/null'
+run network.txt sh -c 'ip -br addr; nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null'
+if [ "$(id -u)" = 0 ]; then
+	run dmesg.txt dmesg
+	run journal-boot.txt journalctl -b --no-pager -n 3000
+	run journal-prev-boot.txt journalctl -b -1 --no-pager -n 1500
+	if [ -d /var/lib/milux-crash ]; then
+		mkdir -p "$D/crash"
+		cp /var/lib/milux-crash/boots.log "$D/crash/" 2>/dev/null
+		for c in $(ls -d /var/lib/milux-crash/2* 2>/dev/null | tail -3); do cp -r "$c" "$D/crash/"; done
+	fi
+else
+	echo "run with sudo to include the kernel log, the journal and the crash records" > "$D/NOTE.txt"
+fi
+# no Wi-Fi names / passwords: drop SSIDs from what was collected
+sed -i -E 's/(SSID|ssid)[ :=][^ ]*/\1 <removed>/g' "$D"/*.txt 2>/dev/null
+OUT=$H/$(basename "$D").tar.gz
+tar -C "$T" -czf "$OUT" "$(basename "$D")" && chown "$U": "$OUT" 2>/dev/null
+rm -rf "$T"
+echo "milux-bugreport: $OUT ($(du -h "$OUT" | cut -f1)). Attach it to your report."

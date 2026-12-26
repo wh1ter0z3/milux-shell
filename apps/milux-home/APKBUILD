@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-home
 pkgver=0.1
-pkgrel=30
+pkgrel=31
 pkgdesc="MiLux home screen for Sxmo/sway: wallpaper, clock, widgets, app grid, quick settings"
 url="https://postmarketos.org"
 arch="all"
@@ -30,7 +30,7 @@ package() {
 }
 
 sha512sums="
-9859f013495ef35a30e7f5e65f02fe01dbf2dd958bc1591dabe7abac6884a0ac2cdad8737153473817abff193f2b53379bf41c2056790d8347df8ce9f24a8e75  milux-home.c
+126fa06d78b2e18bcc1b309a2861359a4a88a69baead4c258d548f2bf543ad2163ad2be32df35f0d057ecfb6e235d53b1c44dc416277cc64f3411e10e58a74e7  milux-home.c
 f308499e2bdabcf79fbe8434851c0a75941aa60bf03cbf21bf96afa47dc9736ffad735ca20881a54aea758839cddcab1718f90bef7e1b85815fc2e04d90f8b34  quick.c
 2bada85c3c1006ca184ea0b1ee70a35de3f7404fa6d948674c2de6fed0b0f6be9c052282e244b666c9ba30287503883113ec15ed89d7fe54eccbef8f80ca0593  osd.c
 32bfbe874bd373c88c551ea731675ad15ee8cb74b2ef3f462f59ff23387f406d4646e53917426edde01126e771ca5287bd49b6becc31135ddefed0e421559b87  recents.c

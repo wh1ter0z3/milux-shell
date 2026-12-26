@@ -1631,6 +1631,9 @@ static int launch_main(const char *file, int preload)
 	if (preload ? running_window(file, &e, argv[2]) > 0 : focus_running(file, &e, argv[2])) return 0;   /* already open */
 	if (!(e.path[0] && chdir(e.path) == 0)) { const char *h = getenv("HOME"); if (h && chdir(h)) { /* stay */ } }
 	child_reset();
+	/* apps go before the shell under memory pressure: raise their OOM score (allowed without privileges; inherited
+	 * through systemd-run --scope, which execs the app itself). sway, milux-home and milux-lock keep 0. */
+	{ int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC); if (fd >= 0) { if (write(fd, "300", 3) != 3) { /* keep 0 */ } close(fd); } }
 	if (freezer_on()) {
 		char unit[200], *sv[90];
 		const char *b = strrchr(file, '/') ? strrchr(file, '/') + 1 : file;
