@@ -206,6 +206,11 @@ fi
 sxmo_migrate.sh state || sxmo_notify_user.sh --urgency=critical \
 	"Config needs migration" "$? file(s) in your sxmo configuration are out of date and disabled - using defaults until you migrate (run sxmo_migrate.sh)"
 
+# MiLux: xdg-desktop-portal (and its gtk/wlr backends) up before the first app: GTK 4 reads its settings from it when
+# it starts, and the first one after boot otherwise waits ~1 s for the activation. Late, so boot and unlock go
+# first; the first GTK app would start it anyway (it stays running), so it costs no extra memory in practice.
+(sleep 20; systemctl --user start --no-block xdg-desktop-portal.service 2>/dev/null) &
+
 # mocha: rotate the screen with the accelerometer (sensor hub, kernel r102+); toggle in System Menu > Config
 [ -z "$sensors_off" ] && sxmo_jobs.sh start autorotate sxmo_autorotate.sh &
 
