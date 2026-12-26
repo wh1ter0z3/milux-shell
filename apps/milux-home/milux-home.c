@@ -1814,7 +1814,7 @@ static void battery_status(char *sb, size_t n)
 
 /* ================= layout ================= */
 /* iPad-like. Landscape: a left column (thin clock, date, widget cards: month, battery, FM radio) beside a
- * 6-column grid. Portrait: a header (clock and date left, battery and radio cards right) above a 5-column
+ * 6-column grid. Portrait: the clock and date above a 5-column grid (the widget cards are landscape only).
  * grid. A floating glass dock holds the favourites. All in buffer px (logical * S). */
 static struct {
 	int land, cols, rows, cellw, cellh, cardw, cardh, label_px, content, smax, gx, gw;
@@ -1863,18 +1863,14 @@ static void layout(void)
 		L.bat = (rect){ cx, y, cw, ch }; y += ch + gap;
 		L.radio = (rect){ cx, y, cw, ch };
 	} else {
-		/* right: battery, then radio and memory & storage side by side (half width each) */
-		int hh = 222 * S, cw = W / 2 - 44 * S, cx = W - cw - 28 * S, gap = 12 * S, hw = (cw - gap) / 2;
+		/* portrait: only the clock and date above the grid; the widget cards (battery, radio, memory & storage,
+		 * calendar) look cramped beside a portrait clock, so they live in the landscape column only */
+		int hh = 182 * S;
 		L.side = (rect){ 0, 0, W, hh };
 		L.pane = (rect){ 0, hh, W, H - hh - dockh };
-		L.bat = (rect){ cx, 20 * S, cw, 92 * S };
-		L.radio = (rect){ cx, 20 * S + 92 * S + gap, hw, 92 * S };
-		L.sys = (rect){ cx + hw + gap, 20 * S + 92 * S + gap, hw, 92 * S };
+		L.bat = L.radio = (rect){ 0, 0, 0, 0 };
 	}
-	if (!find_app("mocha-radio.desktop")) {                      /* FM radio card only with the radio app */
-		if (!L.land && L.sys.w) { L.sys.x = L.radio.x; L.sys.w = L.bat.w; }   /* portrait: the system card takes the row */
-		L.radio = (rect){ 0, 0, 0, 0 };
-	}
+	if (!find_app("mocha-radio.desktop")) L.radio = (rect){ 0, 0, 0, 0 };   /* FM radio card only with the radio app */
 	L.dock = (rect){ 0, H - dockh, W, dockh };
 	L.gx = L.pane.x + (L.land ? 4 * S : 16 * S);
 	L.gw = L.pane.x + L.pane.w - (L.land ? 24 * S : 16 * S) - L.gx;
@@ -2088,7 +2084,7 @@ static void draw_side(void)
 	if (cfg.clock12) { hr %= 12; if (!hr) hr = 12; }
 	snprintf(tb, sizeof tb, cfg.clock12 ? "%d:%02d" : "%02d:%02d", hr, tm.tm_min);
 	snprintf(db, sizeof db, "%s, %s %d", wd[tm.tm_wday], mon[tm.tm_mon], tm.tm_mday);
-	int x = (L.land ? 36 : 32) * S, tpx = (L.land ? 96 : 88) * S, maxw = (L.land ? L.side.w : L.bat.x) - x - 12 * S;
+	int x = (L.land ? 36 : 32) * S, tpx = (L.land ? 96 : 88) * S, maxw = (L.land || !L.bat.w ? L.side.w : L.bat.x) - x - 12 * S;
 	stbtt_fontinfo sv = font;
 	if (have_thin) font = thin;
 	while (tpx > 40 * S && text_width(tb, tpx) > maxw) tpx -= 4 * S;
@@ -2098,9 +2094,9 @@ static void draw_side(void)
 	while (dpx > 12 * S && text_width(db, dpx) > maxw) dpx -= S;
 	draw_text_shadow(db, x, 146 * S, dpx, W_TEXT, 110);
 	if (L.cal.w) draw_month(L.cal, &tm);
-	draw_sys_card(L.sys);
-	draw_battery_card(L.bat);
-	draw_radio_card(L.radio);
+	if (L.sys.w) draw_sys_card(L.sys);
+	if (L.bat.w) draw_battery_card(L.bat);
+	if (L.radio.w) draw_radio_card(L.radio);
 	clip_reset();
 }
 
