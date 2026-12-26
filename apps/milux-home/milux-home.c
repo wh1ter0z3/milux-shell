@@ -64,6 +64,8 @@
 #include <wayland-client.h>
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
+#include "wlr-screencopy-unstable-v1-client-protocol.h"
+#include "alpha-modifier-v1-client-protocol.h"
 #include "milux-device.h"
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -124,6 +126,8 @@ static struct {
 	int battery, dock, clock12;
 	char preload[1024];           /* desktop ids opened in the background after login (first tap is instant) */
 	int preload_min_mb;           /* only with this much MemAvailable */
+	int recents_thumbs;           /* Recents: window thumbnails (one screen capture per open) */
+	int edge_gestures;            /* bottom-edge swipe: flick = home, hold = Recents; side edges = Back (gesture.c) */
 } cfg;
 static char cfgpath[PATH_MAX], cachedir[PATH_MAX], homedir[PATH_MAX], self_exe[PATH_MAX];
 static char bat_dir[PATH_MAX];
@@ -137,6 +141,7 @@ typedef struct {
 	char *svg;
 	uint8_t *lm, *ls;             /* label mask and its blurred shadow */
 	int lw, lh, lbase, lmaxw;
+	char wm[96], bin[64], ipath[256];   /* Recents: StartupWMClass, Exec's program name, the icon file (PNG) */
 } app;
 static app *apps;
 static int napps, fav[8], nfav;
@@ -271,6 +276,8 @@ static void load_config(void)
 	cfg.battery = 1;
 	cfg.preload[0] = 0;                  /* off: idle memory stays low (opt-in per user, home.conf) */
 	cfg.preload_min_mb = 700;
+	cfg.recents_thumbs = 1;
+	cfg.edge_gestures = 0;
 	cfg.dock = 1;
 	cfg.clock12 = 0;
 	FILE *f = fopen(cfgpath, "re");
@@ -290,6 +297,8 @@ static void load_config(void)
 		else if (!strcmp(k, "hide")) snprintf(cfg.hide, sizeof cfg.hide, "%s", v);
 		else if (!strcmp(k, "preload")) snprintf(cfg.preload, sizeof cfg.preload, "%s", v);
 		else if (!strcmp(k, "preload_min_mb")) cfg.preload_min_mb = atoi(v);
+		else if (!strcmp(k, "recents_thumbnails")) cfg.recents_thumbs = atoi(v);
+		else if (!strcmp(k, "edge_gestures")) cfg.edge_gestures = atoi(v);
 		else if (!strcmp(k, "hide+")) { size_t n = strlen(cfg.hide); snprintf(cfg.hide + n, sizeof cfg.hide - n, ";%s", v); }
 		else if (!strcmp(k, "ui_scale")) { cfg.ui_scale = !strcmp(v, "auto") ? 0 : atoi(v); if (cfg.ui_scale < 0 || cfg.ui_scale > 3) cfg.ui_scale = 0; }
 		else if (!strcmp(k, "quick_scale")) { cfg.quick_scale = !strcmp(v, "auto") ? 0 : atoi(v); if (cfg.quick_scale < 0 || cfg.quick_scale > 3) cfg.quick_scale = 0; }
@@ -1138,6 +1147,18 @@ static uint32_t hsv(float h, float s, float v)
 }
 
 /* fallback: a vivid squircle with the first letter, colour from the name */
+/* Recents: an icon file at px x px (not the grid's size); NULL if it cannot be read */
+static int is_styled(const char *path);
+static uint32_t *icon_load(const char *path, int px)
+{
+	int sv = icon_px;
+	icon_px = px;
+	uint32_t *ic = icon_from_png(path, is_styled(path));
+	icon_px = sv;
+	(void)squircle_mask();                              /* back to the grid's size */
+	return ic;
+}
+
 static uint32_t *letter_icon(const char *name)
 {
 	int P = icon_px;
@@ -1227,7 +1248,7 @@ static void load_icon(app *a)
 	}
 	if (found) {
 		a->styled = is_styled(p);
-		if (!svg) a->ic = icon_from_png(p, a->styled);
+		if (!svg) { a->ic = icon_from_png(p, a->styled); snprintf(a->ipath, sizeof a->ipath, "%s", p); }
 		else {
 			uint32_t hsh = 2166136261u;
 			for (const char *q = p; *q; q++)          /* "//" (a trailing / in XDG_DATA_DIRS) counts once */
@@ -1237,7 +1258,7 @@ static void load_icon(app *a)
 			char c[PATH_MAX];
 			struct stat ss, cs;
 			cache_path(a->key, c, sizeof c);
-			if (!stat(c, &cs) && !stat(p, &ss) && cs.st_mtime >= ss.st_mtime && cs.st_size > 0) a->ic = icon_from_png(c, a->styled);
+			if (!stat(c, &cs) && !stat(p, &ss) && cs.st_mtime >= ss.st_mtime && cs.st_size > 0) { a->ic = icon_from_png(c, a->styled); snprintf(a->ipath, sizeof a->ipath, "%s", c); }
 			else if (have_rsvg) { a->svg = strdup(p); a->svg_wait = 1; }
 		}
 	}
@@ -1299,7 +1320,7 @@ static void svg_done(int s)
 			app *a = &apps[i];
 			if (!a->svg_wait || strcmp(a->key, job[s].key)) continue;
 			uint32_t *ic = icon_from_png(job[s].out, a->styled);
-			if (ic) { free(a->ic); a->ic = ic; a->real_icon = 1; }
+			if (ic) { free(a->ic); a->ic = ic; a->real_icon = 1; snprintf(a->ipath, sizeof a->ipath, "%s", job[s].out); }
 			a->svg_wait = 0;
 			dirty_grid = dirty_dock = 1;
 		}
@@ -1436,6 +1457,13 @@ static void scan_dir(const char *dir, int *cap)
 		snprintf(a->name, sizeof a->name, "%s", e.name);
 		snprintf(a->path, sizeof a->path, "%s", p);
 		snprintf(a->icon, sizeof a->icon, "%s", e.icon);
+		snprintf(a->wm, sizeof a->wm, "%s", e.wmclass);
+		{                                                       /* Exec's program: env VAR=x prog ... -> prog */
+			char eb[sizeof e.exec], *t, *sv = NULL;
+			snprintf(eb, sizeof eb, "%s", e.exec);
+			for (t = strtok_r(eb, " \t", &sv); t && (!strcmp(t, "env") || strchr(t, '=')); t = strtok_r(NULL, " \t", &sv)) { }
+			if (t) { if (*t == '"') t++; char *q = strchr(t, '"'); if (q) *q = 0; snprintf(a->bin, sizeof a->bin, "%s", strrchr(t, '/') ? strrchr(t, '/') + 1 : t); }
+		}
 		const char *k = strrchr(e.icon, '/') ? strrchr(e.icon, '/') + 1 : e.icon;
 		snprintf(a->key, sizeof a->key, "%s", k);
 		char *dot = strrchr(a->key, '.');
@@ -1557,6 +1585,37 @@ static int focus_running(const char *file, const dentry *e, const char *prog)
 	return q > 0 && waitpid(q, &st, 0) == q && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
+/* App freezer (milux-freezer, on while ~/.config/milux/freezer.conf exists): every app gets its own systemd user
+ * scope, app.slice/app-milux-<id>-<pid>.scope, which the freezer pauses while the app is in the background.
+ * systemd-run --scope registers the scope and then execs the app itself (~30 ms on the Mi Pad 1). */
+static int freezer_on(void)
+{
+	const char *h = getenv("HOME"), *rt = getenv("XDG_RUNTIME_DIR");
+	char p[PATH_MAX];
+	if (!h || !rt) return 0;
+	snprintf(p, sizeof p, "%s/.config/milux/freezer.conf", h);
+	if (access(p, F_OK)) return 0;
+	snprintf(p, sizeof p, "%s/bus", rt);
+	return !access(p, F_OK) && in_path("systemd-run");
+}
+
+/* thaw the scope of a frozen app before asking it to close (a frozen app cannot answer); no-op for other pids */
+static void app_thaw(int pid)
+{
+	char p[64], b[512], f[600];
+	if (pid <= 0) return;
+	snprintf(p, sizeof p, "/proc/%d/cgroup", pid);
+	if (read_small(p, b, sizeof b) <= 0) return;
+	char *l = strstr(b, "0::"), *e;
+	if (!l || !strstr(l, "/app-milux-") || !(e = strstr(l, ".scope"))) return;
+	e[6] = 0;
+	snprintf(f, sizeof f, "/sys/fs/cgroup%s/cgroup.freeze", l + 3);
+	int fd = open(f, O_WRONLY | O_CLOEXEC);
+	if (fd < 0) return;
+	if (write(fd, "0", 1) != 1) { /* not ours */ }
+	close(fd);
+}
+
 static int launch_main(const char *file, int preload)
 {
 	dentry e;
@@ -1572,6 +1631,22 @@ static int launch_main(const char *file, int preload)
 	if (preload ? running_window(file, &e, argv[2]) > 0 : focus_running(file, &e, argv[2])) return 0;   /* already open */
 	if (!(e.path[0] && chdir(e.path) == 0)) { const char *h = getenv("HOME"); if (h && chdir(h)) { /* stay */ } }
 	child_reset();
+	if (freezer_on()) {
+		char unit[200], *sv[90];
+		const char *b = strrchr(file, '/') ? strrchr(file, '/') + 1 : file;
+		int k = snprintf(unit, sizeof unit, "--unit=app-milux-");
+		for (const char *c = b; *c && k < (int)sizeof unit - 24; c++) {
+			if (!strcmp(c, ".desktop")) break;
+			unit[k++] = (isalnum((unsigned char)*c) || *c == '.' || *c == '_' || *c == '-') ? *c : '_';
+		}
+		snprintf(unit + k, sizeof unit - k, "-%d.scope", (int)getpid());
+		int n2 = 0;
+		sv[n2++] = "systemd-run"; sv[n2++] = "--user"; sv[n2++] = "--scope"; sv[n2++] = "--quiet"; sv[n2++] = "--collect";
+		sv[n2++] = "--slice=app.slice"; sv[n2++] = unit; sv[n2++] = "--";
+		for (char **a = av; *a && n2 < 89; a++) sv[n2++] = *a;
+		sv[n2] = NULL;
+		execvp(sv[0], sv);
+	}
 	execvp(av[0], av);
 	fprintf(stderr, "milux-home: cannot run %s: %s\n", av[0], strerror(errno));
 	return 127;
@@ -2816,8 +2891,11 @@ static void rc_tick(void)
 }
 
 static void cancel(void);
+static int rv_key(uint32_t key);
 #include "quick.c"
 #include "osd.c"
+#include "recents.c"
+#include "gesture.c"
 
 /* ================= input ================= */
 static float down_x, down_y, last_x, last_y;
@@ -2979,15 +3057,19 @@ static void fling_step(void)
 	dirty_grid = 1;
 }
 
-static int touch_id = -1, touch_q;       /* touch_q: 1 the quick settings panel, 2 the pull-down strip */
+static int touch_id = -1, touch_q;       /* touch_q: 1 the quick settings panel, 2 the pull-down strip, 3 Recents, 4 the bottom-edge gesture */
 static void t_down(void *d, struct wl_touch *t, uint32_t serial, uint32_t time, struct wl_surface *s, int32_t id, wl_fixed_t x, wl_fixed_t y)
 {
 	(void)d; (void)t; (void)serial;
 	if (touch_id >= 0) {                 /* a second finger: a gesture, never a tap */
 		if (touch_q == 2) pull_cancel();
+		if (touch_q == 3) rv_cancel();
+		if (touch_q == 4) g_cancel();
 		if (!touch_q && down && !multi) { multi = 1; if (pressed >= 0) dirty_grid = 1; if (dock_pressed >= 0) dirty_dock = 1; pressed = dock_pressed = -1; }
 		return;
 	}
+	if (g_owns(s)) { touch_id = id; touch_q = 4; g_press(wl_fixed_to_double(y)); return; }
+	if (rv_owns(s)) { touch_id = id; touch_q = 3; rv_press(wl_fixed_to_double(x), wl_fixed_to_double(y)); return; }
 	if (pull_owns(s)) { touch_id = id; touch_q = 2; pull_press(wl_fixed_to_double(y)); return; }
 	if (q_owns(s)) { touch_id = id; touch_q = 1; q_press(s, wl_fixed_to_double(x), wl_fixed_to_double(y)); return; }
 	if (s != ui_surf) return;
@@ -3000,18 +3082,20 @@ static void t_up(void *d, struct wl_touch *t, uint32_t serial, uint32_t time, in
 	(void)d; (void)t; (void)serial; (void)time;
 	if (id != touch_id) return;
 	touch_id = -1;
-	if (touch_q == 2) pull_release(); else if (touch_q) q_release(); else release();
+	if (touch_q == 4) g_release(); else if (touch_q == 3) rv_release(); else if (touch_q == 2) pull_release(); else if (touch_q) q_release(); else release();
 }
 static void t_motion(void *d, struct wl_touch *t, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y)
 {
 	(void)d; (void)t; (void)time;
 	if (id != touch_id) return;
-	if (touch_q == 2) pull_motion(wl_fixed_to_double(y));
+	if (touch_q == 4) g_motion(wl_fixed_to_double(y));
+	else if (touch_q == 3) rv_motion(wl_fixed_to_double(x), wl_fixed_to_double(y));
+	else if (touch_q == 2) pull_motion(wl_fixed_to_double(y));
 	else if (touch_q) q_motion(wl_fixed_to_double(x), wl_fixed_to_double(y));
 	else motion(wl_fixed_to_double(x), wl_fixed_to_double(y));
 }
 static void t_frame(void *d, struct wl_touch *t) { (void)d; (void)t; }
-static void t_cancel(void *d, struct wl_touch *t) { (void)d; (void)t; touch_id = -1; if (touch_q == 2) pull_cancel(); else if (touch_q) q_cancel(); else cancel(); }
+static void t_cancel(void *d, struct wl_touch *t) { (void)d; (void)t; touch_id = -1; if (touch_q == 4) g_cancel(); else if (touch_q == 3) rv_cancel(); else if (touch_q == 2) pull_cancel(); else if (touch_q) q_cancel(); else cancel(); }
 static void t_shape(void *d, struct wl_touch *t, int32_t id, wl_fixed_t a, wl_fixed_t b) { (void)d; (void)t; (void)id; (void)a; (void)b; }
 static void t_orient(void *d, struct wl_touch *t, int32_t id, wl_fixed_t o) { (void)d; (void)t; (void)id; (void)o; }
 static const struct wl_touch_listener touch_l = { t_down, t_up, t_motion, t_frame, t_cancel, t_shape, t_orient };
@@ -3022,16 +3106,17 @@ static struct wl_surface *p_surf;
 static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y)
 { (void)d; (void)p; (void)s; p_surf = sf; p_on = sf == ui_surf; px_ = wl_fixed_to_double(x); py_ = wl_fixed_to_double(y); }
 static void p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf)
-{ (void)d; (void)p; (void)s; (void)sf; p_on = 0; p_surf = NULL; if (down) cancel(); if (Q.down) q_cancel(); }
+{ (void)d; (void)p; (void)s; (void)sf; p_on = 0; p_surf = NULL; if (down) cancel(); if (Q.down) q_cancel(); if (RV.down) rv_cancel(); }
 static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
 	(void)d; (void)p; (void)t; px_ = wl_fixed_to_double(x); py_ = wl_fixed_to_double(y);
-	if (q_owns(p_surf)) q_motion(px_, py_); else motion(px_, py_);
+	if (rv_owns(p_surf)) rv_motion(px_, py_); else if (q_owns(p_surf)) q_motion(px_, py_); else motion(px_, py_);
 }
 static void p_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t state)
 {
 	(void)d; (void)p; (void)s; (void)t;
 	if (b != 0x110) return;
+	if (rv_owns(p_surf)) { if (state) rv_press(px_, py_); else rv_release(); return; }
 	if (q_owns(p_surf)) { if (state) q_press(p_surf, px_, py_); else q_release(); return; }
 	if (!p_on) return;
 	if (state) press(px_, py_); else release();
@@ -3116,6 +3201,8 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
 	else if (!strcmp(iface, wl_seat_interface.name) && !seat) { seat = wl_registry_bind(r, name, &wl_seat_interface, ver < 5 ? ver : 5); wl_seat_add_listener(seat, &seat_l, NULL); }
 	else if (!strcmp(iface, wl_subcompositor_interface.name)) subcomp = wl_registry_bind(r, name, &wl_subcompositor_interface, 1);
 	else if (!strcmp(iface, wp_viewporter_interface.name)) vporter = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
+	else if (!strcmp(iface, zwlr_screencopy_manager_v1_interface.name)) scm = wl_registry_bind(r, name, &zwlr_screencopy_manager_v1_interface, ver < 3 ? ver : 3);
+	else if (!strcmp(iface, wp_alpha_modifier_v1_interface.name)) amod = wl_registry_bind(r, name, &wp_alpha_modifier_v1_interface, 1);
 	else if (!strcmp(iface, wl_output_interface.name) && !output && ver >= 2) { output = wl_registry_bind(r, name, &wl_output_interface, 2); wl_output_add_listener(output, &out_l, NULL); }
 }
 static void reg_remove(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
@@ -3235,13 +3322,14 @@ int main(int argc, char **argv)
 	if (argc > 2 && !strcmp(argv[1], "--preload")) return launch_main(argv[2], 1);
 	if (argc > 1 && !strcmp(argv[1], "--reload")) return reload_main();
 	if (argc > 1 && !strcmp(argv[1], "--quick")) return quick_main(argc > 2 ? argv[2] : NULL);
+	if (argc > 1 && !strcmp(argv[1], "--recents")) return recents_main(argc > 2 ? argv[2] : NULL);
 	if (argc > 2 && !strcmp(argv[1], "--rotate-cover")) {        /* sxmo's rotnormal / rotright / rotinvert / rotleft */
 		static const char *const r[] = { "rotnormal", "rotright", "rotinvert", "rotleft" };
 		for (int i = 0; i < 4; i++) if (!strcmp(argv[2], r[i])) return home_signal(10 + i);
 		return 2;
 	}
 	if (argc > 1 && !strcmp(argv[1], "--version")) { puts("milux-home " VERSION); return 0; }
-	if (argc > 1 && strcmp(argv[1], "--snapshot")) { fprintf(stderr, "usage: milux-home [--reload | --quick [open|close|toggle] | --launch file.desktop | --version]\n"); return 2; }
+	if (argc > 1 && strcmp(argv[1], "--snapshot")) { fprintf(stderr, "usage: milux-home [--reload | --quick [open|close|toggle] | --recents [open|close|toggle] | --launch file.desktop | --version]\n"); return 2; }
 
 	const char *h = getenv("HOME");
 	snprintf(homedir, sizeof homedir, "%s", h ? h : "/tmp");
@@ -3349,13 +3437,18 @@ int main(int argc, char **argv)
 	zwlr_layer_surface_v1_add_listener(ui_ls, &ls_l, NULL);
 	wl_surface_commit(ui_surf);
 	pull_strip_create();                         /* the pull-down strip over the bar */
+	g_keyboard_check();                          /* the bottom-edge gesture strip (edge_gestures=1) */
 	osd_fifo_open();                          /* the volume / brightness levels (wob's FIFO) */
 	O.ready_at = now_ms() + 4000;             /* nothing on screen for what login sets up */
 	O.bl_raw = backlight_raw(&(int){ 0 });
 	wl_display_roundtrip(dpy);
+	si_connect();                             /* Recents: sway window events (focus order, closed windows) */
 
 	int wfd = wl_display_get_fd(dpy);
 	long long rescan_at = 0;
+	int gfd = -1;                             /* $XDG_RUNTIME_DIR: wvkbd.visible (the gesture strip makes way) */
+	if (cfg.edge_gestures && getenv("XDG_RUNTIME_DIR") && (gfd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) >= 0 &&
+		inotify_add_watch(gfd, getenv("XDG_RUNTIME_DIR"), IN_CLOSE_WRITE | IN_MOVED_TO) < 0) { close(gfd); gfd = -1; }
 	preload_at = now_ms() + 20000;           /* background apps once the session has settled */
 	while (!quit) {
 		if (bg_dirty && bg_w && bg_h) draw_wallpaper();
@@ -3365,6 +3458,7 @@ int main(int argc, char **argv)
 		if (ui_w && ui_h && (dirty_all || dirty_clock || dirty_grid || dirty_dock) && !busy && (!anim || !frame_pending) && !LA.on && !ui_hidden)
 			ui_draw();
 		q_flush();
+		rv_flush();
 		osd_flush();
 		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
 		if (wl_display_flush(dpy) < 0 && errno != EAGAIN) { wl_display_cancel_read(dpy); break; }
@@ -3379,15 +3473,18 @@ int main(int argc, char **argv)
 		if (preload_at) { int pt = preload_at > t ? (int)(preload_at - t) : 0; if (timeout < 0 || pt < timeout) timeout = pt; }
 		{ int ot = osd_timeout(); if (ot >= 0 && (timeout < 0 || ot < timeout)) timeout = ot; }
 		{ int rt = rc_timeout(); if (rt >= 0 && (timeout < 0 || rt < timeout)) timeout = rt; }
+		{ int vt = rv_timeout(); if (vt >= 0 && (timeout < 0 || vt < timeout)) timeout = vt; }
 		if (ui_idle()) { int dt = ui_drop_at > t ? (int)(ui_drop_at - t) : 0; if (timeout < 0 || dt < timeout) timeout = dt; }
 		if (ui_buf && busy) { long long st = ui_commit_at + UI_STUCK_MS + 1 - t; int dt = st > 0 ? (int)st : 0; if (timeout < 0 || dt < timeout) timeout = dt; }
-		struct pollfd p[7 + NJOBS + QJN] = { { wfd, POLLIN, 0 }, { tfd, POLLIN, 0 }, { sfd, POLLIN, 0 }, { ifd, POLLIN, 0 } };
+		struct pollfd p[9 + NJOBS + QJN] = { { wfd, POLLIN, 0 }, { tfd, POLLIN, 0 }, { sfd, POLLIN, 0 }, { ifd, POLLIN, 0 } };
+		p[7 + NJOBS + QJN] = (struct pollfd){ SI.fd, POLLIN, 0 };      /* sway IPC (Recents) */
+		p[8 + NJOBS + QJN] = (struct pollfd){ gfd, POLLIN, 0 };
 		p[6 + NJOBS + QJN] = (struct pollfd){ LA.on ? LA.ipc : -1, POLLIN, 0 };
 		p[4 + NJOBS + QJN] = (struct pollfd){ thfd, POLLIN, 0 };
 		p[5 + NJOBS + QJN] = (struct pollfd){ O.fd, POLLIN, 0 };
 		for (int i = 0; i < NJOBS; i++) p[4 + i] = (struct pollfd){ job[i].fd, POLLIN, 0 };
 		for (int i = 0; i < QJN; i++) p[4 + NJOBS + i] = (struct pollfd){ qj[i].fd, POLLIN, 0 };
-		int n = poll(p, 7 + NJOBS + QJN, timeout);
+		int n = poll(p, 9 + NJOBS + QJN, timeout);
 		if (n > 0 && (p[0].revents & POLLIN)) {
 			if (wl_display_read_events(dpy) < 0) break;
 		} else wl_display_cancel_read(dpy);
@@ -3414,9 +3511,14 @@ int main(int argc, char **argv)
 					if (S == old) { build_icon_dirs(); scan_apps(); }
 					find_battery();
 					arm_minute(tfd);
+					g_keyboard_check();
 					bg_dirty = 1; dirty_all = 1;
 					pressed = dock_pressed = -1;
-				} else if (si.ssi_signo == SIGUSR1) { if (si.ssi_int >= 10) rc_start(si.ssi_int - 10); else q_toggle(si.ssi_int); }
+				} else if (si.ssi_signo == SIGUSR1) {
+					if (si.ssi_int >= 20 && si.ssi_int <= 22) rv_toggle(si.ssi_int - 20);
+					else if (si.ssi_int >= 10) rc_start(si.ssi_int - 10);
+					else { if (RV.open || RV.want) rv_toggle(2); q_toggle(si.ssi_int); }
+				}
 				else quit = 1;
 			}
 		}
@@ -3438,7 +3540,18 @@ int main(int argc, char **argv)
 		for (int i = 0; i < QJN; i++)
 			if (qj[i].fd >= 0 && n > 0 && (p[4 + NJOBS + i].revents & (POLLIN | POLLHUP | POLLERR))) q_job_read(i);
 		if (n > 0 && LA.on && LA.ipc >= 0 && (p[6 + NJOBS + QJN].revents & (POLLIN | POLLHUP | POLLERR))) la_ipc_read();
+		if (n > 0 && SI.fd >= 0 && (p[7 + NJOBS + QJN].revents & (POLLIN | POLLHUP | POLLERR))) si_read();
+		if (n > 0 && gfd >= 0 && (p[8 + NJOBS + QJN].revents & POLLIN)) {
+			char b[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+			ssize_t r;
+			int kb = 0;
+			while ((r = read(gfd, b, sizeof b)) > 0)
+				for (char *q = b; q < b + r; q += sizeof(struct inotify_event) + ((struct inotify_event *)q)->len)
+					if (((struct inotify_event *)q)->len && !strcmp(((struct inotify_event *)q)->name, "wvkbd.visible")) kb = 1;
+			if (kb) g_keyboard_check();
+		}
 		q_tick();
+		rv_tick();
 		la_tick();
 		if (preload_at && now_ms() >= preload_at) preload_apps();
 		rc_tick();
@@ -3456,5 +3569,7 @@ int main(int argc, char **argv)
 	osd_fifo_close();
 	pull_flag(0);
 	q_flag(0);
+	rv_flag(0);
+	g_flag(0);
 	return exit_code;
 }

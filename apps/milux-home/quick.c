@@ -1190,7 +1190,9 @@ static void k_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surfac
 static void k_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t state)
 {
 	(void)d; (void)k; (void)s; (void)t;
-	if (state == WL_KEYBOARD_KEY_STATE_PRESSED && Q.open && (key == 1 || key == 158 || key == 172)) q_close();
+	if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+	if (rv_key(key)) return;
+	if (Q.open && (key == 1 || key == 158 || key == 172)) q_close();
 }
 static void k_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t a, uint32_t b, uint32_t c, uint32_t g) { (void)d; (void)k; (void)s; (void)a; (void)b; (void)c; (void)g; }
 static void k_repeat(void *d, struct wl_keyboard *k, int32_t r, int32_t dl) { (void)d; (void)k; (void)r; (void)dl; }

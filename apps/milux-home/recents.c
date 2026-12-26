@@ -40,7 +40,7 @@
 /* ---------- a tiny JSON parser (sway's IPC replies): nodes in one array, strings unescaped in place ---------- */
 enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ };
 typedef struct { int t, first, next; const char *key, *s; double n; } jnode;
-static jnode *jn;
+static jnode *jnd;
 static int jn_n, jn_cap;
 static char *jp;
 
@@ -48,11 +48,11 @@ static int j_new(void)
 {
 	if (jn_n == jn_cap) {
 		int nc = jn_cap ? jn_cap * 2 : 256;
-		jnode *n = realloc(jn, sizeof *jn * nc);
+		jnode *n = realloc(jnd, sizeof *jnd * nc);
 		if (!n) return -1;
-		jn = n; jn_cap = nc;
+		jnd = n; jn_cap = nc;
 	}
-	jn[jn_n] = (jnode){ J_NULL, -1, -1, NULL, NULL, 0 };
+	jnd[jn_n] = (jnode){ J_NULL, -1, -1, NULL, NULL, 0 };
 	return jn_n++;
 }
 
@@ -102,7 +102,7 @@ static int j_val(int depth)
 	char c = *jp;
 	if (c == '{' || c == '[') {
 		int obj = c == '{', last = -1;
-		jn[i].t = obj ? J_OBJ : J_ARR;
+		jnd[i].t = obj ? J_OBJ : J_ARR;
 		jp++;
 		for (;;) {
 			j_ws();
@@ -117,17 +117,17 @@ static int j_val(int depth)
 			}
 			int ch = j_val(depth + 1);
 			if (ch < 0) return -1;
-			jn[ch].key = k;
-			if (last < 0) jn[i].first = ch; else jn[last].next = ch;
+			jnd[ch].key = k;
+			if (last < 0) jnd[i].first = ch; else jnd[last].next = ch;
 			last = ch;
 			j_ws();
 			if (*jp == ',') jp++;
 		}
-	} else if (c == '"') { jn[i].t = J_STR; jn[i].s = j_str(); }
-	else if (c == 't' || c == 'f' || c == 'n') { jn[i].t = c == 'n' ? J_NULL : J_BOOL; jn[i].n = c == 't'; while (isalpha((unsigned char)*jp)) jp++; }
+	} else if (c == '"') { jnd[i].t = J_STR; jnd[i].s = j_str(); }
+	else if (c == 't' || c == 'f' || c == 'n') { jnd[i].t = c == 'n' ? J_NULL : J_BOOL; jnd[i].n = c == 't'; while (isalpha((unsigned char)*jp)) jp++; }
 	else {
 		char *e;
-		jn[i].t = J_NUM; jn[i].n = strtod(jp, &e);
+		jnd[i].t = J_NUM; jnd[i].n = strtod(jp, &e);
 		if (e == jp) return -1;
 		jp = e;
 	}
@@ -135,15 +135,15 @@ static int j_val(int depth)
 }
 
 static int j_parse(char *s) { jn_n = 0; jp = s; return j_val(0); }
-static void j_free(void) { if (jn_cap > 4096) { free(jn); jn = NULL; jn_cap = 0; } jn_n = 0; }   /* keep a small one */
+static void j_free(void) { if (jn_cap > 4096) { free(jnd); jnd = NULL; jn_cap = 0; } jn_n = 0; }   /* keep a small one */
 static int j_get(int o, const char *k)
 {
-	if (o < 0 || jn[o].t != J_OBJ) return -1;
-	for (int c = jn[o].first; c >= 0; c = jn[c].next) if (jn[c].key && !strcmp(jn[c].key, k)) return c;
+	if (o < 0 || jnd[o].t != J_OBJ) return -1;
+	for (int c = jnd[o].first; c >= 0; c = jnd[c].next) if (jnd[c].key && !strcmp(jnd[c].key, k)) return c;
 	return -1;
 }
-static const char *j_s(int o, const char *k) { int c = j_get(o, k); return c >= 0 && jn[c].t == J_STR ? jn[c].s : ""; }
-static double j_n(int o, const char *k, double def) { int c = j_get(o, k); return c >= 0 && (jn[c].t == J_NUM || jn[c].t == J_BOOL) ? jn[c].n : def; }
+static const char *j_s(int o, const char *k) { int c = j_get(o, k); return c >= 0 && jnd[c].t == J_STR ? jnd[c].s : ""; }
+static double j_n(int o, const char *k, double def) { int c = j_get(o, k); return c >= 0 && (jnd[c].t == J_NUM || jnd[c].t == J_BOOL) ? jnd[c].n : def; }
 
 /* ---------- motion values: a tween (ms > 0, M3 easing) or a critically damped spring (ms = 0) ---------- */
 typedef struct { float v, to, x0, v0; long long t0; int ms, ease, on; } ranim;
@@ -215,6 +215,9 @@ static struct {
 	int ex;                                    /* the card growing into its window (a tap), -1 */
 	int frame_pending;
 	long long frame_at, req_at, shown_at;
+	/* the bottom-edge gesture (gesture.c): the entrance follows the finger; a flick goes home instead */
+	int pull, home_pending;
+	float pullp;
 	/* touch */
 	int down, mode, hit, caught;
 	float x0, y0, lx, ly, v, s0;
@@ -222,6 +225,7 @@ static struct {
 } RV = { .ex = -1, .hit = -1 };
 
 static void rv_destroy(void);
+static void rv_home_from(const rwin *w, int n);
 static void rv_show(void);
 static void rv_got_windows(rwin *w, int n, int refresh);
 static void rv_window_closed(long id);
@@ -351,7 +355,7 @@ static void tree_walk(int node, int ws, int vis, rwin *out, int *n, int depth)
 		vis = strcmp(name, "__i3_scratch") != 0;
 	}
 	int nodes = j_get(node, "nodes"), fl = j_get(node, "floating_nodes"), foc = j_get(node, "focus");
-	int kids = (nodes >= 0 && jn[nodes].first >= 0) || (fl >= 0 && jn[fl].first >= 0);
+	int kids = (nodes >= 0 && jnd[nodes].first >= 0) || (fl >= 0 && jnd[fl].first >= 0);
 	if (!kids && j_get(node, "pid") >= 0 && (!strcmp(type, "con") || !strcmp(type, "floating_con"))) {
 		if (*n >= RV_MAX) return;
 		rwin *w = &out[(*n)++];
@@ -371,16 +375,19 @@ static void tree_walk(int node, int ws, int vis, rwin *out, int *n, int depth)
 	}
 	/* children in focus order, then any the focus list does not name */
 	int done[128], nd = 0;
-	for (int f = foc >= 0 ? jn[foc].first : -1; f >= 0 && nd < 128; f = jn[f].next) {
-		long id = (long)jn[f].n;
-		for (int pass = 0; pass < 2; pass++)
-			for (int c = jn[pass ? fl : nodes >= 0 ? nodes : fl].first * (pass ? fl >= 0 : nodes >= 0) + (pass ? (fl < 0) : (nodes < 0)) * -1; c >= 0; c = jn[c].next)
-				if ((long)j_n(c, "id", -1) == id) { done[nd++] = c; tree_walk(c, ws, vis, out, n, depth + 1); }
+	for (int f = foc >= 0 ? jnd[foc].first : -1; f >= 0 && nd < 128; f = jnd[f].next) {
+		long id = (long)jnd[f].n;
+		for (int pass = 0; pass < 2; pass++) {
+			int arr = pass ? fl : nodes;
+			if (arr < 0) continue;
+			for (int c = jnd[arr].first; c >= 0; c = jnd[c].next)
+				if ((long)j_n(c, "id", -1) == id && nd < 128) { done[nd++] = c; tree_walk(c, ws, vis, out, n, depth + 1); }
+		}
 	}
 	for (int pass = 0; pass < 2; pass++) {
 		int arr = pass ? fl : nodes;
 		if (arr < 0) continue;
-		for (int c = jn[arr].first; c >= 0; c = jn[c].next) {
+		for (int c = jnd[arr].first; c >= 0; c = jnd[c].next) {
 			int seen = 0;
 			for (int k = 0; k < nd; k++) seen |= done[k] == c;
 			if (!seen) tree_walk(c, ws, vis, out, n, depth + 1);
@@ -858,7 +865,7 @@ static void rv_render_card(int i)
 			if (ic) col = mix(col, rv_avg(ic, (size_t)ip * ip), TH.light ? 40 : 52);
 			for (size_t k = 0; k < (size_t)bw * bh; k++) px[k] = 0xff000000u | col;
 			int iy = bh / 2 - ip / 2 - 22 * S;
-			if (ic) { blit_pm(ic, ip, ip, (bw - ip) / 2, iy, ip); free(ic); }
+			if (ic) { blit_pm(ic, ip, ip, (bw - ip) / 2, iy); free(ic); }
 			char tt[256];
 			int tpx = 15 * S;
 			fit_text(c->w.title[0] ? c->w.title : name, tpx, bw - 48 * S, tt, sizeof tt);
@@ -880,7 +887,7 @@ static void rv_render_card(int i)
 		char tt[256];
 		fit_text(name, tpx, hw - ip - gap - 24 * S, tt, sizeof tt);
 		int tw = text_width(tt, tpx), x = (hw - (ip + gap + tw)) / 2;
-		if (ic) { blit_pm(ic, ip, ip, x, (hh - ip) / 2, ip); free(ic); }
+		if (ic) { blit_pm(ic, ip, ip, x, (hh - ip) / 2); free(ic); }
 		draw_text(tt, x + ip + gap, hh / 2, tpx, rv_on());
 		rv_attach(c->hdr, b, px, hw, hh, S);
 		wl_surface_commit(c->hdr);
@@ -1046,6 +1053,13 @@ static void rv_show(void)
 {
 	RV.waiting = 0;
 	if (!RV.want || RV.open) return;
+	if (RV.home_pending) {
+		rwin w[RV_MAX];
+		for (int i = 0; i < RV.n; i++) w[i] = RV.c[i].w;
+		RV.home_pending = 0; RV.want = 0; rv_flag(0);
+		rv_home_from(w, RV.n);
+		return;
+	}
 	if (!lshell || !comp || !shm || !subcomp || !vporter) { RV.want = 0; rv_flag(0); return; }
 	if (Q.open) q_close();
 	if (down) cancel();
@@ -1140,6 +1154,13 @@ static void rv_got_windows(rwin *w, int n, int refresh)
 	qsort(w, n, sizeof *w, rwin_cmp);
 	if (!refresh) {
 		if (!RV.want || RV.open) return;
+		if (RV.home_pending) {                                /* the gesture was a flick: home, never shown */
+			RV.home_pending = 0;
+			rv_home_from(w, n);
+			RV.want = RV.waiting = 0;
+			rv_flag(0);
+			return;
+		}
 		RV.n = 0;
 		for (int i = 0; i < n; i++) { memset(&RV.c[RV.n], 0, sizeof RV.c[0]); RV.c[RV.n++].w = w[i]; }
 		int vis = 0;
@@ -1208,7 +1229,44 @@ static void rv_tree_failed(void)
 	rv_show();                                              /* "No recent apps" rather than nothing */
 }
 
+/* home: the first empty workspace (the app keeps running on its own); nothing if no window is visible */
+static void rv_home_from(const rwin *w, int n)
+{
+	int used[64] = { 0 }, vis = 0;
+	for (int i = 0; i < n; i++) { if (w[i].ws >= 1 && w[i].ws < 64) used[w[i].ws] = 1; vis |= w[i].visible; }
+	if (!vis) return;
+	int ws = 1;
+	while (ws < 63 && used[ws]) ws++;
+	char cmd[48];
+	snprintf(cmd, sizeof cmd, "workspace number %d", ws);
+	si_cmd(cmd);
+}
+
 /* ---------- actions ---------- */
+static void rv_close(void);
+static void rv_pull(float p)
+{
+	RV.pull = 1;
+	RV.pullp = p;
+	RV.dirty = 1;
+}
+
+static void rv_pull_end(int what)        /* 0 cancel, 1 stay open, 2 home */
+{
+	RV.pull = 0;
+	if (what == 1) {
+		if (RV.open && !RV.closing) ranim_go(&RV.enter, 1, 200, RE_DECEL, 0);
+		RV.dirty = 1;
+	} else if (what == 2) {
+		if (RV.open) {
+			rwin w[RV_MAX];
+			for (int i = 0; i < RV.n; i++) w[i] = RV.c[i].w;
+			rv_home_from(w, RV.n);
+			rv_close();
+		} else if (RV.want) RV.home_pending = 1;           /* decided when sway's answer comes */
+	} else rv_close();
+}
+
 static void rv_close(void)
 {
 	if (!RV.want && !RV.open) return;
@@ -1267,6 +1325,7 @@ static void rv_dismiss(int i, float v)
 	ms = ms < 110 ? 110 : ms > 220 ? 220 : ms;
 	ranim_go(&c->dy, to, ms, RE_STD, 0);
 	char cmd[64];
+	app_thaw(c->w.pid);                        /* a frozen app (milux-freezer) could not answer the close */
 	snprintf(cmd, sizeof cmd, "[con_id=%ld] kill", c->w.id);
 	si_cmd(cmd);
 	fprintf(stderr, "milux-home: recents: close %s (%ld)\n", c->w.app_id, c->w.id);
@@ -1281,6 +1340,7 @@ static void rv_clear_all(void)
 		rcard *c = &RV.c[i];
 		if (c->w.ws >= 1 && c->w.ws < 64) used[c->w.ws] = 1;
 		if (c->gone) continue;
+		app_thaw(c->w.pid);
 		len += snprintf(cmd + len, sizeof cmd - len, "%s[con_id=%ld] kill", len ? "; " : "", c->w.id);
 		if (len > (int)sizeof cmd - 64) break;
 	}
@@ -1306,6 +1366,7 @@ static void rv_clear_all(void)
 /* ---------- per frame ---------- */
 static int rv_step(long long now)
 {
+	if (RV.pull && !RV.closing) { RV.enter.on = 0; RV.enter.v = RV.pullp > 1 ? 1 : RV.pullp; }
 	int any = ranim_step(&RV.enter, now);
 	if (RV.closing && !RV.enter.on) { rv_destroy(); return 0; }
 	if (RV.ex >= 0) {

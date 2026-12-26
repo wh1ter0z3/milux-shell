@@ -33,3 +33,9 @@
 # quick settings panel (swipe down from the top edge): render scale. Default = output scale (2: crisp,
 # 6-8 MB more RAM while the panel is open, nothing while closed); 1 = a quarter of that, pixel-doubled text.
 #quick_scale=2
+# Recents (left key hold / three-finger swipe up / `milux-home --recents toggle`): window thumbnails from one
+# screen capture per open (0 = app icons only)
+#recents_thumbnails=1
+# bottom-edge gesture: flick up = home, swipe up and hold = Recents; Sxmo's side-edge swipes become Back
+# (needs a milux-home restart to turn on)
+#edge_gestures=0
