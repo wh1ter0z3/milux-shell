@@ -14,7 +14,7 @@
 # mode milux-home runs `milux-theme apply` from its minute timer when the scheme should change, and once
 # when it starts (with --force: the bar colours belong to the sway session).
 #
-# Everything else is told here: GTK (gsettings color-scheme + gtk-theme + icon-theme Papirus-Dark/-Light,
+# Everything else is told here: GTK (gsettings color-scheme + gtk-theme + icon-theme [MiLux-]Papirus-Dark/-Light,
 # GTK 3/4 settings.ini; Firefox and
 # libadwaita apps follow), foot (initial-color-theme in foot.ini for new windows, SIGUSR1/SIGUSR2 for the
 # open ones), the wvkbd keyboard (~/.config/milux/keyboard.args, read by the rotate hook; restarted), the
@@ -76,6 +76,8 @@ apply() {   # scheme [boot]
 	echo "$s" > "$tmp" && mv "$tmp" "$SCHEMEF"          # one rename: the watchers see a complete file
 	if [ "$s" = light ]; then cs=default; gt=Adwaita; it=Papirus-Light; dark=0; ft=light; sig=USR2; kc=$KBD_LIGHT
 	else cs=prefer-dark; gt=Adwaita-dark; it=Papirus-Dark; dark=1; ft=dark; sig=USR1; kc=$KBD_DARK; fi
+	# GTK 4 starts ~2 s faster with the trimmed Papirus (milux-icon-trim: 24 directories instead of 134), same icons
+	[ -s /usr/share/icons/MiLux-$it/icon-theme.cache ] && it=MiLux-$it
 	[ -d /usr/share/icons/$it ] || it=Adwaita
 	# GTK 3/4, libadwaita, Firefox
 	gsettings set org.gnome.desktop.interface color-scheme "$cs" 2>/dev/null

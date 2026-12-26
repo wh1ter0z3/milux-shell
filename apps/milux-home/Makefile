@@ -56,6 +56,7 @@ milux-easyeye: milux-easyeye.c wlr-gamma-control-unstable-v1-client-protocol.h w
 install: milux-home milux-easyeye
 	install -Dm755 milux-home $(DESTDIR)$(PREFIX)/bin/milux-home
 	install -Dm755 milux-theme $(DESTDIR)$(PREFIX)/bin/milux-theme
+	install -Dm755 milux-icon-trim $(DESTDIR)$(PREFIX)/libexec/milux-home/milux-icon-trim
 	install -Dm755 milux-easyeye $(DESTDIR)$(PREFIX)/bin/milux-easyeye
 	install -Dm644 milux_home.service $(DESTDIR)$(PREFIX)/share/superd/services/milux_home.service
 	install -Dm644 50-milux-home.conf $(DESTDIR)/etc/sway/config.d/50-milux-home.conf

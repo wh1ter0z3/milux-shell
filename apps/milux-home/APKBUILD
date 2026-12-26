@@ -1,15 +1,18 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-home
 pkgver=0.1
-pkgrel=31
+pkgrel=32
 pkgdesc="MiLux home screen for Sxmo/sway: wallpaper, clock, widgets, app grid, quick settings"
 url="https://postmarketos.org"
 arch="all"
 license="GPL-3.0-or-later"
-depends="font-dejavu rsvg-convert papirus-icon-theme"
+depends="font-dejavu rsvg-convert papirus-icon-theme gtk-update-icon-cache"
+# milux-icon-trim: the trimmed Papirus themes for GTK 4 follow Papirus updates
+install="$pkgname.post-install $pkgname.post-upgrade $pkgname.pre-deinstall"
+triggers="$pkgname.trigger=/usr/share/icons/Papirus*"
 makedepends="wayland-dev wayland-protocols wlr-protocols stb"
 options="!check"
-source="milux-home.c quick.c osd.c recents.c gesture.c milux-easyeye.c milux-device.h milux-theme Makefile milux_home.service home.conf.example 50-milux-home.conf
+source="milux-home.c quick.c osd.c recents.c gesture.c milux-easyeye.c milux-device.h milux-theme milux-icon-trim Makefile milux_home.service home.conf.example 50-milux-home.conf
 	wallpapers/aurora-portrait.jpg wallpapers/aurora-landscape.jpg wallpapers/aurora-light-portrait.jpg
 	wallpapers/aurora-light-landscape.jpg wallpapers/dunes-portrait.jpg wallpapers/dunes-landscape.jpg
 	wallpapers/orbs-portrait.jpg wallpapers/orbs-landscape.jpg"
@@ -37,8 +40,9 @@ f308499e2bdabcf79fbe8434851c0a75941aa60bf03cbf21bf96afa47dc9736ffad735ca20881a54
 4e15eca01af79f49ada63678c4d99e955ae057a57c7f7829293c14e53e2716ce2601efae4de1f69ab2bbf75f280f8c8da9fc6e465a18892f632a25ae73561932  gesture.c
 f5415b29f1e913e42598a35e5215bbe3180fb758ebd87c657d856c8afeeef362c547bba4b99be5433472bdff0c410645a1543e4ec27d2bdf48fe64db02f3b34b  milux-easyeye.c
 a8abd32227e2cea0ddb490f049c51861f914e604beca0075632812c5f0999974b749a819451e9ae62362d6412dea8a206164ec6795d07ac9ff6e588b9f8de757  milux-device.h
-b5e79cc4a2b2b79f88850ae33cc3d92fac5de3291863d653dbdc311001edfb31d9b5a828797d65c7ee0de8f1fcd1d713951c9806e84b92640a63ed210b866d66  milux-theme
-fbf35ec5ddd5d77a43909cc31468dd8c0417c8311567f17bda8d5324ac815837e0381d5756fcb44fbecc4250252b7dee874b30ea859a0a21c83fd5c437706cab  Makefile
+33c700495d5127763134559241b0e4cc2610c55b3eda7746e63a7fe09fa1307d6678a78687441c1883de4637f26589cd7944bf4ad0316274642f1a5c87b95c91  milux-theme
+2c7e511750d78034cde5965c422a8f8616d0b4c76e1185f6a5875bc7118bc13fd9f14d1b816fe2eb9b77bfeb4f3319486a65d7502c52a425d06790432618badd  milux-icon-trim
+ebe2fe9fb42300805bbb67621d2d538947f38febc436b625d57d928058a8bb33ad6ba6b597e0c3df0902715a3c31a8405408ad65fb256bb342bc61d55cbf6c8e  Makefile
 27682f9bbc66d4d7c0e9a270e8ad06a329c9de771c55f4ad8ee37c5d7e9235dc1769570b723c8aa51736285e403ca3afe816375132ee913e9314848a24de0551  milux_home.service
 2bcd1699c9bcfda7ee185fd180a0f1a99cc8b06486b99bce412376cc501408a5d1a4781488536d12d246fe5b83130c83a62ec9540dd5a28cb900fce45219f277  home.conf.example
 f316780b7051c7c89bb4de5657c34f0f30c2289625c98e899121601f6b97af6b8b45a94d36361586888be9454447b8d5864a16531147c79bb03bb6fd60596274  50-milux-home.conf

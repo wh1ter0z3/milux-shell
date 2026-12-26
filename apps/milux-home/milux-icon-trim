@@ -1,0 +1,58 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# milux-icon-trim: the Papirus icon themes in the size directories GTK 4 apps use at the MiLux scale (2x).
+#
+#   milux-icon-trim            (re)make /usr/share/icons/MiLux-Papirus-Light and -Dark (root; the apk trigger)
+#   milux-icon-trim --remove   remove them (package removal)
+#
+# Why: GTK 4 lists every icon of the theme's cache once per directory of the theme when an app starts
+# (gtk_icon_cache_list_icons_in_directory, ~ directories x icons). Papirus has 134 directories (16..128 px, the
+# @2x copies, 8/18/42/84 px) over ~10000 names: on the Mi Pad 1 that is 2.3 s of CPU in every GTK 4 app start
+# (gnome-calculator 4.0 s -> 1.9 s, 4.83 -> 2.25 G instructions; Text Editor and Papers alike, ~9 MB less RSS).
+# The trimmed themes keep 48x48, 64x64 and symbolic (24 directories): the same Papirus SVGs (symlinked), scaled
+# by GTK for the other sizes; libadwaita apps use the symbolic icons almost only. GTK 3 looks icons up lazily and
+# is not affected either way. milux-theme selects them (with the cache present) instead of Papirus-Light/-Dark.
+# The cache must follow Papirus updates: the package's apk trigger runs this on any change under Papirus*.
+set -u
+KEEP=${MILUX_ICON_KEEP:-48x48|64x64|symbolic}
+ROOT=${MILUX_ICON_ROOT:-/usr/share/icons}
+cache_tool=$(command -v gtk4-update-icon-cache || command -v gtk-update-icon-cache || true)
+
+make_theme() {   # source theme, trimmed name
+	src=$ROOT/$1; dst=$ROOT/$2; tmp=$ROOT/.$2.new
+	[ -r "$src/index.theme" ] || { rm -rf "$dst"; return 0; }
+	dirs=$(sed -n 's/^Directories=//p' "$src/index.theme" | head -n1 | tr ',' '\n' | grep -E "^($KEEP)(/|$)")
+	[ -n "$dirs" ] || return 0
+	rm -rf "$tmp"; mkdir -p "$tmp" || return 1
+	for d in $(printf '%s\n' "$dirs" | sed 's,/.*,,' | sort -u); do
+		[ -e "$src/$d" ] && ln -s "$(readlink -f "$src/$d")" "$tmp/$d"
+	done
+	{
+		awk -v n="$2" -v D="$(printf '%s\n' "$dirs" | paste -sd, -)" '
+			/^\[Icon Theme\]/ { s = 1; print; next }
+			/^\[/ { s = 0 }
+			s && /^Name=/ { print "Name=" n; next }
+			s && /^Comment=/ { print "Comment=Papirus for MiLux (48/64 px and symbolic, for fast GTK 4 starts)"; next }
+			s && /^Inherits=/ { print "Inherits=Adwaita,hicolor"; next }
+			s && /^Directories=/ { print "Directories=" D; next }
+			s && /^(ScaledDirectories|Example)=/ { next }
+			s { print }' "$src/index.theme"
+		for d in $dirs; do awk -v h="[$d]" '$0 == h { p = 1; print; next } /^\[/ { p = 0 } p' "$src/index.theme"; done
+	} > "$tmp/index.theme"
+	# without a cache GTK reads every directory: worse than Papirus itself, so no cache, no theme
+	if [ -z "$cache_tool" ] || ! "$cache_tool" -q -f -t "$tmp" 2>/dev/null || [ ! -s "$tmp/icon-theme.cache" ]; then
+		rm -rf "$tmp"; return 1
+	fi
+	rm -rf "$dst.old"; [ -e "$dst" ] && mv "$dst" "$dst.old"
+	mv "$tmp" "$dst" && rm -rf "$dst.old"
+}
+
+if [ "${1:-}" = --remove ]; then
+	rm -rf "$ROOT/MiLux-Papirus-Light" "$ROOT/MiLux-Papirus-Dark" "$ROOT/.MiLux-Papirus-Light.new" "$ROOT/.MiLux-Papirus-Dark.new"
+	exit 0
+fi
+rc=0
+make_theme Papirus-Light MiLux-Papirus-Light || rc=1
+make_theme Papirus-Dark MiLux-Papirus-Dark || rc=1
+exit $rc

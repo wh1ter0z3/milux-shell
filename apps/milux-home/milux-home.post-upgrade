@@ -1,0 +1,4 @@
+#!/bin/sh
+# the trimmed Papirus themes for GTK 4 (see milux-icon-trim)
+/usr/libexec/milux-home/milux-icon-trim || true
+exit 0
