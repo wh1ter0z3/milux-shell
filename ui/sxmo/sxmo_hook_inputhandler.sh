@@ -17,6 +17,10 @@ ACTION="$1"
 # did (the panel needs a second or two to power up or down, and Sxmo's state file can lag behind); otherwise it
 # follows the panel's real power state.
 milux_power_toggle() {
+	# clocks first: with the screen off the memory clock idles at 12.75 MHz and the CPU at its floor, so the
+	# screen-on scripts would crawl (seconds). mocha-powercap's launch boost pins the CPU minimum for a few seconds
+	# and the EMC follows the CPU (actmon). Written in the background: a FIFO write blocks if nobody reads it.
+	[ -p /run/mocha-powercap.fifo ] && { timeout 1 sh -c 'echo boost > /run/mocha-powercap.fifo' & } 2>/dev/null
 	mark="$XDG_RUNTIME_DIR/milux-power.last"
 	now=$(date +%s)
 	last=""
