@@ -1,0 +1,17 @@
+# ~/.config/milux/freezer.conf -- its existence turns the MiLux app freezer on (milux-freezer.service + milux-home
+# starting apps in their own systemd scopes). Delete it and restart the session to turn it off.
+# seconds an app must be in the background (no window visible) and quiet before it is frozen
+delay=8
+# apps kept frozen at most; more: the one used longest ago is asked to close. auto = 3 (2 GB), 5 (3 GB), 8 (4 GB+)
+max_frozen=auto
+# close the oldest frozen app when MemAvailable falls under this share of RAM, or on memory pressure (PSI: this
+# many us of stalls within 2 s)
+min_avail_pct=10
+psi_us=150000
+# an app that does not close when asked (unsaved changes?) is left running; 1 = kill it after 5 s instead
+force_kill=0
+# app ids never frozen, in addition to the built-in list (mocha-radio milux-camera org.gnome.clocks org.gnome.Maps
+# pure-maps navit org.gnome.SoundRecorder); apps playing or recording audio, holding an inhibitor, or busy (CPU or
+# I/O, e.g. a download) are never frozen anyway
+never=
+debug=0

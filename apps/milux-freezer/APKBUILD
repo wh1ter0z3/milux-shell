@@ -1,0 +1,27 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+pkgname=milux-freezer
+pkgver=0.1
+pkgrel=0
+pkgdesc="MiLux app freezer: pauses background apps (cgroup freezer) and closes the oldest on memory pressure (off by default)"
+url="https://postmarketos.org"
+arch="all"
+license="GPL-3.0-or-later"
+depends="systemd pulseaudio-utils"
+options="!check"
+source="milux-freezer.c milux-freezer.service freezer.conf.example Makefile"
+builddir="$srcdir"
+
+build() {
+	make CFLAGS="$CFLAGS"
+}
+
+package() {
+	make DESTDIR="$pkgdir" PREFIX=/usr install
+}
+
+sha512sums="
+22082184de9251cd28fb2799f1f772f2d16a4de074a2f1479e52541a597676de8de36627d32c140fe155e91194089c05651ec3655fef6d60c70302c1f3315eec  milux-freezer.c
+fe6acd9e8eca72870520fb56324f0f449798df3abde85156dba00ef83fc86ae4bdd0e0c9b63b1432c5509b0d5e10bf5492a1a1464320247eb11b8c2a4c792777  milux-freezer.service
+eea991c1501c1a102b7add1be8d7eb55e844c00c0f1222bfe5f5f95e9aeb0a949801c0f97bd461a7547d12f57a30c8d313bf272b8f851d87b8d9354e7e7119f3  freezer.conf.example
+361679cf526d82fe716c9200a31805fe83fa2ab828674d79e765f6155a5fcaea1a145d80d54d0aada9b25c5077b47bc476be143fd60db51c9ddd94aada1e3adf  Makefile
+"

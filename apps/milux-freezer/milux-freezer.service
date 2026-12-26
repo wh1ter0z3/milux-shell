@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Off by default: runs only while ~/.config/milux/freezer.conf exists (the same file makes milux-home start apps
+# in their own scopes). Turn on: cp /usr/share/doc/milux-freezer/freezer.conf.example ~/.config/milux/freezer.conf,
+# then restart the session (or: systemctl --user start milux-freezer; apps started after that are managed).
+[Unit]
+Description=MiLux app freezer (pauses background apps, closes the oldest on memory pressure)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionPathExists=%h/.config/milux/freezer.conf
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/milux-freezer
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+# stopping thaws everything (SIGTERM handler)
