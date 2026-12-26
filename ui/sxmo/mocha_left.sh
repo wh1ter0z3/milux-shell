@@ -12,7 +12,7 @@ press) buzz; now > "$T" ;;
 release)
 	t0=$(cat "$T" 2>/dev/null || now); rm -f "$T"
 	if pgrep -x bemenu >/dev/null; then pkill -x bemenu
-	elif [ $(( $(now) - t0 )) -ge 50 ]; then exec sxmo_wmmenu.sh windowswitcher
+	elif [ $(( $(now) - t0 )) -ge 50 ]; then exec ~/.local/bin/mocha_recents.sh
 	else exec sxmo_appmenu.sh applications
 	fi ;;
 esac

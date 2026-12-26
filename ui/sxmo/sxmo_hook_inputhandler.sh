@@ -415,10 +415,13 @@ case "$ACTION" in
 		exit
 		;;
 	"rightleftedge")
+		# MiLux edge gestures (home.conf edge_gestures=1, milux-home keeps the flag): side edges = Back
+		[ -e "$XDG_RUNTIME_DIR/milux-gestures" ] && exec "$HOME"/.local/bin/mocha_back.sh back
 		sxmo_wm.sh previousworkspace
 		exit 0
 		;;
 	"leftrightedge")
+		[ -e "$XDG_RUNTIME_DIR/milux-gestures" ] && exec "$HOME"/.local/bin/mocha_back.sh back
 		sxmo_wm.sh nextworkspace
 		exit 0
 		;;
@@ -464,6 +467,8 @@ case "$ACTION" in
 		exit 0
 		;;
 	"upbottomedge")
+		# MiLux edge gestures: milux-home's bottom strip owns this edge (home / Recents, following the finger)
+		[ -e "$XDG_RUNTIME_DIR/milux-gestures" ] && exit 0
 		if [ -n "$SXMO_NO_VIRTUAL_KEYBOARD" ]; then
 			sxmo_terminal.sh
 		else

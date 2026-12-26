@@ -10,6 +10,7 @@ buzz() { SXMO_VIBRATE_DEV=${SXMO_VIBRATE_DEV:-/dev/input/by-path/platform-7000c0
 T="$XDG_RUNTIME_DIR/mocha_home.t"
 now() { cut -d' ' -f1 /proc/uptime | tr -d '.'; }   # centiseconds
 home() {
+	[ -e "$XDG_RUNTIME_DIR/milux-recents.open" ] && milux-home --recents close   # then home as usual
 	if [ -e "$XDG_RUNTIME_DIR/milux-quick.open" ]; then milux-home --quick close; return; fi
 	if pgrep -x bemenu >/dev/null; then pkill -x bemenu; return; fi
 	if swaymsg -t get_tree | jq -e '[.. | objects | select(.focused? == true and .fullscreen_mode? == 1)] | length > 0' >/dev/null; then

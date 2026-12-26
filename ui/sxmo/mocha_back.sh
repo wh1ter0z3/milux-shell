@@ -8,11 +8,13 @@
 buzz() { SXMO_VIBRATE_DEV=${SXMO_VIBRATE_DEV:-/dev/input/by-path/platform-7000c000.i2c-event} sxmo_vibrate 25 >/dev/null 2>&1 & }
 T="$XDG_RUNTIME_DIR/mocha_back.t"
 now() { cut -d' ' -f1 /proc/uptime | tr -d '.'; }   # centiseconds
+# "back" (the side-edge swipe with edge_gestures=1): the short press
 case $1 in
 press) buzz; now > "$T" ;;
-release)
-	t0=$(cat "$T" 2>/dev/null || now); rm -f "$T"
+release|back)
+	if [ "$1" = back ]; then t0=$(now); else t0=$(cat "$T" 2>/dev/null || now); rm -f "$T"; fi
 	if pgrep -x bemenu >/dev/null; then pkill -x bemenu
+	elif [ -e "$XDG_RUNTIME_DIR/milux-recents.open" ]; then milux-home --recents close
 	elif [ -e "$XDG_RUNTIME_DIR/milux-quick.open" ]; then milux-home --quick close
 	elif [ $(( $(now) - t0 )) -ge 50 ]; then sxmo_killwindow.sh
 	elif [ "$(cat "$XDG_RUNTIME_DIR/wvkbd.visible" 2>/dev/null)" = 1 ] && pkill -USR1 -x wvkbd-mobintl; then :
