@@ -822,16 +822,16 @@ static void reap(void)
 /* ================= pages & state ================= */
 enum { PG_MAIN, PG_WALL, PG_DISPLAY, PG_WIFI, PG_WIFI_NET, PG_WIFI_PASS, PG_BT, PG_BT_DEV, PG_SOUND, PG_POWER, PG_ABOUT, PG_PIN, PG_PINPAD,
 	PG_PRIV, PG_WELCOME, PG_DONE, PG_TIME, PG_TZREG, PG_TZ, PG_REMOTE, PG_DEFAPPS, PG_DEFAPP, PG_NOTIF, PG_STORAGE, PG_LANG, PG_UPDATE,
-	PG_DEV, PG_N };
+	PG_DEV, PG_CRYPT, PG_N };
 static const char *page_title[PG_N] = { "Settings", "Wallpaper", "Display", "Wi‑Fi", "Network", "Password", "Bluetooth", "Device",
 	"Sound", "Battery & power", "About", "Security & lock screen", "PIN", "Privacy & location", "Welcome", "All set", "Date & time",
 	"Time zone", "Time zone", "Remote access", "Default apps", "Default app", "Notifications", "Storage", "Language & keyboard",
-	"Software update", "Developer options" };
+	"Software update", "Developer options", "Protect your files" };
 /* First-run setup (`milux-settings welcome`): the pages below in order, each with Next; no split view. Started
  * by the session for a new user (~/.config/milux/welcome-pending, written at image build); "Start using MiLux"
  * removes that file. Closing the window early leaves it, so the setup comes back at the next login. */
 static int wz;
-static const int wz_steps[] = { PG_WELCOME, PG_WIFI, PG_TIME, PG_PIN, PG_DISPLAY, PG_WALL, PG_DONE };
+static const int wz_steps[] = { PG_WELCOME, PG_WIFI, PG_TIME, PG_PIN, PG_CRYPT, PG_DISPLAY, PG_WALL, PG_DONE };
 #define WZ_N ((int)(sizeof wz_steps / sizeof wz_steps[0]))
 static int stack[8], depth;
 static float sstk[8];                    /* the scroll position of each page under the top one */
@@ -1806,14 +1806,28 @@ static void load_logo(void)
  * protector and sets the password together. The PIN never appears on a command line: the request is written to
  * the socket by a forked child of this process. */
 #define PIN_MIN 4
-#define PIN_MAX 8
-enum { PM_CHANGE, PM_SETUP, PM_INIT };     /* PM_INIT: the first PIN of a fresh image (no old one; milux-pinctl INIT) */
+#define PIN_MAX 16
+#define SEC_MAX 64
+/* PM_INIT: the first secret of a fresh image (no old one; milux-pinctl INIT2). PM_FILES: the current secret, to turn
+ * on file encryption (milux-pinctl FILES -> milux-encrypt-files). PM_SETUP: the old whole-home encryption (CLI). */
+enum { PM_CHANGE, PM_SETUP, PM_INIT, PM_FILES };
 enum { PS_CUR, PS_NEW, PS_CONFIRM, PS_WORKING, PS_DONE };
+/* lock types (milux-pinctl / milux-lock): the strings are what milux-pinctl stores */
+enum { ET_PIN, ET_PATTERN, ET_PASSWORD };
+static const char *const et_name[3] = { "pin", "pattern", "password" };
+static const char *const et_label[3] = { "PIN", "Pattern", "Password" };
+static const char *const et_note[3] = {
+	"4–16 digits · quick; short PINs are the easiest to guess if someone copies the storage",
+	"Connect 4 or more dots · quick; only about 390,000 patterns exist, as weak as a 6-digit PIN",
+	"Letters, digits and symbols · the strongest; recommended when your files are encrypted" };
 static struct {
 	int known, encrypted, lock_on, mode, stage, err, pinset;     /* pinset: 0 while the image's first PIN is unset */
-	char setup[16], cur[PIN_MAX + 1], nw[PIN_MAX + 1], entry[PIN_MAX + 1], msg[200];
+	int type, ntype, etype, unlocked;                             /* current type, chosen type, type being entered */
+	char setup[16], files[16], cur[SEC_MAX + 1], nw[SEC_MAX + 1], entry[SEC_MAX + 1], msg[240];
+	char rec[40];                                                 /* the recovery passphrase, shown once */
 } pn;
-static char pin_req[64];
+static char pin_req[320];
+static int pat_drag;                                              /* drawing a pattern on PG_PINPAD */
 
 static void pinctl_child(void)
 {
@@ -1869,13 +1883,16 @@ static void pin_lock_conf(char *p, size_t n)
 	else snprintf(p, n, "%s/.config/milux/lock.conf", homedir);
 }
 
+static int et_of(const char *t) { return !strcmp(t, "pattern") ? ET_PATTERN : !strcmp(t, "password") ? ET_PASSWORD : ET_PIN; }
+
 static void pinst_done(int tag, int arg, int status, char *out)
 {
 	(void)tag; (void)arg; (void)status;
-	int e = 0, ps = 1;                     /* older milux-pinctl: no pinset field, a PIN is set */
-	char st[16] = "";
-	if (sscanf(out, "OK encrypted=%d setup=%15s pinset=%d", &e, st, &ps) >= 2) {
+	int e = 0, ps = 1, ul = 0;             /* older milux-pinctl: no pinset field, a PIN is set */
+	char st[16] = "", ty[16] = "pin", fi[16] = "off";
+	if (sscanf(out, "OK encrypted=%d setup=%15s pinset=%d type=%15s files=%15s unlocked=%d", &e, st, &ps, ty, fi, &ul) >= 2) {
 		pn.encrypted = e; snprintf(pn.setup, sizeof pn.setup, "%s", st); pn.known = 1; pn.pinset = ps;
+		pn.type = et_of(ty); snprintf(pn.files, sizeof pn.files, "%s", fi); pn.unlocked = ul;
 	}
 	else { pn.known = -1; snprintf(pn.msg, sizeof pn.msg, "%s", out); pn.msg[strcspn(pn.msg, "\n")] = 0; }
 }
@@ -1892,6 +1909,7 @@ static void pin_refresh(void)
 
 static void pin_wipe(void)
 {
+	pat_drag = 0;
 	explicit_bzero(pn.cur, sizeof pn.cur);
 	explicit_bzero(pn.nw, sizeof pn.nw);
 	explicit_bzero(pn.entry, sizeof pn.entry);
@@ -1902,12 +1920,28 @@ static void pinreq_done(int tag, int arg, int status, char *out)
 	(void)tag; (void)status;
 	out[strcspn(out, "\n")] = 0;
 	pn.err = 0;
+	if (!strncmp(out, "OK", 2) && arg == PM_FILES) {
+		/* "OK <recovery passphrase>": shown once on the Protect your files page */
+		snprintf(pn.rec, sizeof pn.rec, "%s", out[2] == ' ' ? out + 3 : "");
+		explicit_bzero(out, strlen(out));
+		snprintf(pn.files, sizeof pn.files, "running");
+		pn.stage = PS_DONE;
+		pn.msg[0] = 0;
+		pin_refresh();
+		if (PAGE == PG_PINPAD) pop_page();
+		return;
+	}
 	if (!strncmp(out, "OK", 2)) {
 		pn.stage = PS_DONE;
+		if (arg == PM_CHANGE || arg == PM_INIT) pn.type = pn.ntype;
 		snprintf(pn.msg, sizeof pn.msg, "%s", arg == PM_SETUP ?
 			"Encryption has started. Your session closes in a moment; the files are copied into an encrypted folder "
 			"(a few minutes), then the PIN screen appears: enter your new PIN." : arg == PM_INIT ?
-			"Your PIN is set. It unlocks the lock screen and is your password for sudo." : "Your PIN has been changed.");
+			(pn.ntype == ET_PIN ? "Your PIN is set. It unlocks the lock screen and is your password for sudo." :
+			 pn.ntype == ET_PATTERN ? "Your pattern is set. It unlocks the lock screen; for sudo type its dots as digits "
+				"(1 2 3 / 4 5 6 / 7 8 9, top left first)." :
+			 "Your password is set. It unlocks the lock screen and is your password for sudo.") :
+			pn.encrypted ? "Changed. It unlocks the lock screen and your encrypted files." : "Changed.");
 		if (arg == PM_INIT) pn.pinset = 1;
 		pin_refresh();
 		return;
@@ -1915,37 +1949,81 @@ static void pinreq_done(int tag, int arg, int status, char *out)
 	const char *m = out;
 	if (!strncmp(m, "ERR ", 4)) m += 4;
 	if (!strncmp(m, "wrong", 5)) {
-		pn.stage = PS_CUR; pn.err = 1;
-		snprintf(pn.msg, sizeof pn.msg, "The current PIN is wrong");
+		pn.stage = PS_CUR; pn.err = 1; pn.etype = pn.type;
+		snprintf(pn.msg, sizeof pn.msg, "%s", pn.type == ET_PATTERN ? "Wrong pattern" : pn.type == ET_PASSWORD ? "Wrong password" : "Wrong PIN");
 	} else if (!strncmp(m, "lockout", 7)) {
-		pn.stage = PS_CUR; pn.err = 1;
+		pn.stage = PS_CUR; pn.err = 1; pn.etype = pn.type;
 		long s = atol(m + 7);
 		snprintf(pn.msg, sizeof pn.msg, "Too many attempts. Try again in %ld s", s < 1 ? 1 : s);
 	} else {
 		const char *sp = strchr(m, ' ');
-		pn.stage = arg == PM_CHANGE ? PS_CUR : PS_NEW; pn.err = 1;
+		pn.stage = arg == PM_CHANGE || arg == PM_FILES ? PS_CUR : PS_NEW; pn.err = 1;
+		pn.etype = pn.stage == PS_CUR ? pn.type : pn.ntype;
 		snprintf(pn.msg, sizeof pn.msg, "%s", sp ? sp + 1 : m);
 	}
 }
 
-static void pin_start(int mode)
+static void pin_start(int mode, int ntype)
 {
 	pin_wipe();
 	pn.mode = mode;
-	pn.stage = mode == PM_CHANGE ? PS_CUR : PS_NEW;
+	pn.ntype = ntype;
+	pn.stage = mode == PM_CHANGE || mode == PM_FILES ? PS_CUR : PS_NEW;
+	pn.etype = pn.stage == PS_CUR ? pn.type : ntype;
 	pn.err = 0; pn.msg[0] = 0;
+	pw_show = 0;
 	push_page(PG_PINPAD);
+}
+
+static void hexcat(char *d, size_t n, const char *s)
+{
+	static const char hx[] = "0123456789abcdef";
+	size_t k = strlen(d);
+	for (const unsigned char *c = (const unsigned char *)s; *c && k + 3 < n; c++) { d[k++] = hx[*c >> 4]; d[k++] = hx[*c & 15]; }
+	d[k] = 0;
+}
+
+static void pin_send(void)
+{
+	pin_wipe();
+	pn.stage = PS_WORKING;
+	field_focus = 0; ti_update();
+	if (!spawn_fn_out(pinreq_done, T_PINREQ, pn.mode, pinctl_child)) {
+		explicit_bzero(pin_req, sizeof pin_req);
+		pn.stage = pn.mode == PM_CHANGE || pn.mode == PM_FILES ? PS_CUR : PS_NEW; pn.err = 1;
+		pn.etype = pn.stage == PS_CUR ? pn.type : pn.ntype;
+		snprintf(pn.msg, sizeof pn.msg, "Could not start the request");
+	}
+	explicit_bzero(pin_req, sizeof pin_req);     /* the child has its own copy */
 }
 
 static void pin_submit(void)
 {
 	size_t n = strlen(pn.entry);
-	if (n < PIN_MIN) { pn.err = 1; snprintf(pn.msg, sizeof pn.msg, "The PIN has %d to %d digits", PIN_MIN, PIN_MAX); return; }
+	if (n < 4) {
+		pn.err = 1;
+		snprintf(pn.msg, sizeof pn.msg, "%s", pn.etype == ET_PATTERN ? "Connect at least 4 dots" :
+			pn.etype == ET_PASSWORD ? "The password needs at least 4 characters" : "The PIN has 4 to 16 digits");
+		explicit_bzero(pn.entry, sizeof pn.entry);
+		return;
+	}
+	if (pn.etype == ET_PASSWORD && (pn.entry[0] == ' ' || pn.entry[n - 1] == ' ') && pn.stage != PS_CUR) {
+		pn.err = 1; snprintf(pn.msg, sizeof pn.msg, "No spaces at the start or the end, please");
+		return;
+	}
 	pn.err = 0; pn.msg[0] = 0;
 	switch (pn.stage) {
 	case PS_CUR:
 		snprintf(pn.cur, sizeof pn.cur, "%s", pn.entry);
+		if (pn.mode == PM_FILES) {
+			snprintf(pin_req, sizeof pin_req, "FILES ");
+			hexcat(pin_req, sizeof pin_req, pn.cur);
+			strcat(pin_req, "\n");
+			pin_send();
+			break;
+		}
 		pn.stage = PS_NEW;
+		pn.etype = pn.ntype;
 		break;
 	case PS_NEW:
 		snprintf(pn.nw, sizeof pn.nw, "%s", pn.entry);
@@ -1954,21 +2032,25 @@ static void pin_submit(void)
 	case PS_CONFIRM:
 		if (strcmp(pn.entry, pn.nw)) {
 			pn.stage = PS_NEW; pn.err = 1;
-			snprintf(pn.msg, sizeof pn.msg, "The PINs did not match. Choose a new PIN again.");
+			snprintf(pn.msg, sizeof pn.msg, "%s", pn.etype == ET_PATTERN ? "The patterns did not match. Draw a new one again." :
+				pn.etype == ET_PASSWORD ? "The passwords did not match. Choose a new one again." :
+				"The PINs did not match. Choose a new PIN again.");
 			explicit_bzero(pn.nw, sizeof pn.nw);
 			break;
 		}
 		if (pn.mode == PM_SETUP) snprintf(pin_req, sizeof pin_req, "SETUP %s\n", pn.nw);
-		else if (pn.mode == PM_INIT) snprintf(pin_req, sizeof pin_req, "INIT %s\n", pn.nw);
-		else snprintf(pin_req, sizeof pin_req, "CHANGE %s %s\n", pn.cur, pn.nw);
-		pin_wipe();
-		pn.stage = PS_WORKING;
-		if (!spawn_fn_out(pinreq_done, T_PINREQ, pn.mode, pinctl_child)) {
-			explicit_bzero(pin_req, sizeof pin_req);
-			pn.stage = PS_CUR; pn.err = 1;
-			snprintf(pn.msg, sizeof pn.msg, "Could not start the request");
+		else if (pn.mode == PM_INIT) {
+			snprintf(pin_req, sizeof pin_req, "INIT2 %s ", et_name[pn.ntype]);
+			hexcat(pin_req, sizeof pin_req, pn.nw);
+			strcat(pin_req, "\n");
+		} else {
+			snprintf(pin_req, sizeof pin_req, "SET %s ", et_name[pn.ntype]);
+			hexcat(pin_req, sizeof pin_req, pn.cur);
+			strcat(pin_req, " ");
+			hexcat(pin_req, sizeof pin_req, pn.nw);
+			strcat(pin_req, "\n");
 		}
-		explicit_bzero(pin_req, sizeof pin_req);     /* the child has its own copy */
+		pin_send();
 		break;
 	}
 	explicit_bzero(pn.entry, sizeof pn.entry);
@@ -1977,11 +2059,12 @@ static void pin_submit(void)
 static void pin_key(int k)
 {
 	if (pn.stage == PS_WORKING) return;
+	if (pn.etype != ET_PIN && pn.stage != PS_DONE) { if (k == 11) pin_submit(); return; }
 	if (pn.stage == PS_DONE) { if (k == 11) pop_page(); return; }
 	size_t n = strlen(pn.entry);
 	static const char kc[12] = { '1', '2', '3', '4', '5', '6', '7', '8', '9', '<', '0', '>' };
 	char c = kc[k];
-	if (c >= '0' && c <= '9') { if (n < PIN_MAX) { pn.entry[n] = c; pn.entry[n + 1] = 0; } if (!pn.err) pn.msg[0] = 0; }
+	if (c >= '0' && c <= '9') { if (n < PIN_MAX && n < sizeof pn.entry - 1) { pn.entry[n] = c; pn.entry[n + 1] = 0; } if (!pn.err) pn.msg[0] = 0; }
 	else if (c == '<') { if (n) pn.entry[n - 1] = 0; }
 	else pin_submit();
 }
@@ -2879,7 +2962,7 @@ enum { A_NONE, A_PAGE, A_WALL, A_BL, A_ROT, A_NOIDLE, A_NOSUSP, A_WRADIO, A_WSCA
 	A_PWCONNECT, A_FIELD, A_BTPOWER, A_BTSCAN, A_BTDEV, A_BTCONNECT, A_BTDISC, A_BTREMOVE, A_BTPAIR, A_VOL, A_MUTE, A_MIC, A_MICMUTE, A_PROF,
 	A_PINCHANGE, A_PINSETUP, A_LOCK, A_PINKEY, A_THEME, A_LOC, A_GEOFIND, A_WXCLEAR, A_AUTOBL, A_WZNEXT, A_WZDONE, A_TZREG, A_TZ,
 	A_AIR, A_SENS, A_SENSFULL, A_SSH, A_REACH, A_DACAT, A_DAPP, A_DND, A_NTCLEAR, A_STCLEAR, A_STYES, A_STNO, A_KBH, A_KBLAY, A_UPCHECK, A_UPAPPLY, A_UPYES, A_UPNO,
-	A_VERTAP, A_DEVOPTS, A_DEVMODE, A_DEVLOG, A_PININIT, A_SSHPW, A_SSHKEY, A_USBNET };
+	A_VERTAP, A_DEVOPTS, A_DEVMODE, A_DEVLOG, A_PININIT, A_SSHPW, A_SSHKEY, A_USBNET, A_FILESON, A_RECDONE, A_PINOK };
 typedef struct {
 	int type, act, arg, icon, on, val, dis, style, sig, lock;
 	char t[128], s[480], v[200];
@@ -3007,6 +3090,8 @@ static void build_main(void)
 	add_section("Security & privacy");
 	add_nav(A_PAGE, PG_PIN, IC_LOCK, "Security & lock screen",
 		pn.known == 1 && !pn.pinset ? "No PIN yet · choose one" : pn.known == 1 ? (pn.encrypted ? (pn.lock_on ? "Files encrypted · lock on" : "Files encrypted") : (pn.lock_on ? "Lock on · files not encrypted" : "Not set up")) : "", NULL);
+	add_nav(A_PAGE, PG_CRYPT, IC_LOCK, "Protect your files", pn.known != 1 ? "" : !strcmp(pn.files, "running") ? "Encrypting…" :
+		pn.encrypted ? "On · Adiantum" : "Off", NULL);
 	add_nav(A_PAGE, PG_PRIV, IC_PRIV, "Privacy & location", loc.on ? "Wi‑Fi location on" : "Location off", NULL);
 	add_section(NULL);
 	{
@@ -3058,38 +3143,96 @@ static void build_main(void)
 	}
 }
 
+static const char *files_text(void)
+{
+	if (pn.known != 1) return pn.known < 0 ? "Unknown" : "…";
+	if (!strcmp(pn.files, "running")) return "Encrypting…";
+	if (!strcmp(pn.files, "on")) return pn.unlocked ? "Encrypted · unlocked" : "Encrypted · locked";
+	if (!strcmp(pn.files, "partial")) return "Encrypted (some folders skipped)";
+	if (!strcmp(pn.files, "home")) return "Home folder encrypted";
+	if (!strcmp(pn.files, "failed")) return "Not encrypted (the last try failed)";
+	return pn.encrypted ? "Encrypted" : "Not encrypted";
+}
+
 static void build_pin(void)
 {
-	if (pn.known == 1 && !pn.pinset) {      /* fresh image: no PIN yet (the login password is random, known to nobody) */
-		add_section("PIN");
-		add_info("Login and lock screen", "No PIN yet");
-		add_section(NULL);
-		add_button(A_PININIT, 0, "Choose your PIN", 1, 0);
-		add_note("Choose a PIN of 4 to 8 digits. It unlocks the lock screen, is your password for sudo and has to be "
-			"set before Remote access (SSH) can be turned on. The lock screen and encryption can be set up once it is set.");
+	if (pn.known == 1 && !pn.pinset) {      /* fresh image: no secret yet (the login password is random, known to nobody) */
+		add_section("Screen lock");
+		add_info("Unlock with", "Not chosen yet");
+		add_note("Choose how you unlock the tablet. It is also your password for sudo, and has to be set before Remote "
+			"access (SSH) can be turned on. You can change it later.");
+		add_section("Choose a method");
+		for (int t = 0; t < 3; t++) add_nav(A_PININIT, t, IC_NONE, et_label[t], et_note[t], NULL);
 		return;
 	}
-	add_section("PIN");
-	add_info("Login and lock screen", "PIN (4–8 digits)");
-	add_info("Your files", pn.known == 1 ? (pn.encrypted ? "Encrypted" : "Not encrypted") : pn.known < 0 ? "Unknown" : "…");
-	add_toggle(A_LOCK, "Ask for the PIN on wake", "When the screen was off for more than 30 s", pn.lock_on, job_running(T_LOCKSET));
-	add_section(NULL);
-	if (pn.known == 1 && !pn.encrypted) {
-		add_button(A_PINCHANGE, 0, "Change PIN", 1, 0);           /* the login PIN works without encryption too */
-		add_note("The new PIN unlocks the tablet and the lock screen.");
-		add_section("Encryption");
-		int staged = !strcmp(pn.setup, "staged") || !strcmp(pn.setup, "failed");
-		int running = !strcmp(pn.setup, "running");
-		add_button(A_PINSETUP, 0, running ? "Encrypting…" : "Choose a PIN and encrypt my files", 0, !staged || running);
-		add_note("Encrypts your home folder with your PIN. The PIN is then asked when the tablet starts.");
-		add_note("Takes a few minutes and closes your session once.");
-		if (!staged && !running) add_note("Not ready yet: a recovery passphrase has to be prepared first (milux-encrypt-home --stage).");
-		if (!strcmp(pn.setup, "failed")) add_note("The last attempt failed; your files were left unencrypted. See: journalctl -u milux-encrypt-home-*");
-	} else if (pn.known == 1) {
-		add_button(A_PINCHANGE, 0, "Change PIN", 1, 0);
-		add_note("The new PIN unlocks the tablet, the lock screen and your encrypted files.");
+	add_section("Screen lock");
+	add_info("Unlock with", pn.known == 1 ? et_label[pn.type] : "…");
+	add_toggle(A_LOCK, "Ask on wake", "When the screen was off for more than 30 s", pn.lock_on, job_running(T_LOCKSET));
+	if (pn.encrypted && !pn.lock_on) add_note("Your files are encrypted, so the tablet always starts behind the lock screen.");
+	if (pn.known == 1) {
+		add_section("Change how you unlock");
+		for (int t = 0; t < 3; t++) add_nav(A_PINCHANGE, t, IC_NONE, et_label[t], et_note[t], t == pn.type ? "Current" : NULL);
+		add_note(pn.encrypted ? "The new one also unlocks your encrypted files (their key is re-wrapped, nothing is re-encrypted)." :
+			"You confirm with the current one first.");
 	}
+	add_section("Your files");
+	add_info("Encryption", files_text());
+	add_nav(A_PAGE, PG_CRYPT, IC_NONE, "Protect your files", pn.encrypted ? "What is encrypted, recovery, speed" :
+		"Encrypt your personal folders with Adiantum", NULL);
 	if (pn.known < 0) add_note(pn.msg);
+}
+
+/* "Protect your files": first-run step and Settings > Security. Numbers measured on the Mi Pad 1 (r217 kernel,
+ * 2026-12-26, loop-mounted ext4 test image on the eMMC, 3 runs, cold caches; ~/mocha-crypt/bench-adiantum.sh). */
+static void build_crypt(void)
+{
+	if (pn.rec[0]) {
+		add_section("Your recovery passphrase");
+		add_info("Recovery passphrase", pn.rec);
+		add_note("Write it down now and keep it away from the tablet. It is shown only this once and is not stored "
+			"anywhere. If you forget your PIN, pattern or password, it is the only way back to your files "
+			"(milux-encrypt-files --recover). Your files are being encrypted in the background meanwhile.");
+		add_button(A_RECDONE, 0, "I have written it down", 1, 0);
+		return;
+	}
+	add_section("Status");
+	add_info("Your files", files_text());
+	if (!strcmp(pn.files, "partial"))
+		add_note("Some folders could not be encrypted (not enough free space, or an error while copying); they were left "
+			"as they were, nothing was lost. Details: /var/log/milux-encrypt-files.log.");
+	int on = pn.encrypted || !strcmp(pn.files, "running");
+	if (!on) {
+		add_section(NULL);
+		add_button(A_FILESON, 0, "Encrypt my files", 1, pn.known != 1 || !pn.pinset);
+		if (pn.known == 1 && !pn.pinset) add_note("Choose your PIN, pattern or password first.");
+		if (pn.known == 1 && pn.pinset && pn.type != ET_PASSWORD) {
+			add_note(pn.type == ET_PIN ? "You unlock with a PIN. Someone who copies the storage can try every PIN on a PC "
+				"within minutes for 4–6 digits. A password (8 or more characters) makes that impractical." :
+				"You unlock with a pattern. There are only about 390,000 patterns: someone who copies the storage can try "
+				"them all on a PC within minutes. A password (8 or more characters) makes that impractical.");
+			add_button(A_PINCHANGE, ET_PASSWORD, "Switch to a password first", 0, 0);
+		}
+	}
+	add_section("What it does");
+	add_note("Your Documents, Downloads, Music, Pictures, Videos, Desktop and Templates folders, your browser profile "
+		"and app data are encrypted with Adiantum (ext4 encryption built into the kernel). They stay locked from power-on "
+		"until you unlock the lock screen; the tablet always starts behind it. Power off and they are locked again. "
+		"Settings, Wi‑Fi and apps keep working behind the lock screen.");
+	add_note("Files you already have are copied into the encrypted folders and checked before the originals are "
+		"deleted; this needs free space for the largest folder. You keep using the tablet meanwhile.");
+	add_note("You get a recovery passphrase once, to write down. Changing your PIN, pattern or password later "
+		"keeps your files: only the key's wrapping changes.");
+	add_section("Speed (measured on this tablet)");
+	add_info("Writing", "37.6 MB/s · same as before");
+	add_info("Reading a big file", "128 MB/s instead of 135 (−5 %)");
+	add_info("Opening a 375 MB photo folder", "4.4 s instead of 3.4 s (+31 %)");
+	add_info("Listing 3,000 files", "0.25 s instead of 0.17 s");
+	add_note("The storage is the limit for writing. Reading costs processor time: about 26 % of the four cores "
+		"instead of 14 % while reading at full speed, so big copies use a little more battery. Unlocking at start "
+		"takes about two seconds.");
+	add_section("What it does not protect");
+	add_note("System settings (Wi‑Fi passwords in /etc), the system itself and app settings in ~/.config stay readable "
+		"by someone who takes the storage out. Nothing protects data while the tablet is on and unlocked.");
 }
 
 static int wz_step(int pg)
@@ -3104,8 +3247,8 @@ static void build_welcome(void)
 	snprintf(rows[nrows - 1].t, sizeof rows[0].t, "Welcome to MiLux");
 	snprintf(rows[nrows - 1].s, sizeof rows[0].s, "Linux for the Xiaomi Mi Pad 1");
 	add_section(NULL);
-	add_note("A few steps to get the tablet ready: Wi‑Fi, your PIN, light or dark look and a wallpaper. "
-		"Every step but the PIN can be skipped, and all of it can be changed later in Settings.");
+	add_note("A few steps to get the tablet ready: Wi‑Fi, how you unlock it (PIN, pattern or password), file encryption, "
+		"light or dark look and a wallpaper. Every step but the lock can be skipped, and all of it can be changed later in Settings.");
 	add_section(NULL);
 	add_button(A_WZNEXT, 0, "Get started", 1, 0);
 }
@@ -3126,6 +3269,7 @@ static void wz_next(void)
 {
 	int i = wz_step(PAGE);
 	if (PAGE == PG_PIN && pn.known == 1 && !pn.pinset) return;
+	if (PAGE == PG_CRYPT && pn.rec[0]) return;                  /* write the recovery passphrase down first */
 	if (i >= 0 && i + 1 < WZ_N) push_page(wz_steps[i + 1]);
 }
 
@@ -3172,8 +3316,30 @@ static void build_priv(void)
 	(void)s;
 }
 
+static const char *pin_title(void)
+{
+	static char t[96];
+	const char *what = et_label[pn.etype];
+	if (pn.stage == PS_CUR) snprintf(t, sizeof t, pn.etype == ET_PATTERN ? "Draw your current pattern" : "Enter your current %s", pn.etype == ET_PIN ? "PIN" : "password");
+	else if (pn.stage == PS_NEW) snprintf(t, sizeof t, pn.etype == ET_PATTERN ? "Draw a new pattern" : "Choose a %s", pn.etype == ET_PIN ? "PIN" : "password");
+	else if (pn.stage == PS_CONFIRM) snprintf(t, sizeof t, pn.etype == ET_PATTERN ? "Draw the pattern again" : "Enter the %s again", pn.etype == ET_PIN ? "PIN" : "password");
+	else if (pn.stage == PS_WORKING) snprintf(t, sizeof t, "%s", pn.mode == PM_SETUP || pn.mode == PM_FILES ? "Starting the encryption…" : "Saving…");
+	else snprintf(t, sizeof t, pn.mode == PM_SETUP ? "Encryption started" : "%s set", pn.mode == PM_SETUP ? "" : et_label[pn.ntype]);
+	(void)what;
+	return t;
+}
+
 static void build_pinpad(void)
 {
+	if (pn.etype == ET_PASSWORD && pn.stage <= PS_CONFIRM) {
+		add_section(pin_title());
+		add(R_FIELD, A_FIELD, 2, NULL);
+		add_toggle(A_PWSHOW, "Show password", NULL, pw_show, 0);
+		add_button(A_PINOK, 0, pn.stage == PS_CONFIRM || pn.mode == PM_FILES ? "OK" : "Continue", 1, strlen(pn.entry) < 4);
+		if (pn.msg[0]) add_note(pn.msg);
+		else if (pn.stage == PS_NEW) add_note("4 to 64 characters. Longer is stronger: 8 or more mixing letters and digits.");
+		return;
+	}
 	add(R_KEYPAD, A_PINKEY, 0, NULL);
 }
 
@@ -3809,6 +3975,7 @@ static void build_rows(void)
 	case PG_DEV: build_dev(); break;
 	case PG_PIN: build_pin(); break;
 	case PG_PINPAD: build_pinpad(); break;
+	case PG_CRYPT: build_crypt(); break;
 	case PG_PRIV: build_priv(); break;
 	case PG_WELCOME: build_welcome(); break;
 	case PG_DONE: build_done(); break;
@@ -4159,6 +4326,47 @@ static int keypad_at(row *r, float lx, float ly)
 	return -1;
 }
 
+/* ---- pattern entry (3x3 dots inside the R_KEYPAD row) ---- */
+static void pattern_geom(int ry, int h, float *px, float *py, float *hit)
+{
+	int land = CW > H;
+	float y0 = ry + (land ? 20 : 150), y1 = ry + h - 10;
+	float cx = land ? PX0 + CW * 0.70f : PX0 + CW / 2.0f;
+	if (land) y0 = ry + 10;
+	float side = fminf(y1 - y0, land ? CW * 0.45f : colw) * 0.82f;
+	if (side > 400) side = 400;
+	float cy = (y0 + y1) / 2, pitch = side / 3;
+	for (int i = 0; i < 9; i++) { px[i] = cx + (i % 3 - 1) * pitch; py[i] = cy + (i / 3 - 1) * pitch; }
+	*hit = pitch * 0.36f;
+}
+
+static void pat_take(int i)
+{
+	size_t n = strlen(pn.entry);
+	if (n >= 9 || strchr(pn.entry, '1' + i)) return;
+	if (n) {
+		int a = pn.entry[n - 1] - '1', ax = a % 3, ay = a / 3, bx = i % 3, by = i / 3;
+		if ((ax + bx) % 2 == 0 && (ay + by) % 2 == 0) {
+			int m = (ay + by) / 2 * 3 + (ax + bx) / 2;
+			if (m != a && m != i && !strchr(pn.entry, '1' + m)) { pn.entry[n++] = (char)('1' + m); pn.entry[n] = 0; }
+		}
+	}
+	pn.entry[n++] = (char)('1' + i);
+	pn.entry[n] = 0;
+}
+
+static float pat_fx, pat_fy;                 /* the finger, for the rubber band line */
+static void pat_hit(row *r, float lx, float ly)
+{
+	float px[9], py[9], hit;
+	pattern_geom(r->y - (int)scroll_y, r->h, px, py, &hit);
+	pat_fx = lx; pat_fy = ly;
+	for (int i = 0; i < 9; i++) {
+		float dx = lx - px[i], dy = ly - py[i];
+		if (dx * dx + dy * dy <= hit * hit) pat_take(i);
+	}
+}
+
 static int pressed = -1, pressed_sub = -1, back_pressed, next_pressed;
 
 static void note_line(const char *l, int i, void *ctx)
@@ -4303,16 +4511,12 @@ static void draw_row(int idx, int ry)
 		keypad_geom(ry, h, kx, ky, &kr, &top);
 		int land = CW > H;
 		int tcx = land ? (int)(PX0 + CW * 0.25f) : PX0 + CW / 2;
-		const char *title =
-			pn.stage == PS_CUR ? "Enter your current PIN" :
-			pn.stage == PS_NEW ? (pn.mode == PM_SETUP ? "Choose a PIN" : pn.mode == PM_INIT ? "Choose your PIN" : "Enter a new PIN") :
-			pn.stage == PS_CONFIRM ? (pn.mode == PM_INIT ? "Enter the PIN again" : "Enter the new PIN again") :
-			pn.stage == PS_WORKING ? (pn.mode == PM_SETUP ? "Starting the encryption…" : pn.mode == PM_INIT ? "Setting the PIN…" : "Changing the PIN…") :
-			(pn.mode == PM_SETUP ? "Encryption started" : pn.mode == PM_INIT ? "PIN set" : "PIN changed");
+		const char *title = pin_title();
+		int patm = pn.etype == ET_PATTERN && pn.stage <= PS_CONFIRM;
 		int tw = text_width_b(title, L(22), 1);
 		draw_text_b(title, L(tcx) - tw / 2, L(top), L(22), C_TEXT, 1);
-		if (pn.stage <= PS_CONFIRM) {
-			const char *sub = pn.stage == PS_NEW ? "4 to 8 digits" : "";
+		if (pn.stage <= PS_CONFIRM && !patm) {
+			const char *sub = pn.stage == PS_NEW ? "4 to 16 digits · 8 or more is much harder to guess" : "";
 			if (sub[0]) { tw = text_width(sub, L(15)); draw_text(sub, L(tcx) - tw / 2, L(top + 30), L(15), C_DIM); }
 			int n = strlen(pn.entry), gap = 30;
 			int show = n > 0 ? n : PIN_MIN;
@@ -4324,7 +4528,7 @@ static void draw_row(int idx, int ry)
 		}
 		if (pn.msg[0]) {
 			/* centred lines, red for errors */
-			int mw = land ? (int)(CW * 0.42f) : colw - 40, my = top + (pn.stage <= PS_CONFIRM ? 104 : 44), ln = 0;
+			int mw = land ? (int)(CW * 0.42f) : colw - 40, my = top + (pn.stage <= PS_CONFIRM && !patm ? 104 : 44), ln = 0;
 			char line[200] = "", word[96], cand[300];
 			const char *p = pn.msg;
 			uint32_t mc = pn.err ? C_RED : C_DIM;
@@ -4345,6 +4549,23 @@ static void draw_row(int idx, int ry)
 			if (line[0]) { int lw = text_width(line, L(16)); draw_text(line, L(tcx) - lw / 2, L(my + ln * 24), L(16), mc); }
 		}
 		if (pn.stage == PS_WORKING) break;
+		if (patm) {
+			float px[9], py[9], hit;
+			pattern_geom(ry, h, px, py, &hit);
+			size_t n = strlen(pn.entry);
+			uint32_t lc = pn.err ? C_RED : C_ACCENT;
+			for (size_t i = 1; i < n; i++) {
+				int a = pn.entry[i - 1] - '1', b = pn.entry[i] - '1';
+				sd_line(L(px[a]), L(py[a]), L(px[b]), L(py[b]), L(4), lc, 220);
+			}
+			if (pat_drag && n) { int a = pn.entry[n - 1] - '1'; sd_line(L(px[a]), L(py[a]), L(pat_fx), L(pat_fy), L(4), lc, 140); }
+			for (int i = 0; i < 9; i++) {
+				int on = n && strchr(pn.entry, '1' + i);
+				if (on) { sd_disc(L(px[i]), L(py[i]), L(26), lc, 50); sd_disc(L(px[i]), L(py[i]), L(11), lc, 255); }
+				else sd_disc(L(px[i]), L(py[i]), L(8), C_TEXT, 200);
+			}
+			break;
+		}
 		int done = pn.stage == PS_DONE;
 		int n = strlen(pn.entry);
 		for (int i = 0; i < 12; i++) {
@@ -4393,7 +4614,7 @@ static void draw_row(int idx, int ry)
 	case R_FIELD: {
 		char shown[256];
 		size_t n = 0;
-		const char *fb = r->arg == 1 ? cityq : pw;
+		const char *fb = r->arg == 1 ? cityq : r->arg == 2 ? pn.entry : pw;
 		if (pw_show || r->arg == 1) snprintf(shown, sizeof shown, "%s", fb);
 		else { const char *p = fb; while (*p && n < sizeof shown - 4) { utf8(&p); memcpy(shown + n, "•", 3); n += 3; } shown[n] = 0; }
 		if (field_focus == 1) sd_rbox_stroke(L(x), L(ry), L(x + w), L(ry + h), L(ROW_R), L(2), C_ACCENT, 255);
@@ -4415,6 +4636,7 @@ static int wz_next_shown(void)
 {
 	int i = wz ? wz_step(PAGE) : -1;
 	if (wz && PAGE == PG_PIN && pn.known == 1 && !pn.pinset) return 0;     /* the first PIN can't be skipped */
+	if (wz && PAGE == PG_CRYPT && pn.rec[0]) return 0;
 	return i > 0 && i + 1 < WZ_N;
 }
 static void wz_next(void);
@@ -4457,7 +4679,8 @@ static const struct { int pg, icon, gap; const char *label, *kw; } sbe[] = {
 	{ PG_DEFAPPS, IC_APPS, 1, "Default apps", "default apps browser video player image viewer music text editor open with" },
 	{ PG_NOTIF, IC_NOTIF, 0, "Notifications", "notifications do not disturb dnd quiet" },
 	{ PG_POWER, IC_BATT, 1, "Battery & power", "battery power charging profile energy suspend sleep" },
-	{ PG_PIN, IC_LOCK, 1, "Security & lock screen", "security lock screen pin password encryption passcode" },
+	{ PG_PIN, IC_LOCK, 1, "Security & lock screen", "security lock screen pin pattern password encryption passcode" },
+	{ PG_CRYPT, IC_LOCK, 0, "Protect your files", "encryption encrypt files adiantum fscrypt recovery passphrase" },
 	{ PG_PRIV, IC_PRIV, 0, "Privacy & location", "privacy location gps geoclue weather city beacondb camera microphone" },
 	{ PG_STORAGE, IC_STORAGE, 1, "Storage", "storage disk space free used cache clear" },
 	{ PG_TIME, IC_TIME, 1, "Date & time", "date time clock zone timezone ntp" },
@@ -4699,7 +4922,7 @@ static void refresh_page(int pg)
 	case PG_POWER: find_power(); read_profile(); break;
 	case PG_ABOUT: load_logo(); break;
 	case PG_TIME: case PG_TZREG: case PG_TZ: read_tz(); load_zones(); break;
-	case PG_PIN: pin_refresh(); break;
+	case PG_PIN: case PG_CRYPT: pin_refresh(); break;
 	case PG_PRIV: loc_read(); priv_use_refresh(); break;
 	case PG_WELCOME: case PG_DONE: load_logo(); break;
 	case PG_REMOTE: ra_refresh(); break;
@@ -4724,7 +4947,7 @@ static void push_page(int pg)
 	if (!nav_quiet && buf) { nav.on = 1; nav.push = 1; nav.from = depth; nav.t0 = 0; }
 	stack[++depth] = pg;
 	scroll_y = 0;
-	field_focus = pg == PG_WIFI_PASS;
+	field_focus = pg == PG_WIFI_PASS || (pg == PG_PINPAD && pn.etype == ET_PASSWORD);
 	if (pg == PG_PRIV) { cityq[0] = 0; loc.status[0] = 0; }
 	if (pg == PG_STORAGE) { stg.confirm = 0; stg.status[0] = 0; }
 	if (pg == PG_UPDATE) up.confirm = 0;
@@ -4966,9 +5189,12 @@ static void activate(row *r, float lx, float ly)
 		devlog_busy = 1;
 		run(devlog_cb, T_LOG, 0, J_ERR, "journalctl", "-b", "-p", "warning", "-n", "30", "--no-pager", "-q", "-o", "short", NULL);
 		break;
-	case A_PINCHANGE: pin_start(PM_CHANGE); break;
-	case A_PINSETUP: pin_start(PM_SETUP); break;
-	case A_PININIT: pin_start(PM_INIT); break;
+	case A_PINCHANGE: pin_start(PM_CHANGE, r->arg >= 0 && r->arg < 3 ? r->arg : pn.type); break;
+	case A_PINSETUP: pin_start(PM_SETUP, ET_PIN); break;
+	case A_PININIT: pin_start(PM_INIT, r->arg >= 0 && r->arg < 3 ? r->arg : ET_PIN); break;
+	case A_FILESON: pin_start(PM_FILES, pn.type); break;
+	case A_RECDONE: explicit_bzero(pn.rec, sizeof pn.rec); pin_refresh(); break;
+	case A_PINOK: pin_submit(); if (pn.etype == ET_PASSWORD && pn.stage <= PS_CONFIRM) { field_focus = 1; ti_update(); } break;
 	case A_SSHPW: sshpw_set(!ra.pw); break;
 	case A_SSHKEY: sshkey_add(); break;
 	case A_USBNET: usbnet_set(!usbnet_on()); break;
@@ -5038,6 +5264,15 @@ static void press(float lx, float ly)
 	row *r = &rows[i];
 	if (r->type == R_SLIDER && !r->dis && ly + scroll_y >= r->y + 40) { slider_row = i; slider_set(r, lx); return; }
 	if (r->type == R_THUMBS) { int t = thumb_at(r, lx, ly); if (t >= 0) { pressed = i; pressed_sub = t; dirty = 1; } return; }
+	if (r->type == R_KEYPAD && pn.etype == ET_PATTERN && pn.stage <= PS_CONFIRM) {
+		explicit_bzero(pn.entry, sizeof pn.entry);
+		if (!pn.err || pn.stage != PS_CUR) pn.msg[0] = 0;
+		pn.err = 0;
+		pat_drag = 1; pressed = i;
+		pat_hit(r, lx, ly);
+		dirty = 1;
+		return;
+	}
 	if (r->type == R_KEYPAD) { int k = keypad_at(r, lx, ly); if (k >= 0) { pressed = i; pressed_sub = k; dirty = 1; } return; }
 	if (r->type == R_BUTTON && (lx < colx || lx > colx + colw)) return;
 	if (tappable(r)) { pressed = i; dirty = 1; }
@@ -5053,6 +5288,7 @@ static void motion(float lx, float ly)
 		return;
 	}
 	if (slider_row >= 0) { slider_set(&rows[slider_row], lx); return; }
+	if (pat_drag) { if (pressed >= 0 && pressed < nrows) pat_hit(&rows[pressed], lx, ly); dirty = 1; return; }
 	if (!dragging && PAGE != PG_PINPAD && fabsf(ly - down_y) > 12) { dragging = 1; pressed = -1; pressed_sub = -1; back_pressed = 0; next_pressed = 0; dirty = 1; }
 	if (dragging) {
 		long long t = now_ms();
@@ -5082,6 +5318,7 @@ static void release(float lx, float ly)
 		return;
 	}
 	if (slider_row >= 0) { slider_row = -1; dirty = 1; return; }
+	if (pat_drag) { pat_drag = 0; pressed = -1; pin_submit(); dirty = 1; return; }
 	if (back_pressed) { back_pressed = 0; if (ly < HDR && lx >= CX0 && lx < CX0 + 72) pop_page(); dirty = 1; return; }
 	if (next_pressed) { next_pressed = 0; if (ly < HDR && lx >= CX0 + CW - 120) wz_next(); dirty = 1; return; }
 	if (dragging) {
@@ -5102,7 +5339,7 @@ static void release(float lx, float ly)
 	}
 }
 
-static void cancel_input(void) { down = dragging = 0; slider_row = -1; pressed = pressed_sub = -1; back_pressed = next_pressed = 0; sb_pressed = -1; sb_touch = 0; dirty = 1; }
+static void cancel_input(void) { if (pat_drag) { pat_drag = 0; explicit_bzero(pn.entry, sizeof pn.entry); } down = dragging = 0; slider_row = -1; pressed = pressed_sub = -1; back_pressed = next_pressed = 0; sb_pressed = -1; sb_touch = 0; dirty = 1; }
 
 static void fling_step(void)
 {
@@ -5194,13 +5431,20 @@ static void field_insert(const char *s)
 		if (l + n < sizeof cityq - 1) { memcpy(cityq + l, s, n + 1); dirty = 1; }
 		return;
 	}
+	if (PAGE == PG_PINPAD) {
+		if (pn.etype != ET_PASSWORD || pn.stage > PS_CONFIRM) return;
+		size_t l = strlen(pn.entry), n = strlen(s);
+		if (l + n < sizeof pn.entry) { memcpy(pn.entry + l, s, n + 1); dirty = 1; }
+		if (!pn.err) pn.msg[0] = 0;
+		return;
+	}
 	if (PAGE != PG_WIFI_PASS) return;
 	size_t l = strlen(pw), n = strlen(s);
 	if (l + n < sizeof pw - 1) { memcpy(pw + l, s, n + 1); dirty = 1; }
 }
 static void field_backspace(void)
 {
-	char *b = field_focus == 2 ? srch : PAGE == PG_PRIV ? cityq : pw;
+	char *b = field_focus == 2 ? srch : PAGE == PG_PRIV ? cityq : PAGE == PG_PINPAD ? pn.entry : pw;
 	size_t l = strlen(b);
 	if (!l) return;
 	l--;
@@ -5240,6 +5484,14 @@ static void k_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time
 		else { char u[16]; int n = xkb_state_key_get_utf8(xstate, key + 8, u, sizeof u); if (n > 0 && (unsigned char)u[0] >= 0x20 && u[0] != 0x7f) field_insert(u); }
 		return;
 	}
+	if (PAGE == PG_PINPAD && pn.etype == ET_PASSWORD && pn.stage <= PS_CONFIRM) {
+		if (sym == XKB_KEY_BackSpace) field_backspace();
+		else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { pin_submit(); field_focus = pn.etype == ET_PASSWORD && pn.stage <= PS_CONFIRM; ti_update(); }
+		else { char u[16]; int n = xkb_state_key_get_utf8(xstate, key + 8, u, sizeof u); if (n > 0 && (unsigned char)u[0] >= 0x20 && u[0] != 0x7f) { field_focus = 1; field_insert(u); } }
+		dirty = 1;
+		return;
+	}
+	if (PAGE == PG_PINPAD && pn.etype == ET_PATTERN && pn.stage <= PS_CONFIRM) return;
 	if (PAGE == PG_PINPAD) {
 		if (sym >= XKB_KEY_0 && sym <= XKB_KEY_9) pin_key(sym == XKB_KEY_0 ? 10 : (int)(sym - XKB_KEY_1));
 		else if (sym >= XKB_KEY_KP_0 && sym <= XKB_KEY_KP_9) pin_key(sym == XKB_KEY_KP_0 ? 10 : (int)(sym - XKB_KEY_KP_1));
@@ -5282,7 +5534,7 @@ static const struct zwp_text_input_v3_listener ti_l = { .enter = ti_enter, .leav
 
 static void ti_update(void)
 {
-	int want = (field_focus == 1 && (PAGE == PG_WIFI_PASS || PAGE == PG_PRIV)) || field_focus == 2;
+	int want = (field_focus == 1 && (PAGE == PG_WIFI_PASS || PAGE == PG_PRIV || PAGE == PG_PINPAD)) || field_focus == 2;
 	if (ti && ti_entered) {
 		if (want) {
 			zwp_text_input_v3_enable(ti);
@@ -5408,7 +5660,7 @@ static int page_by_name(const char *n)
 		{ "bt", PG_BT }, { "sound", PG_SOUND }, { "audio", PG_SOUND }, { "power", PG_POWER }, { "battery", PG_POWER }, { "about", PG_ABOUT },
 		{ "pin", PG_PIN }, { "security", PG_PIN }, { "privacy", PG_PRIV }, { "location", PG_PRIV }, { "time", PG_TIME }, { "date", PG_TIME },
 		{ "timezone", PG_TZREG }, { "pin-change", 100 + PM_CHANGE }, { "pin-setup", 100 + PM_SETUP }, { "lock", PG_PIN },
-		{ "lockscreen", PG_PIN }, { "remote", PG_REMOTE }, { "ssh", PG_REMOTE }, { "apps", PG_DEFAPPS }, { "default-apps", PG_DEFAPPS },
+		{ "lockscreen", PG_PIN }, { "files", PG_CRYPT }, { "encryption", PG_CRYPT }, { "remote", PG_REMOTE }, { "ssh", PG_REMOTE }, { "apps", PG_DEFAPPS }, { "default-apps", PG_DEFAPPS },
 		{ "notifications", PG_NOTIF }, { "dnd", PG_NOTIF }, { "storage", PG_STORAGE }, { "language", PG_LANG },
 		{ "keyboard", PG_LANG }, { "update", PG_UPDATE }, { "updates", PG_UPDATE }, { "developer", PG_DEV }, { "dev", PG_DEV } };
 	devopts_read();
@@ -5422,7 +5674,7 @@ static void go_page(int pg)
 	nav_quiet = 1;
 	while (depth > 0) pop_page();
 	quit = 0;
-	if (pg >= 100) { push_page(PG_PIN); pin_start(pg - 100); }     /* pin-change / pin-setup: straight to the keypad */
+	if (pg >= 100) { push_page(PG_PIN); pin_start(pg - 100, pn.type); }     /* pin-change / pin-setup: straight to the keypad */
 	else if (pg > 0) push_page(pg);
 	nav_quiet = 0;
 	nav.on = 0;
@@ -5549,6 +5801,7 @@ int main(int argc, char **argv)
 		if (activated && (PAGE == PG_POWER || PAGE == PG_MAIN)) DL(bat_tick);
 		if (bt.scanning && PAGE == PG_BT) DL(t + 1000);
 		if ((PAGE == PG_UPDATE && up_running()) || (0)) DL(t + 1000);
+		if ((PAGE == PG_CRYPT || PAGE == PG_PIN) && !strcmp(pn.files, "running")) DL(t + 2000);
 		if (rot_recheck) DL(rot_recheck);
 		int timeout = dl < 0 ? -1 : dl > t ? (int)(dl - t) : 0;
 
@@ -5590,6 +5843,7 @@ int main(int argc, char **argv)
 		if (rot_recheck && t >= rot_recheck) { rot_recheck = 0; if (!job_running(T_ROT)) run(rot_done, T_ROT, 0, 0, "sxmo_jobs.sh", "running", "autorotate", "-q", NULL); }
 		if (t >= bat_tick) { bat_tick = t + 2000; if (activated && (PAGE == PG_POWER || PAGE == PG_MAIN)) { if (PAGE == PG_POWER) read_profile(); dirty = 1; } }
 		if (bt.scanning && PAGE == PG_BT) dirty = 1;
+		if ((PAGE == PG_CRYPT || PAGE == PG_PIN) && !strcmp(pn.files, "running")) { static long long ft; if (t - ft >= 2000) { ft = t; pin_refresh(); dirty = 1; } }
 		if (PAGE == PG_UPDATE && up_running()) { static long long ut; if (t - ut >= 900) { ut = t; up_read(); dirty = 1; } }
 		/* idle: give the buffer back (sway keeps its texture) */
 		if (buf && !busy && !dirty && !down && !fling && t - last_draw >= 2000) drop_buffer();

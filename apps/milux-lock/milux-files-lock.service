@@ -1,0 +1,17 @@
+[Unit]
+Description=MiLux: drop the keys of the encrypted folders at shutdown
+Documentation=man:fscrypt(1)
+DefaultDependencies=no
+After=local-fs.target user.slice
+Before=umount.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/sbin/milux-encrypt-files --lock-all
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

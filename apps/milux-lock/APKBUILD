@@ -1,8 +1,8 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-lock
 pkgver=0.1
-pkgrel=12
-pkgdesc="MiLux PIN lock screen and greetd greeter, PIN changes and fscrypt home encryption"
+pkgrel=13
+pkgdesc="MiLux lock screen (PIN, pattern, password) and greetd greeter, secret changes and fscrypt file encryption"
 url="https://postmarketos.org"
 arch="all"
 license="GPL-3.0-or-later"
@@ -10,9 +10,9 @@ depends="fscrypt rsync greetd sway linux-pam e2fsprogs-extra font-dejavu"
 makedepends="wayland-dev wayland-protocols linux-pam-dev libxkbcommon-dev stb"
 install="$pkgname.post-install"
 options="!check"
-source="milux-lock.c milux-pinctl.c milux-ext4-encrypt.c Makefile milux-lockctl milux-fscrypt-unlock milux-encrypt-home
+source="milux-lock.c milux-pinctl.c milux-ext4-encrypt.c Makefile milux-lockctl milux-fscrypt-unlock milux-encrypt-home milux-encrypt-files
 	milux-lock.pam greetd.pam greetd.toml greeter.sway greeter.conf greetd-milux.conf
-	milux-pinctl.socket milux-pinctl@.service 90-milux-lock.preset"
+	milux-pinctl.socket milux-pinctl@.service milux-files-lock.service 90-milux-lock.preset"
 builddir="$srcdir"
 
 build() {
@@ -22,14 +22,16 @@ build() {
 package() {
 	make DESTDIR="$pkgdir" PREFIX=/usr install
 }
+
 sha512sums="
-a68943cdc152eee3674bf43fadc8cd3b186d5a46a2998f4aebccfa2a9e946282288b6b7afe3695a712ae2275fdd8cdca75ff9aafa4852ab27c77cde9fa243c16  milux-lock.c
-d893ed2b3f155ca2a231b7d241f53d33f25795a1e7a7d2579e0b692dfe2d36dedba9956ddf20c95fdf2cbc2ae2601fd88fdda2f1185b8abbdcb2968c4204662e  milux-pinctl.c
+738b4a12d57741627455938d4af212329846e401527155d29c1f49f574e64a2845e9e15bd138b2a0b3733f4dc272e3cbff47d83607c6a7dc7216dd988272b726  milux-lock.c
+ae74fc2de5532010f206313e1a690166bb631c4861e66279f84a5be7b80704e03bb71e8e30d17cfcd01aee3398052fc1e9b474c7edbbcb97b3d0d1387063aeab  milux-pinctl.c
 84a8a1f168bd24f891a39f394bcac23ea7351f49b719a48c7d6890d05f8dc9450fd760f19095d31145e008bb6a667d4bf7272612e10095eaeb3bc3f66c646823  milux-ext4-encrypt.c
-99082b1e3d0177dc18ad39cd6b9bd680078602487fa8c1a2c9ec3ad9c2d65697107cdbe726fefdb7c694c828e88deb2b770a3b768bb46a180ea2be161995543d  Makefile
-0d80cfb389b3af0cc92a9331ab84aa8a0fa3b2a47d2c1bc3c6f9ecd4cd37fbc6d30a92f550d53de1c38a90efdfa541f8646d9521f29a997ad778ddb824b650be  milux-lockctl
+d4fd8ac952ccbe3985690b167cfa6576caff486858500629dd5b3fbc8fab2efb17abe6cd9182aae54bc3b386a37ac39478fc2518c850dbee833a125848d150b6  Makefile
+8a54541ed8d7909bd826e00b193598737c4388b105984cb31d380ae8e5cc307377ce61b791c2bf51f3a6ed58b1e6a2eade3bf60b082afe28e2bf4819bc5ca6ba  milux-lockctl
 65de23ccfab4368d5b9ac404936d0d5aa6342f0d2bce50b54669d6bf4fdb2d96bca1e6a059dc50f2ce896efdbb9a36f7e1dcbba5886f78b130f78cf18abbd250  milux-fscrypt-unlock
 70363f468d77f719b6c2be40239f627b2c833db238e6a92d4d5d6ce7437b501c794ffebe601d9b4a5236761e63d2fb6835c74b8e3adbff8772c1d83cfa8cd6c3  milux-encrypt-home
+12738b5729ca4f89a160636f568037759f44b8c605f692c921a04876a0dac31209d3fd1817ea607006cf373a49971fb349c220fa188ac08798f0af5158f2e458  milux-encrypt-files
 48de8bff630c0c17ba70df4b6f8cc6f1c549ae7921b810dbe6767c7525d31251290f5cafc590f595545825addef3006e787d24ca6a9619adbab4534a3f978d8d  milux-lock.pam
 f62a104824e878cd9c1b190a71e04165fbd15b6f4c046b97334be72445156174adae04b990204057be2f23da955d437bd754205dc7392b926d88db12014ded2e  greetd.pam
 0a83de69ea318e1a305cad807bfe0d3f05a15f94c203be7dc98e5e14f7e9cce3096573bc3cd29029db8eb376eee6a98fa9aa036d977e90ed87ae6d9c1800d526  greetd.toml
@@ -38,5 +40,6 @@ a15acab2420697fda2a8108e0ec2f7879e6c2ad7f0c8080681ef6eb22d5f9aa926aa5d956a0b8a2b
 2c3e2c7ff821ecd5c64deaad7bb38ba6a7e1a8397fd0321e117dbdfce2930435017176a275f04a177f14f2cea1069c33ae0df2f1f8bc97bd0ce01d1ef273c5a8  greetd-milux.conf
 150b6c23c2f313e90ef17375b4ebf425c199ac0aa419f2fc9bd7cbc4a768e24f74785ecdbebae68a3a6aba2d6e433d1aa00dedec752bc91dfc31871b172eebb3  milux-pinctl.socket
 d4878b9c930a33637d85df19ab90ace1548375c6d291764153fe1fe3666509fa484370759495feaa54eb7151188ae3f6b1cabae3d0a05be9741814b359569fff  milux-pinctl@.service
+e505ca17ed6225ae65b09c8e9ca337b7bdc853b774dea081569e3f87ce3555af8efcb3812fcca217b6dc9b2614158b4f1239b9389c99fcb2d82f1d457906ed90  milux-files-lock.service
 4f810ac7139b070be14d8a8baa63a187b4856c05dc5787cdf5ecedf5caab4197f3ea21bf4dfa9c957b73c58fa0399027f1b76f0eff7d488f8a230777fdf6895d  90-milux-lock.preset
 "

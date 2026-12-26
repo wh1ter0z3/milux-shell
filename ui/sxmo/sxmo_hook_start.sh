@@ -206,5 +206,7 @@ sxmo_migrate.sh state || sxmo_notify_user.sh --urgency=critical \
 if [ -x "$HOME/.local/bin/milux-kbd" ]; then "$HOME/.local/bin/milux-kbd" start & else sxmo_keyboard.sh open & fi
 
 # MiLux: start locked. With a PIN set (milux-lock enabled: ~/.config/milux/lock.conf) the session comes up behind the
-# lock screen, so a restarted or stolen tablet never opens unlocked.
-[ -e "$XDG_CONFIG_HOME/milux/lock.conf" ] && command -v milux-lockctl >/dev/null && (sleep 2; milux-lockctl lock) &
+# lock screen, so a restarted or stolen tablet never opens unlocked. With file encryption on (files-encrypted) always:
+# entering the secret there is what unlocks the encrypted folders.
+{ [ -e "$XDG_CONFIG_HOME/milux/lock.conf" ] || [ -e "$XDG_CONFIG_HOME/milux/files-encrypted" ]; } &&
+	command -v milux-lockctl >/dev/null && (sleep 2; milux-lockctl lock) &

@@ -1,0 +1,381 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# milux-encrypt-files: encrypt a user's personal folders with fscrypt (ext4 native encryption, policy v2, Adiantum),
+# unlocked by the lock-screen secret (PIN, pattern or password) when the session starts behind the lock screen.
+#
+# Unlike milux-encrypt-home (the whole home, greetd login before the session), only the data folders are
+# encrypted; ~/.config, ~/.local, ~/.cache, ~/.ssh stay readable so the Sxmo session can start before the secret is
+# entered (it starts behind milux-lock). All folders share one fscrypt policy (one key): unlocking one unlocks all.
+#
+#   milux-encrypt-files --check  --user U          what would happen (sizes, free space, support)
+#   milux-encrypt-files --enable --user U --secret-file F --recovery-file R
+#                       encrypt the folders (started by milux-pinctl FILES; the session keeps running).
+#                       Both files are read and deleted.
+#   milux-encrypt-files --unlock --user U          secret on stdin. Exit 0 unlocked (or already), 1 wrong secret,
+#                                                  3 not set up, 2 other error
+#   milux-encrypt-files --is-unlocked --user U     exit 0 if unlocked
+#   milux-encrypt-files --status --user U
+#   milux-encrypt-files --lock-all                 drop every configured key (shutdown; best effort)
+#   milux-encrypt-files --recover --user U [--type pin|pattern|password]
+#                       forgotten secret: reads the recovery passphrase and a new secret (one per line, stdin),
+#                       makes a new secret protector, sets the login password and the lock type
+#   --home DIR  --dirs "A B C"  (testing: another home / folder list)
+#   --test      (testing in a scratch filesystem: no systemctl, no fstrim, no ext4 feature change, log in the
+#               home's parent folder, result file next to it)
+#
+# Folders (relative to the home; /etc/milux/encrypt-dirs overrides, one per line):
+#   Desktop Documents Downloads Music Pictures Videos Templates  - the XDG data folders
+#   .mozilla .var/app                                            - browser profile and Flatpak app data: only
+#     opened by apps the user starts after unlocking; logins, cookies and history are worth protecting
+# Not: ~/.config, ~/.local (session start, keyring daemon, Sxmo state), ~/.cache, ~/.ssh (key login before the
+# unlock), Public (meant to be shared).
+#
+# Migration of a non-empty folder (encryption can only be set on an empty one), per folder, never deleting
+# anything that was not verified:
+#   1. free space check (folder size + 10 % + 100 MB)        4. rsync -aHAX old -> new, repeated until a
+#   2. mv ~/F ~/.milux-migrate/F (same fs, atomic)              checksum dry run (rsync -c) shows no difference
+#   3. new empty ~/F (same owner/mode), fscrypt encrypt      5. rm -rf ~/.milux-migrate/F
+# A failure puts the old folder back (the partial copy goes to ~/.milux-migrate/F.partial-DATE) and stops.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LOG=/var/log/milux-encrypt-files.log
+CONFD=/etc/milux/fscrypt
+DEFAULT_DIRS="Desktop Documents Downloads Music Pictures Videos Templates .mozilla .var/app"
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null; }
+RESULT=
+die() {
+	echo "milux-encrypt-files: $*" >&2; log "ERROR: $*"
+	[ -n "$RESULT" ] && echo "failed $*" > "$RESULT"
+	exit 2
+}
+say() { echo "$*"; log "$*"; }
+
+MODE= U= SECF= RECF= H= DIRS= TYPE=pin TEST=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--check|--enable|--unlock|--is-unlocked|--status|--lock-all|--recover) MODE=${1#--} ;;
+	--user) U=$2; shift ;;
+	--secret-file) SECF=$2; shift ;;
+	--recovery-file) RECF=$2; shift ;;
+	--home) H=$2; shift ;;
+	--dirs) DIRS=$2; shift ;;
+	--type) TYPE=$2; shift ;;
+	--test) TEST=1 ;;
+	-h|--help) sed -n '2,/^set -u/s/^# \{0,1\}//p' "$0" | sed '$d'; exit 0 ;;
+	*) die "unknown option $1" ;;
+	esac
+	shift
+done
+[ "$(id -u)" = 0 ] || die "run as root"
+[ -n "$MODE" ] || die "say what to do; --help"
+
+if [ "$MODE" = lock-all ]; then
+	for c in "$CONFD"/*.conf; do
+		[ -r "$c" ] || continue
+		grep -q '^MODE=files' "$c" || continue
+		d=$(sed -n 's/^DIR=//p' "$c")
+		[ -d "$d" ] && fscrypt lock "$d" --all-users --quiet 2>/dev/null && log "locked $d"
+	done
+	exit 0
+fi
+
+case "$U" in ''|*[!a-z0-9_.-]*) die "--user NAME is required" ;; esac
+getent passwd "$U" >/dev/null || die "no user $U"
+G=$(id -gn "$U")
+[ -n "$H" ] || H=$(getent passwd "$U" | cut -d: -f6)
+[ -d "$H" ] || die "no home $H"
+CONF=$CONFD/$U.conf
+[ -n "$DIRS" ] || { [ -r /etc/milux/encrypt-dirs ] && DIRS=$(grep -v '^#' /etc/milux/encrypt-dirs | tr '\n' ' '); }
+[ -n "$DIRS" ] || DIRS=$DEFAULT_DIRS
+MNT=$(stat -c %m "$H")
+[ "$TEST" = 1 ] && LOG=$(dirname "$H")/milux-encrypt-files.log
+MIG=$H/.milux-migrate
+
+cget() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | head -n 1; }
+kernel_ok() { [ -e /sys/fs/ext4/features/encryption ]; }
+fs_dev() { awk -v m="$MNT" '$2 == m { print $1 }' /proc/mounts | tail -n 1; }
+fs_has_encrypt() { tune2fs -l "$(fs_dev)" 2>/dev/null | grep -q '^Filesystem features:.*encrypt'; }
+free_kb() { df -k "$H" | awk 'NR == 2 { print $4 }'; }
+size_kb() { du -skx "$1" 2>/dev/null | cut -f1; }
+is_unlocked() { d=$(cget DIR); [ -n "$d" ] && fscrypt status "$d" 2>/dev/null | grep -q '^Unlocked: Yes'; }
+
+case "$MODE" in
+is-unlocked)
+	is_unlocked
+	exit $?
+	;;
+status)
+	if [ ! -r "$CONF" ]; then echo "files=off"; exit 0; fi
+	echo "mode=$(cget MODE) unlocked=$(is_unlocked && echo 1 || echo 0) policy=$(cget POLICY)"
+	echo "dirs=$(cget DIRS)"
+	exit 0
+	;;
+unlock)
+	[ -r "$CONF" ] || { cat >/dev/null; exit 3; }
+	D=$(cget DIR); P=$(cget PIN_PROTECTOR); M=$(cget MNT); M=${M:-/}
+	case "$P" in ''|*[!0-9a-f]*) cat >/dev/null; die "bad config $CONF" ;; esac
+	s=$(head -n 1)
+	if is_unlocked; then exit 0; fi
+	if printf '%s\n' "$s" | fscrypt unlock "$D" --quiet --unlock-with="$M:$P" >/dev/null 2>/run/milux-encrypt-files.err; then
+		log "unlocked $U's folders"
+		logger -t milux-fscrypt "unlocked $U's encrypted folders" 2>/dev/null
+		exit 0
+	fi
+	e=$(head -c 300 /run/milux-encrypt-files.err)
+	rm -f /run/milux-encrypt-files.err
+	log "unlock failed for $U: $e"
+	case "$e" in *ncorrect*|*rong*|*nvalid*passphrase*) exit 1 ;; esac
+	echo "$e"
+	exit 2
+	;;
+check)
+	echo "user:           $U, home $H (filesystem $MNT on $(fs_dev))"
+	echo "kernel fscrypt: $(kernel_ok && echo yes || echo 'NO (CONFIG_FS_ENCRYPTION missing)')"
+	echo "ext4 encrypt:   $(fs_has_encrypt && echo yes || echo 'not yet (turned on by --enable; older kernels cannot mount it then)')"
+	echo "fscrypt tool:   $(command -v fscrypt || echo MISSING)   rsync: $(command -v rsync || echo MISSING)"
+	echo "already on:     $([ -r "$CONF" ] && echo "yes ($(cget MODE))" || echo no)"
+	big=0
+	for d in $DIRS; do
+		p=$H/$d
+		if [ -L "$p" ]; then echo "  $d: symlink, skipped"
+		elif [ -d "$p" ]; then k=$(size_kb "$p"); [ "$k" -gt "$big" ] && big=$k; echo "  $d: $((k / 1024)) MB"
+		else echo "  $d: missing (created encrypted)"; fi
+	done
+	echo "free:           $(( $(free_kb) / 1024 )) MB, needed $(( (big + big / 10 + 102400) / 1024 )) MB (largest folder +10 % +100 MB)"
+	exit 0
+	;;
+recover)
+	[ -r "$CONF" ] || die "$U has no encrypted folders"
+	case "$TYPE" in pin|pattern|password) ;; *) die "--type pin|pattern|password" ;; esac
+	M=$(cget MNT); M=${M:-/}; POL=$(cget POLICY); OLDP=$(cget PIN_PROTECTOR); RP=$(cget RECOVERY_PROTECTOR)
+	[ -t 0 ] && printf 'Recovery passphrase: ' >&2
+	read -r REC
+	[ -t 0 ] && printf 'New %s: ' "$TYPE" >&2
+	read -r NEW
+	[ ${#NEW} -ge 4 ] || die "the new secret is too short"
+	before=$(ls "$M/.fscrypt/protectors" 2>/dev/null)
+	# protector names must be unique on the filesystem
+	printf '%s\n' "$NEW" | fscrypt metadata create protector "$M" --source=custom_passphrase --name="milux-pin-$U-$(date +%Y%m%d%H%M%S)" --quiet >> "$LOG" 2>&1 ||
+		die "creating the new protector failed"
+	NP=$(ls "$M/.fscrypt/protectors" | grep -vxF "$before" | head -n 1)
+	[ -n "$before" ] || NP=$(ls "$M/.fscrypt/protectors" | grep -vx "$RP" | grep -vx "$OLDP" | head -n 1)
+	[ -n "$NP" ] || die "cannot find the new protector"
+	if ! printf '%s\n%s\n' "$NEW" "$REC" | fscrypt metadata add-protector-to-policy --protector="$M:$NP" --policy="$M:$POL" \
+		--unlock-with="$M:$RP" --quiet >> "$LOG" 2>&1; then
+		fscrypt metadata destroy --protector="$M:$NP" --force --quiet 2>/dev/null
+		die "the recovery passphrase is wrong (nothing changed)"
+	fi
+	fscrypt metadata remove-protector-from-policy --protector="$M:$OLDP" --policy="$M:$POL" --force --quiet >> "$LOG" 2>&1 &&
+		fscrypt metadata destroy --protector="$M:$OLDP" --force --quiet >> "$LOG" 2>&1
+	sed -i "s/^PIN_PROTECTOR=.*/PIN_PROTECTOR=$NP/" "$CONF"
+	HASH=$(printf '%s' "$NEW" | cryptpw -m sha512 2>/dev/null) || HASH=
+	case "$HASH" in '$6$'*) printf '%s:%s\n' "$U" "$HASH" | chpasswd -e ;; *) printf '%s:%s\n' "$U" "$NEW" | chpasswd ;; esac ||
+		echo "WARNING: setting the login password failed; set it with passwd $U" >&2
+	mkdir -p /etc/milux/lock-type && echo "$TYPE" > /etc/milux/lock-type/"$U" && chmod 644 /etc/milux/lock-type/"$U"
+	say "recovered: $U's folders now open with the new $TYPE (protector $NP); the recovery passphrase still works"
+	exit 0
+	;;
+esac
+
+# ---------------- --enable ----------------
+[ "$MODE" = enable ] || die "internal: mode $MODE"
+[ -e "$CONF" ] && { rm -f "$SECF" "$RECF"; die "$U already has encryption set up ($CONF)"; }
+if [ "$TEST" = 1 ]; then RESULT=$(dirname "$H")/files-result
+else mkdir -p /run/milux-pinctl && chmod 700 /run/milux-pinctl; RESULT=/run/milux-pinctl/$U.files-result; fi
+echo "running" > "$RESULT"
+[ -r "$SECF" ] || die "--secret-file missing"
+[ -r "$RECF" ] || die "--recovery-file missing"
+SEC=$(head -n 1 "$SECF"); REC=$(head -n 1 "$RECF")
+rm -f "$SECF" "$RECF"
+[ ${#SEC} -ge 4 ] || die "secret too short"
+[ ${#REC} -ge 16 ] || die "recovery passphrase too short"
+log "=== encrypting $U's folders in $H: $DIRS"
+[ -e "$CONF" ] && die "$U already has encryption set up ($CONF)"
+kernel_ok || die "the kernel has no fscrypt support (CONFIG_FS_ENCRYPTION)"
+command -v fscrypt >/dev/null || die "fscrypt is not installed"
+command -v rsync >/dev/null || die "rsync is not installed"
+[ -e "$MIG" ] && [ -n "$(ls -A "$MIG" 2>/dev/null)" ] && die "$MIG is not empty (an earlier run left folders there); look at it first"
+
+# 1. filesystem + fscrypt
+if [ "$TEST" = 1 ]; then fs_has_encrypt || die "test filesystem without the encrypt feature"
+elif ! fs_has_encrypt; then
+	# one-way: kernels or e2fsck without 'encrypt' support can no longer mount/check this filesystem
+	say "enabling the ext4 encrypt feature on $(fs_dev)"
+	milux-ext4-encrypt "$MNT" >> "$LOG" 2>&1 || die "milux-ext4-encrypt $MNT failed"
+fi
+if [ ! -e /etc/fscrypt.conf ]; then
+	# written here instead of "fscrypt setup" (which times the hash for a second and also creates /.fscrypt)
+	cat > /etc/fscrypt.conf <<'EOF'
+{
+	"source": "custom_passphrase",
+	"hash_costs": {
+		"time": "8",
+		"memory": "65536",
+		"parallelism": "4"
+	},
+	"options": {
+		"padding": "32",
+		"contents": "Adiantum",
+		"filenames": "Adiantum",
+		"policy_version": "2"
+	},
+	"use_fs_keyring_for_v1_policies": false,
+	"allow_cross_user_metadata": false
+}
+EOF
+fi
+# Adiantum for contents and names (no AES instructions on the Tegra K1; AES-XTS via aes-neonbs crashed r120),
+# policy v2, argon2id 64 MiB / t=8 for passphrase protectors
+sed -i 's/"contents": *"[A-Za-z0-9_]*"/"contents": "Adiantum"/; s/"filenames": *"[A-Za-z0-9_]*"/"filenames": "Adiantum"/' /etc/fscrypt.conf
+sed -i 's/"time": *"[0-9]*"/"time":  "8"/; s/"memory": *"[0-9]*"/"memory":  "65536"/' /etc/fscrypt.conf
+grep -q '"policy_version": *"2"' /etc/fscrypt.conf || sed -i 's/"policy_version": *"[0-9]*"/"policy_version": "2"/' /etc/fscrypt.conf
+[ -d "$MNT/.fscrypt" ] || { fscrypt setup "$MNT" --quiet >> "$LOG" 2>&1 || die "fscrypt setup $MNT failed"; }
+
+PROT= RPROT= POL= PROBE=$H/.milux-crypt-probe DONE_DIRS=
+cleanup() {
+	# only before any folder was migrated: forget the metadata again
+	[ -z "$DONE_DIRS" ] || return
+	log "cleaning up after a failure (no folder was touched)"
+	[ -d "$PROBE" ] && rmdir "$PROBE" 2>/dev/null
+	[ -n "$POL" ] && fscrypt metadata destroy --policy="$MNT:$POL" --force --quiet 2>/dev/null
+	[ -n "$PROT" ] && fscrypt metadata destroy --protector="$MNT:$PROT" --force --quiet 2>/dev/null
+	[ -n "$RPROT" ] && fscrypt metadata destroy --protector="$MNT:$RPROT" --force --quiet 2>/dev/null
+}
+trap cleanup EXIT
+
+# 2. one policy, two protectors (secret + recovery); both proven on an empty probe folder
+newest() { ls "$MNT/.fscrypt/$1" 2>/dev/null; }
+b=$(newest protectors)
+printf '%s\n' "$SEC" | fscrypt metadata create protector "$MNT" --source=custom_passphrase --name="milux-pin-$U" --quiet >> "$LOG" 2>&1 ||
+	die "creating the secret protector failed"
+PROT=$(newest protectors | grep -vxF "$b" | head -n 1)
+[ -n "$b" ] || PROT=$(newest protectors | head -n 1)
+[ -n "$PROT" ] || die "cannot find the secret protector"
+b=$(newest protectors)
+printf '%s\n' "$REC" | fscrypt metadata create protector "$MNT" --source=custom_passphrase --name="milux-recovery-$U" --quiet >> "$LOG" 2>&1 ||
+	die "creating the recovery protector failed"
+RPROT=$(newest protectors | grep -vxF "$b" | head -n 1)
+[ -n "$RPROT" ] || die "cannot find the recovery protector"
+b=$(newest policies)
+printf '%s\n' "$SEC" | fscrypt metadata create policy "$MNT" --protector="$MNT:$PROT" --quiet >> "$LOG" 2>&1 ||
+	die "creating the policy failed"
+POL=$(newest policies | grep -vxF "$b" | head -n 1)
+[ -n "$b" ] || POL=$(newest policies | head -n 1)
+[ -n "$POL" ] || die "cannot find the policy"
+printf '%s\n%s\n' "$REC" "$SEC" | fscrypt metadata add-protector-to-policy --protector="$MNT:$RPROT" --policy="$MNT:$POL" \
+	--unlock-with="$MNT:$PROT" --quiet >> "$LOG" 2>&1 || die "adding the recovery protector to the policy failed"
+rm -rf "$PROBE"; mkdir "$PROBE" || die "cannot create $PROBE"
+printf '%s\n' "$SEC" | fscrypt encrypt "$PROBE" --policy="$MNT:$POL" --unlock-with="$MNT:$PROT" --quiet >> "$LOG" 2>&1 ||
+	die "fscrypt encrypt (probe) failed"
+fscrypt lock "$PROBE" --all-users --quiet >> "$LOG" 2>&1 || die "fscrypt lock (test) failed"
+printf '%s\n' "$REC" | fscrypt unlock "$PROBE" --unlock-with="$MNT:$RPROT" --quiet >> "$LOG" 2>&1 || die "the recovery passphrase does not unlock"
+fscrypt lock "$PROBE" --all-users --quiet >> "$LOG" 2>&1 || die "fscrypt lock (test 2) failed"
+printf '%s\n' "$SEC" | fscrypt unlock "$PROBE" --unlock-with="$MNT:$PROT" --quiet >> "$LOG" 2>&1 || die "the secret does not unlock"
+rmdir "$PROBE"
+say "policy $POL ready (secret protector $PROT, recovery protector $RPROT, Adiantum)"
+
+# config first (root only), so an interrupted run can still be unlocked and finished by hand
+mkdir -p "$CONFD"; chmod 700 "$CONFD"
+FIRST=
+writeconf() {
+	umask 077
+	cat > "$CONF.tmp" <<EOF
+# written by milux-encrypt-files $(date '+%F %T')
+MODE=files
+DIR=$FIRST
+DIRS=$DONE_DIRS
+MNT=$MNT
+POLICY=$POL
+PIN_PROTECTOR=$PROT
+RECOVERY_PROTECTOR=$RPROT
+EOF
+	mv "$CONF.tmp" "$CONF"
+	umask 022
+}
+
+encrypt_empty() {    # $1 = empty folder (its mode is kept: fscrypt may leave it 0700)
+	m=$(stat -c %a "$1")
+	printf '%s\n' "$SEC" | fscrypt encrypt "$1" --policy="$MNT:$POL" --unlock-with="$MNT:$PROT" --quiet >> "$LOG" 2>&1 &&
+		chmod "$m" "$1"
+}
+
+# the session: start behind the lock (it unlocks the folders), drop keys at shutdown. Done as soon as the first
+# folder is encrypted, so a run that stops later still leaves a tablet whose start unlocks what was done.
+session_setup() {
+	CFG=$H/.config/milux
+	su -s /bin/sh "$U" -c "mkdir -p '$CFG' && echo 1 > '$CFG/files-encrypted' && HOME='$H' XDG_CONFIG_HOME='$H/.config' milux-lockctl enable" >> "$LOG" 2>&1 ||
+		log "WARNING: could not write $CFG/files-encrypted / enable the lock for $U"
+	if [ "$TEST" != 1 ]; then
+		systemctl enable milux-files-lock.service >> "$LOG" 2>&1
+		systemctl start milux-files-lock.service 2>/dev/null
+	fi
+}
+
+# 3. the folders
+mkdir -p "$MIG" && chown root:root "$MIG" && chmod 700 "$MIG" || die "cannot create $MIG"
+FAILED=
+for d in $DIRS; do
+	p=$H/$d
+	if [ -L "$p" ]; then say "$d: symlink, skipped"; continue; fi
+	if [ -e "$p" ] && [ ! -d "$p" ]; then say "$d: not a folder, skipped"; continue; fi
+	if [ -d "$p" ] && [ "$(stat -c %d "$p")" != "$(stat -c %d "$H")" ]; then say "$d: another filesystem, skipped"; continue; fi
+	if [ ! -e "$p" ]; then
+		case "$d" in .*) continue ;; esac            # app data folders only when the app made them
+		case "$d" in */*) continue ;; esac
+		mkdir "$p" && chown "$U:$G" "$p" && chmod 755 "$p" || die "cannot create $p"
+	fi
+	if fscrypt status "$p" 2>/dev/null | grep -q "^Policy: *$POL"; then
+		say "$d: already encrypted"
+	elif [ -z "$(ls -A "$p")" ]; then
+		encrypt_empty "$p" || die "fscrypt encrypt $p failed"
+		say "$d: empty, encrypted"
+	else
+		k=$(size_kb "$p"); need=$((k + k / 10 + 102400)); fr=$(free_kb)
+		if [ "$fr" -le "$need" ]; then
+			say "$d: NOT encrypted: $((k / 1024)) MB needs $((need / 1024)) MB free, $((fr / 1024)) MB free"
+			FAILED="$FAILED $d"
+			continue
+		fi
+		OWN=$(stat -c %u:%g "$p"); PM=$(stat -c %a "$p")
+		OLD=$MIG/$(echo "$d" | tr / _)
+		mv "$p" "$OLD" || die "mv $p $OLD failed"
+		restore() {
+			log "restoring $d: $1"
+			if [ -e "$p" ]; then mv "$p" "$MIG/$(echo "$d" | tr / _).partial-$(date +%Y%m%d-%H%M%S)"; fi
+			mv "$OLD" "$p" || die "RESTORE FAILED: the original $d is in $OLD"
+			die "$d: $1 (the original is back in place)"
+		}
+		mkdir "$p" && chown "$OWN" "$p" && chmod "$PM" "$p" || restore "cannot create the new folder"
+		encrypt_empty "$p" || restore "fscrypt encrypt failed"
+		say "$d: copying $((k / 1024)) MB"
+		ok=0
+		for try in 1 2 3; do
+			rsync -aHAX "$OLD/" "$p/" >> "$LOG" 2>&1 || restore "rsync failed"
+			diff=$(rsync -aHAXn -c --delete --itemize-changes "$OLD/" "$p/" 2>&1) || restore "verify failed"
+			[ -z "$diff" ] && { ok=1; break; }
+			log "$d: changed while copying (try $try): $(printf '%s' "$diff" | head -c 300)"
+		done
+		[ "$ok" = 1 ] || restore "the folder kept changing while it was copied"
+		na=$(find "$OLD" | wc -l); nb=$(find "$p" | wc -l)
+		[ "$na" = "$nb" ] || restore "entry counts differ ($na vs $nb)"
+		rm -rf "$OLD" || log "WARNING: could not remove $OLD"
+		say "$d: encrypted ($nb entries, verified)"
+	fi
+	DONE_DIRS="${DONE_DIRS:+$DONE_DIRS }$d"
+	if [ -z "$FIRST" ]; then FIRST=$p; writeconf; session_setup; else writeconf; fi
+done
+rmdir "$MIG" 2>/dev/null
+[ -n "$DONE_DIRS" ] || die "no folder could be encrypted"
+trap - EXIT
+
+[ "$TEST" = 1 ] || fstrim "$MNT" 2>/dev/null || true
+SEC= REC=
+if [ -n "$FAILED" ]; then
+	say "done with exceptions: encrypted: $DONE_DIRS; NOT encrypted (no space):$FAILED"
+	echo "partial$FAILED" > "$RESULT"
+	exit 0
+fi
+echo "ok" > "$RESULT"
+say "done: encrypted $DONE_DIRS"

@@ -33,6 +33,7 @@ install: all
 	install -Dm755 milux-pinctl $(DESTDIR)$(PREFIX)/libexec/milux/milux-pinctl
 	install -Dm755 milux-fscrypt-unlock $(DESTDIR)$(PREFIX)/libexec/milux/milux-fscrypt-unlock
 	install -Dm755 milux-encrypt-home $(DESTDIR)$(PREFIX)/sbin/milux-encrypt-home
+	install -Dm755 milux-encrypt-files $(DESTDIR)$(PREFIX)/sbin/milux-encrypt-files
 	install -Dm755 milux-ext4-encrypt $(DESTDIR)$(PREFIX)/sbin/milux-ext4-encrypt
 	install -Dm644 milux-lock.pam $(DESTDIR)/etc/pam.d/milux-lock
 	install -Dm644 greetd.pam $(DESTDIR)$(PREFIX)/share/milux/pam/greetd
@@ -42,6 +43,7 @@ install: all
 	install -Dm644 greetd-milux.conf $(DESTDIR)$(PREFIX)/lib/systemd/system/greetd.service.d/zz-milux.conf
 	install -Dm644 milux-pinctl.socket $(DESTDIR)$(PREFIX)/lib/systemd/system/milux-pinctl.socket
 	install -Dm644 milux-pinctl@.service $(DESTDIR)$(PREFIX)/lib/systemd/system/milux-pinctl@.service
+	install -Dm644 milux-files-lock.service $(DESTDIR)$(PREFIX)/lib/systemd/system/milux-files-lock.service
 	install -Dm644 90-milux-lock.preset $(DESTDIR)$(PREFIX)/lib/systemd/system-preset/90-milux-lock.preset
 
 clean:

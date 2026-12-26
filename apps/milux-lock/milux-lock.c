@@ -10,9 +10,14 @@
  *                         through greetd's IPC (PAM service "greetd" unlocks the fscrypt home there), starts
  *                         the session command and exits.
  *
- * Big touch keypad (0-9, delete, OK), dots for the digits typed, clock and date on top, portrait and landscape
- * (the lock surface is reconfigured when sway rotates the output). A physical keyboard works too (digits,
- * Backspace, Enter, Esc). Wrong PINs are rate limited: after 5 failures 30 s, then doubling up to 15 min.
+ * Three kinds of secret, Android-like, per user in /etc/milux/lock-type/<user> (written by milux-pinctl; missing =
+ * pin): PIN (big touch keypad, 4-16 digits), pattern (3x3 dots, at least 4, drawn with one finger; passing over an
+ * unused dot between two others takes it too; sent as the dot numbers 1-9 in order) and password (a built-in
+ * on-screen keyboard: no other client can show above a session lock, so wvkbd can't be used here). Clock and date
+ * on top, portrait and landscape (the lock surface is reconfigured when sway rotates the output). A physical
+ * keyboard works too. Wrong secrets are rate limited: after 5 failures 30 s, then doubling up to 15 min.
+ * File encryption (milux-encrypt-files): once PAM accepted the secret, the auth child hands it to milux-pinctl
+ * (UNLOCK), which unlocks the encrypted folders, before the session is unlocked.
  *
  * No toolkit, no GL: wl_shm + stb_truetype, same drawing code and colours as milux-settings / milux-home.
  * The full-resolution buffer (12.6 MB at 1536x2048) only exists while something changes on screen: it is
@@ -62,7 +67,8 @@
 
 #define VERSION "0.1"
 #define PIN_MIN 4
-#define PIN_MAX 8
+#define PIN_MAX 16
+#define SEC_MAX 64
 #define GREETER_CONF "/etc/milux/greeter.conf"
 
 /* ---------- theme (milux-settings) ---------- */
@@ -95,6 +101,7 @@ static char session_cmd[512] = "/usr/bin/tinydm-run-session";
 static char rundir[PATH_MAX] = "/tmp";
 static int clock12;
 static char wallpaper[PATH_MAX];
+static char confdir[PATH_MAX];     /* ~/.config/milux (lock mode) */
 
 /* ================= Wayland state ================= */
 static struct wl_display *dpy;
@@ -494,8 +501,12 @@ static void draw_bg(void)
 }
 
 /* ================= PIN state ================= */
-static char pin[PIN_MAX + 1];
+static char pin[SEC_MAX + 1];      /* the secret being entered: digits, pattern dots '1'-'9' or password bytes */
 static int npin;
+enum { M_PIN, M_PATTERN, M_PASSWORD };
+static int method;
+static int pat_drag, pat_x, pat_y;   /* pattern: finger down, finger position (buffer px of pat_out) */
+static int kb_page, kb_shift, show_pw; /* password keyboard: 0 letters, 1 digits/symbols, 2 more symbols; shift 0/1/2 (caps) */
 enum { ST_ENTER, ST_CHECKING, ST_WRONG, ST_SHORT, ST_LOCKOUT, ST_MSG, ST_OK };
 static int status = ST_ENTER;
 static char status_msg[200];
@@ -522,7 +533,15 @@ typedef struct {
 	int clock_cy, clock_px, date_cy, date_px;
 	int user_cy, user_px, status_cy, status_px, dots_cy, dot_r, dot_gap;
 	int kcx[12], kcy[12], kr, kpx;
+	int rx0, ry0, rx1, ry1;          /* the input region (keypad, pattern or keyboard), buffer px */
+	int pcx[9], pcy[9], pr, phit;    /* pattern dots: centres, drawn radius, hit radius */
+	int fx0, fy0, fx1, fy1;          /* password field */
 } layout;
+
+/* on-screen keyboard (password): codes > 0 are characters */
+enum { K_SHIFT = -1, K_BKSP = -2, K_PAGE = -3, K_PAGE2 = -4, K_OK = -5 };
+typedef struct { int x0, y0, x1, y1, code; char label[8]; } kbkey;
+#define KB_MAX 44
 
 static void compute_layout(layout *L, int w, int h, int s)
 {
@@ -563,6 +582,87 @@ static void compute_layout(layout *L, int w, int h, int s)
 	}
 	L->kr = (int)(d / 2 * s);
 	L->kpx = (int)(d * 0.40f) * s;
+	L->rx0 = L->kcx[0] - L->kr - 2; L->ry0 = L->kcy[0] - L->kr - 2;
+	L->rx1 = L->kcx[11] + L->kr + 2; L->ry1 = L->kcy[11] + L->kr + 2;
+	if (method == M_PATTERN) {
+		/* a square grid in the keypad's region */
+		float side = fminf(rx1 - rx0, ry1 - ry0) * 0.86f;
+		if (side > 520) side = 520;
+		float pitch = side / 3;
+		for (int i = 0; i < 9; i++) {
+			L->pcx[i] = (int)((cx + (i % 3 - 1) * pitch) * s);
+			L->pcy[i] = (int)((cy + (i / 3 - 1) * pitch) * s);
+		}
+		L->pr = (int)(9 * s);
+		L->phit = (int)(pitch * 0.36f * s);
+		L->rx0 = (int)((cx - side / 2 - 20) * s); L->rx1 = (int)((cx + side / 2 + 20) * s);
+		L->ry0 = (int)((cy - side / 2 - 20) * s); L->ry1 = (int)((cy + side / 2 + 20) * s);
+	} else if (method == M_PASSWORD) {
+		/* keyboard along the bottom, full width; landscape moves the text column up and centres it */
+		if (land) {
+			L->tcx = (int)(wl * 0.5f * s);
+			L->clock_cy = (int)(hl * 0.11f * s);
+			L->clock_px = (int)(hl * 0.10f) * s;
+			L->date_cy = L->clock_cy + L->clock_px * 62 / 100;
+			L->user_cy = (int)(hl * 0.27f * s);
+			L->status_cy = (int)(hl * 0.335f * s);
+			L->dots_cy = (int)(hl * 0.415f * s);
+			L->rx0 = (int)(wl * 0.06f * s); L->rx1 = (int)(wl * 0.94f * s);
+			L->ry0 = (int)(hl * 0.50f * s); L->ry1 = (int)(hl * 0.975f * s);
+		} else {
+			L->rx0 = (int)(wl * 0.025f * s); L->rx1 = (int)(wl * 0.975f * s);
+			L->ry0 = (int)(hl * 0.62f * s); L->ry1 = (int)(hl * 0.975f * s);
+			L->dots_cy = (int)(hl * 0.40f * s);
+		}
+		int fw = (int)(fminf(wl * 0.8f, 520) * s), fh = 26 * s;
+		L->fx0 = L->tcx - fw / 2; L->fx1 = L->tcx + fw / 2;
+		L->fy0 = L->dots_cy - fh; L->fy1 = L->dots_cy + fh;
+	}
+}
+
+/* the keyboard's keys for the current page (10 units per row, 4 rows) */
+static int kb_keys(const layout *L, kbkey *k)
+{
+	static const char *pages[3][3] = {
+		{ "qwertyuiop", "asdfghjkl", "zxcvbnm" },
+		{ "1234567890", "@#$%&-+()", "*\"':;!?" },
+		{ "~`|^_=[]{}", "<>\\/,.:;?", "\"'!?*+-" } };
+	int n = 0;
+	float uw = (L->rx1 - L->rx0) / 10.0f, rh = (L->ry1 - L->ry0) / 4.0f;
+	int gap = (int)(uw * 0.08f);
+	#define KEY(u0, u1, row, c, lab) do { if (n < KB_MAX) { kbkey *q = &k[n++]; \
+		q->x0 = L->rx0 + (int)((u0) * uw) + gap / 2; q->x1 = L->rx0 + (int)((u1) * uw) - gap / 2; \
+		q->y0 = L->ry0 + (int)((row) * rh) + gap / 2; q->y1 = L->ry0 + (int)(((row) + 1) * rh) - gap / 2; \
+		q->code = (c); snprintf(q->label, sizeof q->label, "%s", lab); } } while (0)
+	const char *const *pg = pages[kb_page < 0 || kb_page > 2 ? 0 : kb_page];
+	for (int r = 0; r < 3; r++) {
+		const char *t = pg[r];
+		int len = (int)strlen(t);
+		float off = r == 0 ? 0 : r == 1 ? (10 - len) / 2.0f : 1.5f;
+		for (int i = 0; i < len; i++) {
+			char lab[2] = { t[i], 0 };
+			int c = (unsigned char)t[i];
+			if (kb_page == 0 && kb_shift) { c = toupper(c); lab[0] = (char)c; }
+			KEY(off + i, off + i + 1, r, c, lab);
+		}
+	}
+	if (kb_page == 0) KEY(0, 1.5f, 2, K_SHIFT, "");
+	else KEY(0, 1.5f, 2, K_PAGE2, kb_page == 1 ? "=\\<" : "123");
+	KEY(8.5f, 10, 2, K_BKSP, "");
+	KEY(0, 2, 3, K_PAGE, kb_page == 0 ? "?123" : "ABC");
+	KEY(2, 8, 3, ' ', "");
+	KEY(8, 10, 3, K_OK, "");
+	#undef KEY
+	return n;
+}
+
+static int kb_at(const layout *L, int x, int y)
+{
+	kbkey k[KB_MAX];
+	int n = kb_keys(L, k);
+	for (int i = 0; i < n; i++)
+		if (x >= k[i].x0 - 3 && x < k[i].x1 + 3 && y >= k[i].y0 - 3 && y < k[i].y1 + 3) return i;
+	return -1;
 }
 
 /* key index -> character: 0..8 = '1'..'9', 9 = delete, 10 = '0', 11 = OK */
@@ -587,8 +687,13 @@ static void status_text(char *b, size_t n, uint32_t *col)
 	*col = C_DIM;
 	switch (status) {
 	case ST_CHECKING: snprintf(b, n, "Checking…"); break;
-	case ST_WRONG: snprintf(b, n, "Wrong PIN"); *col = C_RED; break;
-	case ST_SHORT: snprintf(b, n, "The PIN has %d to %d digits", PIN_MIN, PIN_MAX); *col = C_RED; break;
+	case ST_WRONG: snprintf(b, n, method == M_PATTERN ? "Wrong pattern" : method == M_PASSWORD ? "Wrong password" : "Wrong PIN");
+		*col = C_RED; break;
+	case ST_SHORT:
+		if (method == M_PATTERN) snprintf(b, n, "Connect at least 4 dots");
+		else if (method == M_PASSWORD) snprintf(b, n, "The password has at least 4 characters");
+		else snprintf(b, n, "The PIN has %d to %d digits", PIN_MIN, PIN_MAX);
+		*col = C_RED; break;
 	case ST_LOCKOUT: {
 		long left = (long)(lockout_until - time(NULL));
 		if (left < 1) left = 1;
@@ -599,7 +704,7 @@ static void status_text(char *b, size_t n, uint32_t *col)
 	}
 	case ST_MSG: snprintf(b, n, "%s", status_msg); *col = C_RED; break;
 	case ST_OK: snprintf(b, n, greeter ? "Welcome" : "Unlocked"); break;
-	default: snprintf(b, n, "Enter PIN"); break;
+	default: snprintf(b, n, method == M_PATTERN ? "Draw your pattern" : method == M_PASSWORD ? "Enter your password" : "Enter PIN"); break;
 	}
 }
 
@@ -615,6 +720,87 @@ static void draw_backspace(int cx, int cy, int r, uint32_t c, int a)
 	float xc = (xm + x1) / 2 + s * 0.05f, k = h * 0.42f;
 	sd_line(xc - k, cy - k, xc + k, cy + k, lw, c, a);
 	sd_line(xc - k, cy + k, xc + k, cy - k, lw, c, a);
+}
+
+static int draw_text_w(const char *t, int x, int cy, int px)
+{
+	if (!*t) return 0;
+	draw_text_f(&font, t, x, cy, px, C_TEXT, 255, 0);
+	return text_width_f(&font, t, px, 0);
+}
+
+/* password field: bullets (or the text with Show), a "Show"/"Hide" label at its right end */
+static void paint_field(const layout *L, float off)
+{
+	int s = S;
+	fill_rect(L->fx0 + (int)off, L->fy0, L->fx1 - L->fx0, L->fy1 - L->fy0, pal.key, 200);
+	fill_rect(L->fx0 + (int)off, L->fy1 - 2 * s, L->fx1 - L->fx0, 2 * s, status == ST_WRONG ? C_RED : pal.primary, 255);
+	const char *lab = show_pw ? "Hide" : "Show";
+	int lpx = 17 * s, lw = text_width_f(&font, lab, lpx, 0);
+	draw_text_f(&font, lab, L->fx1 - lw - 14 * s + (int)off, L->dots_cy, lpx, C_DIM, 255, 0);
+	char t[SEC_MAX * 3 + 1];
+	size_t k = 0;
+	if (show_pw) snprintf(t, sizeof t, "%s", pin);
+	else { for (int i = 0; i < npin && k + 3 < sizeof t; i++) if (((unsigned char)pin[i] & 0xc0) != 0x80) { memcpy(t + k, "\xe2\x80\xa2", 3); k += 3; } t[k] = 0; }
+	int px = 22 * s, maxw = L->fx1 - L->fx0 - lw - 40 * s;
+	const char *v = t;
+	while (*v && text_width_f(&font, v, px, 0) > maxw) { v++; while ((*v & 0xc0) == 0x80) v++; }
+	int tw = draw_text_w(v, L->fx0 + 14 * s + (int)off, L->dots_cy, px);
+	if (status != ST_CHECKING && status != ST_OK) fill_rect(L->fx0 + 14 * s + tw + s + (int)off, L->dots_cy - 12 * s, 2 * s, 24 * s, pal.primary, 255);
+	explicit_bzero(t, sizeof t);
+}
+
+static void paint_keyboard(const layout *L)
+{
+	kbkey k[KB_MAX];
+	int n = kb_keys(L, k), s = S;
+	int busy = status == ST_CHECKING || status == ST_LOCKOUT || status == ST_OK;
+	for (int i = 0; i < n; i++) {
+		kbkey *q = &k[i];
+		if (q->x1 < cx0 || q->x0 > cx1 || q->y1 < cy0 || q->y0 > cy1) continue;
+		int special = q->code <= 0;
+		uint32_t bg = q->code == K_OK && npin >= 4 && !busy ? pal.primary : special ? C_BG2 : pal.key;
+		uint32_t fg = q->code == K_OK && npin >= 4 && !busy ? pal.on_primary : C_TEXT;
+		if (q->code == K_SHIFT && kb_shift) { bg = pal.primary; fg = pal.on_primary; }
+		fill_rect(q->x0, q->y0, q->x1 - q->x0, q->y1 - q->y0, bg, 215);
+		if (i == pressed_key) fill_rect(q->x0, q->y0, q->x1 - q->x0, q->y1 - q->y0, C_TEXT, 40);
+		int cx = (q->x0 + q->x1) / 2, cy = (q->y0 + q->y1) / 2, h = q->y1 - q->y0;
+		int a = busy ? 110 : 255;
+		if (q->code == K_BKSP) draw_backspace(cx, cy, h * 6 / 10, fg, a);
+		else if (q->code == K_OK) {
+			float kk = h * 0.16f, lw = fmaxf(1.5f, h * 0.035f);
+			sd_line(cx - kk, cy + kk * 0.05f, cx - kk * 0.25f, cy + kk * 0.75f, lw, fg, a);
+			sd_line(cx - kk * 0.25f, cy + kk * 0.75f, cx + kk * 1.05f, cy - kk * 0.7f, lw, fg, a);
+		} else if (q->code == K_SHIFT) {     /* an up arrow, underlined for caps lock */
+			float kk = h * 0.18f, lw = fmaxf(1.5f, h * 0.03f);
+			sd_line(cx - kk, cy, cx, cy - kk, lw, fg, a); sd_line(cx, cy - kk, cx + kk, cy, lw, fg, a);
+			sd_line(cx, cy - kk, cx, cy + kk, lw, fg, a);
+			if (kb_shift == 2) sd_line(cx - kk, cy + kk * 1.5f, cx + kk, cy + kk * 1.5f, lw, fg, a);
+		} else if (q->label[0]) text_center(&font, q->label, cx, cy, special ? h * 30 / 100 : h * 40 / 100, fg, a, 0);
+	}
+	(void)s;
+}
+
+static void paint_pattern(const layout *L)
+{
+	int s = S;
+	uint32_t lc = status == ST_WRONG ? C_RED : pal.primary;
+	float lw = 4.5f * s;
+	for (int i = 1; i < npin; i++) {
+		int a = pin[i - 1] - '1', b = pin[i] - '1';
+		sd_line(L->pcx[a], L->pcy[a], L->pcx[b], L->pcy[b], lw, lc, 210);
+	}
+	if (pat_drag && npin > 0) {
+		int a = pin[npin - 1] - '1';
+		sd_line(L->pcx[a], L->pcy[a], pat_x, pat_y, lw, lc, 150);
+	}
+	for (int i = 0; i < 9; i++) {
+		int on = npin && memchr(pin, '1' + i, npin) != NULL;
+		if (on) {
+			sd_disc(L->pcx[i], L->pcy[i], L->pr * 3.2f, lc, 50);
+			sd_disc(L->pcx[i], L->pcy[i], L->pr * 1.35f, lc, 255);
+		} else sd_disc(L->pcx[i], L->pcy[i], L->pr, C_TEXT, status == ST_CHECKING || status == ST_LOCKOUT ? 90 : 200);
+	}
 }
 
 static void paint(const layout *L)
@@ -661,6 +847,15 @@ static void paint(const layout *L)
 		if (tt < 1) off = sinf(tt * 6 * (float)M_PI) * (1 - tt) * 18 * s;
 	}
 	int n = npin;
+	if (method == M_PASSWORD) {
+		paint_field(L, off);
+		paint_keyboard(L);
+		return;
+	}
+	if (method == M_PATTERN) {
+		paint_pattern(L);
+		return;
+	}
 	if (n > 0) {
 		float x0 = L->tcx - (n - 1) * L->dot_gap / 2.0f + off;
 		for (int i = 0; i < n; i++) sd_disc(x0 + i * L->dot_gap, L->dots_cy, L->dot_r, status == ST_WRONG ? C_RED : C_TEXT, 255);
@@ -783,13 +978,14 @@ static void mark_keys(void)
 		layout L;
 		int s = o->scale < 1 ? 1 : o->scale;
 		compute_layout(&L, o->w, o->h, s);
-		mark(o, L.kcx[0] - L.kr - 2, L.kcy[0] - L.kr - 2, L.kcx[11] + L.kr + 2, L.kcy[11] + L.kr + 2);
+		mark(o, L.rx0, L.ry0, L.rx1, L.ry1);
 	}
 }
 
 static void mark_key(int i)
 {
 	if (i < 0) return;
+	if (method != M_PIN) { mark_keys(); return; }
 	for (out *o = outs; o; o = o->next) {
 		if (!o->configured) continue;
 		layout L;
@@ -1067,6 +1263,91 @@ authed:;
 	return 0;
 }
 
+/* the lock type of `user`: /etc/milux/lock-type/<user> (milux-pinctl), else PIN */
+static void read_method(void)
+{
+	char p[128], b[32] = "";
+	snprintf(p, sizeof p, "/etc/milux/lock-type/%s", user);
+	method = M_PIN;
+	FILE *f = fopen(p, "re");
+	if (f) {
+		if (fgets(b, sizeof b, f)) {
+			b[strcspn(b, " \t\r\n")] = 0;
+			if (!strcmp(b, "pattern")) method = M_PATTERN;
+			else if (!strcmp(b, "password")) method = M_PASSWORD;
+		}
+		fclose(f);
+	}
+	const char *e = getenv("MILUX_LOCK_METHOD");          /* --preview only: look at the other screens */
+	if (preview && e) method = !strcmp(e, "pattern") ? M_PATTERN : !strcmp(e, "password") ? M_PASSWORD : M_PIN;
+	kb_page = 0; kb_shift = 0; show_pw = 0;
+}
+
+static void notify_user(const char *title, const char *body)
+{
+	pid_t p = fork();
+	if (p == 0) {
+		if (fork() == 0) {
+			setsid();
+			execlp("notify-send", "notify-send", "-u", "critical", "-a", "MiLux", title, body, (char *)NULL);
+			_exit(127);
+		}
+		_exit(0);
+	}
+	if (p > 0) waitpid(p, NULL, 0);
+}
+
+/* auth child, after PAM accepted the secret: unlock the encrypted folders through milux-pinctl (root), once per
+ * login (a marker in XDG_RUNTIME_DIR). Only when ~/.config/milux/files-encrypted says file encryption is on. */
+static void files_unlock(const char *secret)
+{
+	char p[PATH_MAX], mk[PATH_MAX];
+	if (!confdir[0]) return;
+	snprintf(p, sizeof p, "%s/files-encrypted", confdir);
+	if (access(p, F_OK)) return;
+	snprintf(mk, sizeof mk, "%s/milux-files.unlocked", rundir);
+	if (!access(mk, F_OK)) return;
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	snprintf(sa.sun_path, sizeof sa.sun_path, "/run/milux-pinctl.sock");
+	if (fd < 0 || connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
+		syslog(LOG_WARNING, "files: milux-pinctl is not reachable");
+		notify_user("Your files are still locked", "The unlock service (milux-pinctl.socket) is not running.");
+		if (fd >= 0) close(fd);
+		return;
+	}
+	static const char hx[] = "0123456789abcdef";
+	char req[8 + 2 * SEC_MAX + 2];
+	size_t k = 0;
+	memcpy(req, "UNLOCK ", 7); k = 7;
+	for (const unsigned char *c = (const unsigned char *)secret; *c && k + 3 < sizeof req; c++) { req[k++] = hx[*c >> 4]; req[k++] = hx[*c & 15]; }
+	req[k++] = '\n';
+	int ok = write_all(fd, req, k) == 0;
+	explicit_bzero(req, sizeof req);
+	shutdown(fd, SHUT_WR);
+	char r[256] = "";
+	size_t got = 0;
+	struct pollfd pf = { fd, POLLIN, 0 };
+	while (ok && got < sizeof r - 1 && poll(&pf, 1, 90000) > 0) {
+		ssize_t n = read(fd, r + got, sizeof r - 1 - got);
+		if (n <= 0) break;
+		got += (size_t)n;
+	}
+	r[got] = 0;
+	close(fd);
+	r[strcspn(r, "\n")] = 0;
+	if (!strncmp(r, "OK", 2)) {
+		int m = open(mk, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+		if (m >= 0) close(m);
+		if (strstr(r, "unlocked")) syslog(LOG_INFO, "files: unlocked");
+		return;
+	}
+	syslog(LOG_WARNING, "files: not unlocked: %s", r[0] ? r : "no reply");
+	char body[300];
+	snprintf(body, sizeof body, "%s. Lock the screen and unlock it again to retry.", r[0] ? (strncmp(r, "ERR ", 4) ? r : r + 4) : "No reply");
+	notify_user("Your files are still locked", body);
+}
+
 static void start_auth(void)
 {
 	int p[2];
@@ -1077,6 +1358,7 @@ static void start_auth(void)
 		close(p[0]);
 		char msg[256] = "";
 		int r = greeter ? greetd_login(pin, msg, sizeof msg) : pam_check(pin, msg, sizeof msg);
+		if (!greeter && r == 0) files_unlock(pin);
 		explicit_bzero(pin, sizeof pin);
 		dprintf(p[1], "%d %s\n", r, msg);
 		_exit(0);
@@ -1274,9 +1556,82 @@ static void clear_pin(void)
 {
 	explicit_bzero(pin, sizeof pin);
 	npin = 0;
+	pat_drag = 0;
 	if (status != ST_LOCKOUT && status != ST_CHECKING) status = ST_ENTER;
 	mark_status();
 	mark_keys();
+}
+
+/* 0 = input is taken now (status reset from an old error), -1 = busy / locked out */
+static int input_ok(void)
+{
+	last_input = now_ms();
+	if (status == ST_CHECKING || status == ST_OK) return -1;
+	if (status == ST_LOCKOUT) {
+		if (lockout_until > time(NULL)) return -1;
+		status = ST_ENTER;
+	}
+	if (status == ST_WRONG || status == ST_SHORT || status == ST_MSG) status = ST_ENTER;
+	shake_start = 0;
+	return 0;
+}
+
+static void submit(int min)
+{
+	if (preview) { status = ST_MSG; snprintf(status_msg, sizeof status_msg, "Preview: nothing is checked"); }
+	else if (npin >= min) start_auth();
+	else if (npin) status = ST_SHORT;
+}
+
+/* password: one key of the built-in keyboard, or text from a physical keyboard (code 0, utf8 in t) */
+static void kb_input(int code, const char *t)
+{
+	if (input_ok()) return;
+	if (code == K_SHIFT) kb_shift = (kb_shift + 1) % 3;
+	else if (code == K_PAGE) { kb_page = kb_page ? 0 : 1; kb_shift = 0; }
+	else if (code == K_PAGE2) kb_page = kb_page == 1 ? 2 : 1;
+	else if (code == K_BKSP) { while (npin > 0) { char c = pin[--npin]; pin[npin] = 0; if (((unsigned char)c & 0xc0) != 0x80) break; } }
+	else if (code == K_OK) submit(4);
+	else {
+		char one[2] = { (char)code, 0 };
+		const char *u = code > 0 ? one : t;
+		size_t l = u ? strlen(u) : 0;
+		if (l && npin + l <= SEC_MAX) { memcpy(pin + npin, u, l); npin += (int)l; pin[npin] = 0; }
+		if (code > 0 && kb_shift == 1) kb_shift = 0;
+	}
+	mark_status();
+	mark_keys();
+}
+
+/* pattern: take dot i (and an unused dot halfway between the last one and i, like Android) */
+static void pat_take(int i)
+{
+	if (npin >= 9 || memchr(pin, '1' + i, npin)) return;
+	if (npin) {
+		int a = pin[npin - 1] - '1';
+		int ax = a % 3, ay = a / 3, bx = i % 3, by = i / 3;
+		if ((ax + bx) % 2 == 0 && (ay + by) % 2 == 0) {
+			int m = (ay + by) / 2 * 3 + (ax + bx) / 2;
+			if (m != a && m != i && !memchr(pin, '1' + m, npin)) { pin[npin++] = (char)('1' + m); pin[npin] = 0; }
+		}
+	}
+	pin[npin++] = (char)('1' + i);
+	pin[npin] = 0;
+}
+
+static void pat_hit(const layout *L, int x, int y)
+{
+	pat_x = x; pat_y = y;
+	for (int i = 0; i < 9; i++) {
+		int dx = x - L->pcx[i], dy = y - L->pcy[i];
+		if (dx * dx + dy * dy <= L->phit * L->phit) pat_take(i);
+	}
+}
+
+/* password field: tapping its right end toggles Show */
+static int field_show_at(const layout *L, int x, int y)
+{
+	return y >= L->fy0 - 10 * S && y <= L->fy1 + 10 * S && x >= L->fx1 - 90 * S && x <= L->fx1 + 10 * S;
 }
 
 static void cycle_user(void)
@@ -1284,6 +1639,7 @@ static void cycle_user(void)
 	if (nusers < 2 || status == ST_CHECKING) return;
 	cur_user = (cur_user + 1) % nusers;
 	snprintf(user, sizeof user, "%s", users[cur_user]);
+	read_method();
 	fails = 0; lockout_until = 0;
 	load_fails();
 	clear_pin();
@@ -1296,14 +1652,32 @@ static out *out_of(struct wl_surface *s)
 	return NULL;
 }
 
+static out *ptr_last;
 static void pointer_down(out *o, double x, double y)
 {
 	if (!o) return;
+	ptr_last = o;
 	last_input = now_ms();
 	layout L;
 	int s = o->scale < 1 ? 1 : o->scale;
 	compute_layout(&L, o->w, o->h, s);
-	int k = key_at(&L, (int)(x * s), (int)(y * s));
+	int bx = (int)(x * s), by = (int)(y * s);
+	if (method == M_PATTERN) {
+		if (bx >= L.rx0 && bx < L.rx1 && by >= L.ry0 && by < L.ry1 && !input_ok()) {
+			explicit_bzero(pin, sizeof pin);
+			npin = 0;
+			pat_drag = 1;
+			pat_hit(&L, bx, by);
+			mark_status();
+			mark_keys();
+			return;
+		}
+	} else if (method == M_PASSWORD) {
+		if (field_show_at(&L, bx, by)) { show_pw = !show_pw; mark_status(); return; }
+		int kk = kb_at(&L, bx, by);
+		if (kk >= 0) { pressed_key = kk; mark_keys(); return; }
+	}
+	int k = method == M_PIN ? key_at(&L, bx, by) : -1;
 	if (k < 0 && greeter && nusers > 1 && fabs(y * s - L.user_cy) < L.user_px * 1.4 &&
 	    fabs(x * s - L.tcx) < (L.land ? o->w * s * 0.25 : o->w * s * 0.4)) { cycle_user(); return; }
 	pressed_key = k;
@@ -1312,18 +1686,49 @@ static void pointer_down(out *o, double x, double y)
 
 static void pointer_move(out *o, double x, double y)
 {
-	if (!o || pressed_key < 0) return;
+	if (!o) return;
 	layout L;
 	int s = o->scale < 1 ? 1 : o->scale;
 	compute_layout(&L, o->w, o->h, s);
-	if (key_at(&L, (int)(x * s), (int)(y * s)) != pressed_key) { mark_key(pressed_key); pressed_key = -1; }
+	int bx = (int)(x * s), by = (int)(y * s);
+	if (method == M_PATTERN) {
+		if (!pat_drag) return;
+		pat_hit(&L, bx, by);
+		mark_keys();
+		return;
+	}
+	if (pressed_key < 0) return;
+	int k = method == M_PASSWORD ? kb_at(&L, bx, by) : key_at(&L, bx, by);
+	if (k != pressed_key) { mark_key(pressed_key); pressed_key = -1; }
 }
 
 static void pointer_up(void)
 {
+	if (method == M_PATTERN) {
+		if (!pat_drag) return;
+		pat_drag = 0;
+		submit(4);
+		if (status == ST_SHORT) { explicit_bzero(pin, sizeof pin); npin = 0; }
+		mark_status();
+		mark_keys();
+		return;
+	}
 	int k = pressed_key;
 	pressed_key = -1;
-	if (k >= 0) { mark_key(k); press_key(k); }
+	if (k < 0) return;
+	if (method == M_PASSWORD) {
+		out *o = ptr_last ? ptr_last : outs;
+		if (!o) return;
+		layout L;
+		int s = o->scale < 1 ? 1 : o->scale;
+		compute_layout(&L, o->w, o->h, s);
+		kbkey kk[KB_MAX];
+		int n = kb_keys(&L, kk);
+		mark_keys();
+		if (k < n) kb_input(kk[k].code, NULL);
+		return;
+	}
+	mark_key(k); press_key(k);
 }
 
 static out *touch_out;
@@ -1354,6 +1759,7 @@ static void t_cancel(void *d, struct wl_touch *t)
 	touch_id = -1;
 	if (pressed_key >= 0) mark_key(pressed_key);
 	pressed_key = -1;
+	if (pat_drag) { pat_drag = 0; explicit_bzero(pin, sizeof pin); npin = 0; mark_keys(); }
 }
 static void t_shape(void *d, struct wl_touch *t, int32_t id, wl_fixed_t a, wl_fixed_t b) { (void)d; (void)t; (void)id; (void)a; (void)b; }
 static void t_orient(void *d, struct wl_touch *t, int32_t id, wl_fixed_t o) { (void)d; (void)t; (void)id; (void)o; }
@@ -1426,6 +1832,22 @@ static void k_key(void *d, struct wl_keyboard *kb, uint32_t serial, uint32_t tim
 	xkb_keysym_t sym = xkb_state_key_get_one_sym(xstate, key + 8);
 	DBG("key %u sym %#x\n", key, sym);
 	static const int digit_key[10] = { 10, 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+	if (method == M_PASSWORD) {
+		if (sym == XKB_KEY_BackSpace) kb_input(K_BKSP, NULL);
+		else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) kb_input(K_OK, NULL);
+		else if (sym == XKB_KEY_Escape) { last_input = now_ms(); clear_pin(); }
+		else {
+			char u[16];
+			int n = xkb_state_key_get_utf8(xstate, key + 8, u, sizeof u);
+			if (n > 0 && (unsigned char)u[0] >= 0x20 && u[0] != 0x7f) kb_input(0, u);
+			explicit_bzero(u, sizeof u);
+		}
+		return;
+	}
+	if (method == M_PATTERN) {
+		if (sym == XKB_KEY_Escape) { last_input = now_ms(); clear_pin(); }
+		return;
+	}
 	if (sym >= XKB_KEY_0 && sym <= XKB_KEY_9) press_key(digit_key[sym - XKB_KEY_0]);
 	else if (sym >= XKB_KEY_KP_0 && sym <= XKB_KEY_KP_9) press_key(digit_key[sym - XKB_KEY_KP_0]);
 	else if (sym == XKB_KEY_BackSpace || sym == XKB_KEY_Delete || sym == XKB_KEY_KP_Delete) press_key(9);
@@ -1593,7 +2015,6 @@ static void read_conf(const char *path, void (*fn)(const char *, const char *))
 	fclose(f);
 }
 
-static char confdir[PATH_MAX];
 static void theme_load(void)
 {
 	char p[PATH_MAX + 16], sch[16] = "dark", l[128], k[64];
@@ -1762,6 +2183,7 @@ int main(int argc, char **argv)
 		if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); if (nul > 2) close(nul); }
 	}
 
+	read_method();
 	load_fails();
 	last_input = now_ms();
 

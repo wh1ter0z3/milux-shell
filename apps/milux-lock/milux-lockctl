@@ -8,7 +8,8 @@
 #                               up and drawn BEFORE a suspend (nothing of the session can show on wake)
 #   milux-lockctl wake          the screen is about to turn on: lock first if it was off longer than the grace
 #                               period (also covers suspend, where the grace timer does not run)
-#   milux-lockctl lock          lock now
+#   milux-lockctl lock          lock now (also when the lock is off but file encryption is on: the session start
+#                               lock is what unlocks the encrypted folders)
 #   milux-lockctl status        enabled / locked / grace
 #   milux-lockctl unlock-remote the owner's escape over ssh: unlocks the running lock (logged); also re-enables the
 #                               touchscreen and puts Sxmo back in its unlock state
@@ -28,6 +29,7 @@ grace() {
 	echo "${g:-30}"
 }
 enabled() { [ -e "$CONF" ]; }
+files_on() { [ -e "$CONF_DIR/files-encrypted" ]; }
 running() { pgrep -u "$(id -u)" -x milux-lock >/dev/null; }
 
 log() { logger -t milux-lock "$*" 2>/dev/null; }
@@ -95,7 +97,7 @@ wake)
 	rm -f "$OFF"
 	;;
 lock)
-	enabled || { echo "milux-lockctl: the PIN lock is not enabled for $(id -un)" >&2; exit 1; }
+	enabled || files_on || { echo "milux-lockctl: the PIN lock is not enabled for $(id -un)" >&2; exit 1; }
 	stop_timer
 	lock_now "by request"
 	;;
