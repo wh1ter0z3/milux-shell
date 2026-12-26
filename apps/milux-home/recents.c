@@ -765,7 +765,7 @@ static void rv_layout(void)
 	RV.cx = (W - RV.cw) / 2;
 	RV.by = (H - RV.ch) / 2 + RV.hh / 2 + 6;
 	RV.hy = RV.by - RV.hh - 6;
-	RV.pw = 156; RV.ph = 52;
+	RV.pw = 204; RV.ph = 68;
 	RV.ew = 360; RV.eh = 160;
 	RV.smax = RV.n ? (RV.n - 1) * RV.pitch + RV.cw / 2 + 56 + RV.pw / 2 : 0;
 }
@@ -905,6 +905,24 @@ static void rv_unrender(rcard *c)
 	c->shown = 0;
 }
 
+/* "1.1 GB free of 1.9 GB": MemAvailable (what apps can still get, page cache included) of MemTotal */
+static void rv_ram_text(char *out, size_t n)
+{
+	FILE *f = fopen("/proc/meminfo", "re");
+	long tot = 0, av = 0;
+	char ln[128];
+	out[0] = 0;
+	if (!f) return;
+	while (fgets(ln, sizeof ln, f)) {
+		if (!strncmp(ln, "MemTotal:", 9)) tot = atol(ln + 9);
+		else if (!strncmp(ln, "MemAvailable:", 13)) av = atol(ln + 13);
+	}
+	fclose(f);
+	if (tot <= 0) return;
+	if (av >= 1024 * 1024) snprintf(out, n, "%.1f GB free of %.1f GB", av / 1048576.0, tot / 1048576.0);
+	else snprintf(out, n, "%ld MB free of %.1f GB", av / 1024, tot / 1048576.0);
+}
+
 static void rv_render_pill(void)
 {
 	int w = RV.pw * S, h = RV.ph * S;
@@ -916,8 +934,13 @@ static void rv_render_pill(void)
 	uint32_t bgc = M3.valid ? M3.secondary_container : TH.qtile, fg = M3.valid ? M3.on_secondary_container : TH.text;
 	round_rect(0, 0, w, h, h / 2, bgc, 255);
 	if (RV.pill_pressed) round_rect(0, 0, w, h, h / 2, fg, 31);          /* 12 % state layer */
-	int tpx = 16 * S;
-	draw_text("Clear all", (w - text_width("Clear all", tpx)) / 2, h / 2, tpx, fg);
+	int tpx = 16 * S, spx = 12 * S;
+	char ram[64];
+	rv_ram_text(ram, sizeof ram);
+	if (ram[0]) {
+		draw_text("Clear all", (w - text_width("Clear all", tpx)) / 2, h * 38 / 100, tpx, fg);
+		draw_text(ram, (w - text_width(ram, spx)) / 2, h * 70 / 100, spx, fg);
+	} else draw_text("Clear all", (w - text_width("Clear all", tpx)) / 2, h / 2, tpx, fg);
 	cv = sv; cvw = s0; cvh = s1; cx0 = s2; cy0 = s3; cx1 = s4; cy1 = s5;
 	rv_attach(RV.pill, b, px, w, h, S);
 	wl_surface_commit(RV.pill);

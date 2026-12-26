@@ -85,6 +85,15 @@ for f in sxmo_hook_screenoff.sh sxmo_hook_unlock.sh; do
 done
 find "$H/.config/sxmo/hooks" -maxdepth 1 -type f -exec chmod 755 {} +
 
+# apps with their own keypad (Calculator): start them with GTK's built-in input method, so focusing their entry field
+# does not pop up the on-screen keyboard (wvkbd shows itself for every text-input request)
+install -d "$H/.local/share/applications"
+for d in org.gnome.Calculator.desktop; do
+	src=$R/usr/share/applications/$d
+	[ -r "$src" ] || continue
+	sed -e 's|^Exec=|Exec=env GTK_IM_MODULE=gtk-im-context-simple |' -e '/^TryExec=/d' "$src" > "$H/.local/share/applications/$d"
+done
+
 # sway: Sxmo's template + navigation keys (only with a touch-key array) + the boot orientation include
 {
 	cat "$D/appcfg/sway_template"
