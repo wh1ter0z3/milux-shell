@@ -144,7 +144,7 @@ install-hooks)
 		# MiLux display: where wlopm can't power the panel (Mi Pad 1: wvkbd holds the output-power object) the hooks
 		# power it through sway (milux-display, when installed) and darken the backlight (milux-backlight)
 		sed -i -e 's|^sxmo_wm.sh display off$|if [ -x ~/.local/bin/milux-display ]; then ~/.local/bin/milux-display off; else sxmo_wm.sh display off; fi\n~/.local/bin/milux-backlight off|' \
-			-e 's|^sxmo_wm.sh display on$|~/.local/bin/milux-backlight on\nif [ -x ~/.local/bin/milux-display ]; then ~/.local/bin/milux-display on; else sxmo_wm.sh display on; fi|' "$dst.tmp"
+			-e 's|^sxmo_wm.sh display on$|if [ -x ~/.local/bin/milux-display ]; then ~/.local/bin/milux-display on; else sxmo_wm.sh display on; fi\n~/.local/bin/milux-backlight on|' "$dst.tmp"
 		chmod 755 "$dst.tmp" && mv "$dst.tmp" "$dst"
 		echo "wrote $dst"
 	done

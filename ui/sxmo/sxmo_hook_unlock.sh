@@ -14,9 +14,10 @@ milux-lockctl wake
 
 sxmo_led.sh blink red green &
 
-~/.local/bin/milux-backlight on
-# MiLux: power the panel through sway (milux-display); Sxmo's own way only as a fallback
+# MiLux: power the panel through sway (milux-display); Sxmo's own way only as a fallback. Panel first, then the
+# backlight: the panel's power-up takes ~0.3 s (datasheet sequence), so lighting it first shows a black screen
 ~/.local/bin/milux-display on || sxmo_wm.sh display on
+~/.local/bin/milux-backlight on
 sxmo_wm.sh inputevent touchscreen on
 
 sxmo_jobs.sh stop periodic_blink
