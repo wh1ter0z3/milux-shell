@@ -920,7 +920,7 @@ static struct { int on, have; double lat, lon; char place[160], status[200]; } l
 static char cityq[96];
 
 /* ---- bluetooth ---- */
-typedef struct { char mac[24]; char name[96]; int paired, connected, seen; } btdev;
+typedef struct { char mac[24]; char name[96]; int paired, connected, seen, named; } btdev;
 static struct {
 	int powered, present, scanning, busy;
 	btdev dev[48]; int ndev;
@@ -1513,6 +1513,12 @@ static void bt_cb(int tag, int arg, int status, char *out)
 		if (tag == T_BTDEV) {
 			const char *nm = line + 24 + (line[24] == ' ' ? 1 : 0);
 			snprintf(d->name, sizeof d->name, "%s", nm[0] ? nm : mac);
+			/* BlueZ names a device it has no name for after its address ("AA-BB-.."): most are
+			 * Bluetooth LE advertisers (phones, watches, trackers) that never send one */
+			char dash[24];
+			snprintf(dash, sizeof dash, "%s", mac);
+			for (char *c = dash; *c; c++) if (*c == ':') *c = '-';
+			d->named = nm[0] && strcmp(nm, mac) && strcmp(nm, dash);
 			d->seen = 1;
 		}
 		if (tag == T_BTPAIRED) d->paired = 1;
@@ -3545,13 +3551,18 @@ static void build_bt(void)
 		snprintf(s, sizeof s, "Scanning… %ld s", left < 0 ? 0 : left);
 		add_button(A_BTSCAN, 0, s, 0, 1);
 	} else add_button(A_BTSCAN, 0, "Scan for devices", 0, bt.busy);
-	int no = 0;
+	int no = 0, unnamed = 0;
 	for (int i = 0; i < bt.ndev; i++) {
 		if (bt.dev[i].paired > 0) continue;
+		if (!bt.dev[i].named) { unnamed++; continue; }  /* like Android: nameless ones aren't listed */
 		add_nav(A_BTPAIR, i, IC_NONE, bt.dev[i].name, "Tap to pair", NULL);
 		no++;
 	}
 	if (!no && !bt.scanning) add_note("Make the other device visible, then scan.");
+	if (unnamed) {
+		snprintf(s, sizeof s, "%d more nearby without a name (hidden)", unnamed);
+		add_note(s);
+	}
 	add_note(bt.status);
 }
 
@@ -6273,7 +6284,11 @@ int main(int argc, char **argv)
 		t = now_ms();
 		if (rot_recheck && t >= rot_recheck) { rot_recheck = 0; if (!job_running(T_ROT)) run(rot_done, T_ROT, 0, 0, "sxmo_jobs.sh", "running", "autorotate", "-q", NULL); }
 		if (t >= bat_tick) { bat_tick = t + 2000; if (activated && (PAGE == PG_POWER || PAGE == PG_MAIN)) { if (PAGE == PG_POWER) read_profile(); dirty = 1; } }
-		if (bt.scanning && PAGE == PG_BT) dirty = 1;
+		if (bt.scanning && PAGE == PG_BT) {
+			static long long bst;  /* devices and their names appear while scanning, not only at the end */
+			if (t - bst >= 3000) { bst = t; bt_refresh(); }
+			dirty = 1;
+		}
 		if ((PAGE == PG_CRYPT || PAGE == PG_PIN) && !strcmp(pn.files, "running")) { static long long ft; if (t - ft >= 2000) { ft = t; pin_refresh(); dirty = 1; } }
 		if (PAGE == PG_UPDATE && up_running()) { static long long ut; if (t - ut >= 900) { ut = t; up_read(); dirty = 1; } }
 		/* idle: give the buffers back (sway keeps the textures) */

@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-settings
 pkgver=0.1
-pkgrel=21
+pkgrel=22
 pkgdesc="MiLux settings app: connections, remote access, display, sound, apps, security, storage, updates, developer options"
 url="https://postmarketos.org"
 arch="all"
