@@ -20,6 +20,9 @@
 #   milux-encrypt-files --recover --user U [--type pin|pattern|password]
 #                       forgotten secret: reads the recovery passphrase and a new secret (one per line, stdin),
 #                       makes a new secret protector, sets the login password and the lock type
+#   milux-encrypt-files --new-recovery --user U
+#                       lost recovery passphrase: reads the current secret (stdin), makes a NEW recovery passphrase,
+#                       prints it once on stdout and retires the old one
 #   --home DIR  --dirs "A B C"  (testing: another home / folder list)
 #   --test      (testing in a scratch filesystem: no systemctl, no fstrim, no ext4 feature change, log in the
 #               home's parent folder, result file next to it)
@@ -55,7 +58,7 @@ say() { echo "$*"; log "$*"; }
 MODE= U= SECF= RECF= H= DIRS= TYPE=pin TEST=0
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--check|--enable|--unlock|--is-unlocked|--status|--lock-all|--recover) MODE=${1#--} ;;
+	--check|--enable|--unlock|--is-unlocked|--status|--lock-all|--recover|--new-recovery) MODE=${1#--} ;;
 	--user) U=$2; shift ;;
 	--secret-file) SECF=$2; shift ;;
 	--recovery-file) RECF=$2; shift ;;
@@ -144,6 +147,34 @@ check)
 		else echo "  $d: missing (created encrypted)"; fi
 	done
 	echo "free:           $(( $(free_kb) / 1024 )) MB, needed $(( (big + big / 10 + 102400) / 1024 )) MB (largest folder +10 % +100 MB)"
+	exit 0
+	;;
+new-recovery)
+	[ -r "$CONF" ] || die "$U has no encrypted folders"
+	M=$(cget MNT); M=${M:-/}; POL=$(cget POLICY); PP=$(cget PIN_PROTECTOR); OLDR=$(cget RECOVERY_PROTECTOR)
+	[ -t 0 ] && printf 'Current secret: ' >&2
+	read -r SEC
+	# same format as milux-pinctl's make_recovery: 6 groups of 4 from 31 unambiguous characters (~119 bits)
+	REC=$(LC_ALL=C tr -dc 'abcdefghjkmnpqrstuvwxyz23456789' < /dev/urandom | head -c 24 | sed 's/..../&-/g; s/-$//')
+	[ ${#REC} -eq 29 ] || die "no randomness"
+	before=$(ls "$M/.fscrypt/protectors" 2>/dev/null)
+	printf '%s\n' "$REC" | fscrypt metadata create protector "$M" --source=custom_passphrase --name="milux-recovery-$U-$(date +%Y%m%d%H%M%S)" --quiet >> "$LOG" 2>&1 ||
+		die "creating the new recovery protector failed"
+	NR=$(ls "$M/.fscrypt/protectors" | grep -vxF "$before" | head -n 1)
+	[ -n "$NR" ] || die "cannot find the new recovery protector"
+	if ! printf '%s\n%s\n' "$REC" "$SEC" | fscrypt metadata add-protector-to-policy --protector="$M:$NR" --policy="$M:$POL" \
+		--unlock-with="$M:$PP" --quiet >> "$LOG" 2>&1; then
+		fscrypt metadata destroy --protector="$M:$NR" --force --quiet 2>/dev/null
+		die "the secret is wrong (nothing changed)"
+	fi
+	if [ -n "$OLDR" ] && [ "$OLDR" != "$NR" ]; then
+		fscrypt metadata remove-protector-from-policy --protector="$M:$OLDR" --policy="$M:$POL" --force --quiet >> "$LOG" 2>&1 &&
+			fscrypt metadata destroy --protector="$M:$OLDR" --force --quiet >> "$LOG" 2>&1
+	fi
+	if grep -q '^RECOVERY_PROTECTOR=' "$CONF"; then sed -i "s/^RECOVERY_PROTECTOR=.*/RECOVERY_PROTECTOR=$NR/" "$CONF"
+	else echo "RECOVERY_PROTECTOR=$NR" >> "$CONF"; fi
+	log "new recovery passphrase for $U (protector $NR); the old one no longer works"
+	echo "$REC"
 	exit 0
 	;;
 recover)

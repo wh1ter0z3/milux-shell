@@ -203,6 +203,15 @@ if ! command -v "sxmo_deviceprofile_$SXMO_DEVICE_NAME.sh";  then
 		"No deviceprofile found $SXMO_DEVICE_NAME. See: https://sxmo.org/deviceprofile"
 fi
 
+# MiLux: a profile written by milux-shell-setup only changes because Sxmo's template got a new configversion; take
+# the new version line instead of letting sxmo_migrate disable it (the settings MiLux needs are also set system-wide
+# in /etc/profile.d/milux-sxmo.sh)
+_p="$XDG_CONFIG_HOME/sxmo/profile"
+if [ -e "$_p.needs-migration" ] && [ ! -e "$_p" ] && grep -q "milux" "$_p.needs-migration"; then
+	_v=$(sed -n '2p' /usr/share/sxmo/appcfg/profile_template)
+	case "$_v" in "# configversion: "*) sed "2s|.*|$_v|" "$_p.needs-migration" > "$_p" && rm -f "$_p.needs-migration" ;; esac
+fi
+unset _p _v
 sxmo_migrate.sh state || sxmo_notify_user.sh --urgency=critical \
 	"Config needs migration" "$? file(s) in your sxmo configuration are out of date and disabled - using defaults until you migrate (run sxmo_migrate.sh)"
 
