@@ -1821,7 +1821,7 @@ static const char *const et_note[3] = {
 	"Connect 4 or more dots · quick; only about 390,000 patterns exist, as weak as a 6-digit PIN",
 	"Letters, digits and symbols · the strongest; recommended when your files are encrypted" };
 static struct {
-	int known, encrypted, lock_on, mode, stage, err, pinset;     /* pinset: 0 while the image's first PIN is unset */
+	int known, encrypted, lock_on, mode, stage, err, pinset, grace;     /* pinset: 0 while the image's first PIN is unset */
 	int type, ntype, etype, unlocked;                             /* current type, chosen type, type being entered */
 	char setup[16], files[16], cur[SEC_MAX + 1], nw[SEC_MAX + 1], entry[SEC_MAX + 1], msg[240];
 	char rec[40];                                                 /* the recovery passphrase, shown once */
@@ -1883,6 +1883,24 @@ static void pin_lock_conf(char *p, size_t n)
 	else snprintf(p, n, "%s/.config/milux/lock.conf", homedir);
 }
 
+/* "Lock after": seconds the screen may be off before the lock comes up (lock.conf grace=, read by milux-lockctl) */
+static const int la_sec[] = { 0, 5, 30, 60, 300 };
+static const char *const la_label[] = { "Immediately", "After 5 seconds", "After 30 seconds", "After 1 minute", "After 5 minutes" };
+#define LA_N 5
+
+static void lock_after_set(int i)
+{
+	char p[PATH_MAX], tmp[PATH_MAX + 8];
+	if (i < 0 || i >= LA_N) return;
+	pin_lock_conf(p, sizeof p);
+	snprintf(tmp, sizeof tmp, "%s.new", p);
+	FILE *f = fopen(tmp, "we");
+	if (!f) return;
+	fprintf(f, "# MiLux PIN lock: seconds the screen may be off before the lock comes up again (0 = immediately)\ngrace=%d\n", la_sec[i]);
+	if (fclose(f) == 0) rename(tmp, p); else unlink(tmp);
+	pn.grace = la_sec[i];
+}
+
 static int et_of(const char *t) { return !strcmp(t, "pattern") ? ET_PATTERN : !strcmp(t, "password") ? ET_PASSWORD : ET_PIN; }
 
 static void pinst_done(int tag, int arg, int status, char *out)
@@ -1902,6 +1920,13 @@ static void pin_refresh(void)
 	char p[PATH_MAX];
 	pin_lock_conf(p, sizeof p);
 	pn.lock_on = access(p, F_OK) == 0;
+	pn.grace = 30;                          /* milux-lockctl's default when lock.conf has no grace= line */
+	FILE *lf = fopen(p, "re");
+	if (lf) {
+		char ln[128];
+		while (fgets(ln, sizeof ln, lf)) if (!strncmp(ln, "grace=", 6)) pn.grace = atoi(ln + 6);
+		fclose(lf);
+	}
 	if (job_running(T_PINST)) return;
 	snprintf(pin_req, sizeof pin_req, "STATUS\n");
 	spawn_fn_out(pinst_done, T_PINST, 0, pinctl_child);
@@ -2960,7 +2985,7 @@ static void priv_use_refresh(void)
 enum { R_SECTION, R_NAV, R_TOGGLE, R_SLIDER, R_INFO, R_BUTTON, R_RADIO, R_NOTE, R_THUMBS, R_LOGO, R_FIELD, R_KEYPAD };
 enum { A_NONE, A_PAGE, A_WALL, A_BL, A_ROT, A_NOIDLE, A_NOSUSP, A_WRADIO, A_WSCAN, A_WNET, A_WCONNECT, A_WDISC, A_WFORGET, A_PWSHOW,
 	A_PWCONNECT, A_FIELD, A_BTPOWER, A_BTSCAN, A_BTDEV, A_BTCONNECT, A_BTDISC, A_BTREMOVE, A_BTPAIR, A_VOL, A_MUTE, A_MIC, A_MICMUTE, A_PROF,
-	A_PINCHANGE, A_PINSETUP, A_LOCK, A_PINKEY, A_THEME, A_LOC, A_GEOFIND, A_WXCLEAR, A_AUTOBL, A_WZNEXT, A_WZDONE, A_TZREG, A_TZ,
+	A_PINCHANGE, A_PINSETUP, A_LOCK, A_LOCKAFTER, A_PINKEY, A_THEME, A_LOC, A_GEOFIND, A_WXCLEAR, A_AUTOBL, A_WZNEXT, A_WZDONE, A_TZREG, A_TZ,
 	A_AIR, A_SENS, A_SENSFULL, A_SSH, A_REACH, A_DACAT, A_DAPP, A_DND, A_NTCLEAR, A_STCLEAR, A_STYES, A_STNO, A_KBH, A_KBLAY, A_UPCHECK, A_UPAPPLY, A_UPYES, A_UPNO,
 	A_VERTAP, A_DEVOPTS, A_DEVMODE, A_DEVLOG, A_PININIT, A_SSHPW, A_SSHKEY, A_USBNET, A_FILESON, A_RECDONE, A_PINOK };
 typedef struct {
@@ -3167,7 +3192,13 @@ static void build_pin(void)
 	}
 	add_section("Screen lock");
 	add_info("Unlock with", pn.known == 1 ? et_label[pn.type] : "…");
-	add_toggle(A_LOCK, "Ask on wake", "When the screen was off for more than 30 s", pn.lock_on, job_running(T_LOCKSET));
+	add_toggle(A_LOCK, "Lock when the screen goes off", pn.lock_on ? (pn.grace <= 0 ? "Immediately" : pn.grace < 60 ? "After a few seconds" : "After a while") : "Off", pn.lock_on, job_running(T_LOCKSET));
+	if (pn.lock_on && !job_running(T_LOCKSET)) {
+		add_section("Lock after");
+		for (int i = 0; i < LA_N; i++) add_radio(A_LOCKAFTER, i, la_label[i], NULL, pn.grace == la_sec[i]);
+		add_note("How long the screen may be off before the lock comes up. Pressing the power button and waking the tablet "
+			"again within this time skips the lock.");
+	}
 	if (pn.encrypted && !pn.lock_on) add_note("Your files are encrypted, so the tablet always starts behind the lock screen.");
 	if (pn.known == 1) {
 		add_section("Change how you unlock");
@@ -5199,6 +5230,7 @@ static void activate(row *r, float lx, float ly)
 	case A_SSHKEY: sshkey_add(); break;
 	case A_USBNET: usbnet_set(!usbnet_on()); break;
 	case A_PINKEY: if (pressed_sub >= 0) pin_key(pressed_sub); break;
+	case A_LOCKAFTER: lock_after_set(r->arg); break;
 	case A_LOCK:
 		if (!pn.lock_on && pn.known == 1 && !pn.pinset) break;     /* no lock before the first PIN: nobody knows it */
 		if (pn.lock_on) run(lockset_done, T_LOCKSET, 0, J_ERR, "milux-lockctl", "disable", NULL);
