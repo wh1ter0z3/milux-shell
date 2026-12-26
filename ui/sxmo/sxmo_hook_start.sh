@@ -124,8 +124,10 @@ fi
 
 # MiLux: development mode keeps the tablet awake (milux-devmode)
 [ -e "$XDG_CONFIG_HOME/milux/devmode" ] && sxmo_wakelock.sh lock milux_devmode infinite
-# MiLux: Settings > Remote access > Stay reachable when the screen is off (no suspend, so Wi-Fi and SSH stay up)
-[ -e "$XDG_CONFIG_HOME/milux/reachable" ] && sxmo_wakelock.sh lock milux_reachable infinite
+# MiLux: Settings > Remote access > Stay reachable when the screen is off no longer keeps the tablet awake: it sleeps
+# (LP0) and Wi-Fi stays connected through WoWLAN (mocha-wowlan, armed by the device package), waking it for SSH and
+# notifications. Drop a wakelock left by an older version of this hook.
+sxmo_wakelock.sh unlock milux_reachable 2>/dev/null
 
 # To setup initial unlock state
 sxmo_state.sh set unlock
@@ -202,3 +204,7 @@ sxmo_migrate.sh state || sxmo_notify_user.sh --urgency=critical \
 
 # mocha: on-screen keyboard always running hidden; it shows itself on text fields (--auto)
 if [ -x "$HOME/.local/bin/milux-kbd" ]; then "$HOME/.local/bin/milux-kbd" start & else sxmo_keyboard.sh open & fi
+
+# MiLux: start locked. With a PIN set (milux-lock enabled: ~/.config/milux/lock.conf) the session comes up behind the
+# lock screen, so a restarted or stolen tablet never opens unlocked.
+[ -e "$XDG_CONFIG_HOME/milux/lock.conf" ] && command -v milux-lockctl >/dev/null && (sleep 2; milux-lockctl lock) &

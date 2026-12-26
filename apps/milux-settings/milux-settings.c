@@ -30,6 +30,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <glob.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -2250,13 +2251,28 @@ static void ra_cb(int tag, int arg, int status, char *out)
 	}
 }
 
+/* Stay reachable = WoWLAN while asleep (device package: mocha-wowlan, /etc/mocha/wowlan.conf + wowlan.conf.d/, last
+ * WOWLAN= wins). ra.lock: the mocha-wowlan tooling exists (else the switch is off and greyed out). */
 static void ra_read_reach(void)
 {
-	char p[PATH_MAX], wl[2048];
-	milux_cfg_path("reachable", p, sizeof p);
-	ra.reach = access(p, F_OK) == 0;
-	read_small("/sys/power/wake_lock", wl, sizeof wl);
-	ra.lock = strstr(wl, "milux_reachable") != NULL;
+	glob_t g;
+	char line[256];
+	int on = 0;
+	ra.lock = access("/usr/sbin/mocha-wowlan", X_OK) == 0;
+	const char *files[64];
+	int n = 0;
+	files[n++] = "/etc/mocha/wowlan.conf";
+	if (glob("/etc/mocha/wowlan.conf.d/*.conf", 0, NULL, &g) == 0)
+		for (size_t i = 0; i < g.gl_pathc && n < 64; i++) files[n++] = g.gl_pathv[i];
+	for (int i = 0; i < n; i++) {
+		FILE *f = fopen(files[i], "re");
+		if (!f) continue;
+		while (fgets(line, sizeof line, f))
+			if (!strncmp(line, "WOWLAN=", 7)) on = atoi(line + 7) == 1;
+		fclose(f);
+	}
+	if (n > 1) globfree(&g);
+	ra.reach = ra.lock && on;
 }
 
 /* keys that may log in: the lines of ~/.ssh/authorized_keys that look like a public key */
@@ -2308,16 +2324,12 @@ static void ssh_set(int on)
 
 static void reach_done(int tag, int arg, int status, char *out) { (void)tag; (void)arg; (void)status; (void)out; ra_read_reach(); dirty = 1; }
 
+/* milux-wowlan-on/-off (device package, polkit like the SSH units): WOWLAN=1/0 in wowlan.conf.d + arm/disarm now */
 static void reach_set(int on)
 {
-	char p[PATH_MAX], d[PATH_MAX];
-	milux_cfg_path("", d, sizeof d);
-	mkdirs(d);
-	milux_cfg_path("reachable", p, sizeof p);
-	if (on) { int fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0644); if (fd >= 0) close(fd); }
-	else unlink(p);
+	if (!ra.lock) return;
 	ra.reach = on;
-	run(reach_done, T_REACH, on, J_ERR, "sxmo_wakelock.sh", on ? "lock" : "unlock", "milux_reachable", on ? "infinite" : NULL, NULL);
+	run(reach_done, T_REACH, on, J_ERR, "systemctl", "start", on ? "milux-wowlan-on.service" : "milux-wowlan-off.service", NULL);
 }
 
 /* SSH password logins for 10 minutes (milux-ssh-password.service, polkit: start/stop): long enough for ssh-copy-id;
@@ -3454,8 +3466,10 @@ static void build_remote(void)
 	else if (nopin && !ra.active) snprintf(s, sizeof s, "Choose your PIN first (Security & lock screen)");
 	else snprintf(s, sizeof s, "%s", ra.active ? (ra.enabled > 0 ? "Running · starts with the tablet" : "Running") : "Off");
 	add_toggle(A_SSH, "SSH server", s, ra.active > 0, ra.active < 0 || ra.busy || (nopin && !ra.active));
-	add_toggle(A_REACH, "Stay reachable when the screen is off", ra.reach ? (ra.lock ? "The tablet does not sleep; Wi‑Fi stays connected" : "On · waiting for the wakelock") : "Off · the tablet may sleep with the screen off", ra.reach, job_running(T_REACH));
-	if (ra.reach) add_note("The tablet stays awake with the screen off, which uses more battery.");
+	add_toggle(A_REACH, "Stay reachable when the screen is off", !ra.lock ? "Not available on this device" : ra.reach ? "The tablet sleeps; Wi‑Fi stays connected and wakes it" : "Off · Wi‑Fi turns off while the tablet sleeps", ra.reach, !ra.lock || job_running(T_REACH));
+	add_note(ra.reach ? "Asleep, the tablet keeps its Wi‑Fi connection and wakes up by itself when something arrives for it "
+		"(SSH, notifications). This uses a little more battery than letting Wi‑Fi turn off." :
+		"Asleep, Wi‑Fi is off: the longest battery life, but nothing can reach the tablet until you wake it.");
 	add_note(ra.status);
 	add_section("Connect");
 	add_info("Wi‑Fi address", ra.v4[0] ? ra.v4 : "Not connected");
@@ -5534,7 +5548,7 @@ int main(int argc, char **argv)
 		if (buf && !dirty && !down && !fling) DL(last_draw + (busy ? 4000 : 2000));
 		if (activated && (PAGE == PG_POWER || PAGE == PG_MAIN)) DL(bat_tick);
 		if (bt.scanning && PAGE == PG_BT) DL(t + 1000);
-		if ((PAGE == PG_UPDATE && up_running()) || (PAGE == PG_REMOTE && (ra.reach && !ra.lock))) DL(t + 1000);
+		if ((PAGE == PG_UPDATE && up_running()) || (0)) DL(t + 1000);
 		if (rot_recheck) DL(rot_recheck);
 		int timeout = dl < 0 ? -1 : dl > t ? (int)(dl - t) : 0;
 
@@ -5577,7 +5591,6 @@ int main(int argc, char **argv)
 		if (t >= bat_tick) { bat_tick = t + 2000; if (activated && (PAGE == PG_POWER || PAGE == PG_MAIN)) { if (PAGE == PG_POWER) read_profile(); dirty = 1; } }
 		if (bt.scanning && PAGE == PG_BT) dirty = 1;
 		if (PAGE == PG_UPDATE && up_running()) { static long long ut; if (t - ut >= 900) { ut = t; up_read(); dirty = 1; } }
-		if (PAGE == PG_REMOTE && ra.reach && !ra.lock) { static long long rt; if (t - rt >= 900) { rt = t; ra_read_reach(); dirty = 1; } }
 		/* idle: give the buffer back (sway keeps its texture) */
 		if (buf && !busy && !dirty && !down && !fling && t - last_draw >= 2000) drop_buffer();
 		if (buf && busy && !dirty && !down && !fling && t - last_draw >= 4000) drop_buffer();
