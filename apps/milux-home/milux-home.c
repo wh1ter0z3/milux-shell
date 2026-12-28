@@ -1704,8 +1704,10 @@ static void preload_apps(void)
 
 /* launch boost (MILUX_BOOST_FIFO in device.conf, e.g. mocha-powercap's): "boost" before an app starts, so the CPU
  * runs at the top of its power budget for the few seconds an app needs to start (Android's launch boost).
- * Non-blocking: nothing happens when no one listens. */
-static void launch_boost(void)
+ * ui_boost(): "ui" when the quick panel or Recents opens: the budget goes to the GPU (sway composites the slide) and
+ * the clocks are pinned for a few seconds; a CPU boost there left the GPU at its idle ceiling (252 MHz on battery).
+ * A listener that does not know "ui" takes it for a wake-up. Non-blocking: nothing happens when no one listens. */
+static void boost_send(const char *what, int n)
 {
 	static char fifo[PATH_MAX];
 	static int looked;
@@ -1713,9 +1715,11 @@ static void launch_boost(void)
 	if (!fifo[0]) return;
 	int fd = open(fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0) return;
-	if (write(fd, "boost\n", 6) != 6) { /* a full or gone FIFO: no boost this time */ }
+	if (write(fd, what, n) != n) { /* a full or gone FIFO: no boost this time */ }
 	close(fd);
 }
+static void launch_boost(void) { boost_send("boost\n", 6); }
+static void ui_boost(void) { boost_send("ui\n", 3); }
 
 static void launch_app(const app *a)
 {

@@ -172,6 +172,9 @@ static void bc_configure(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t ser
 {
 	(void)d; (void)w; (void)h;
 	zwlr_layer_surface_v1_ack_configure(ls, serial);
+	/* sway sends every layer surface the same configure again whenever any of them commits layer state, i.e. on
+	 * every frame of the quick panel's slide (its margin): a redraw + commit here each time cost every frame */
+	if (BC.configured && !BC.waiting) return;
 	BC.configured = 1; BC.waiting = 0;
 	BC.dirty = 1;
 }

@@ -88,6 +88,37 @@ static struct {
 static rect q_r[QE_ALL];                 /* element rects, logical card coordinates */
 static int q_dryrun;
 
+/* frame log: while $XDG_RUNTIME_DIR/milux-home-debug exists, every open of the panel appends its timings (ms since
+ * the touch-down / signal: set-up, configure, draws, commits, frame callbacks, the end of the slide) to
+ * $XDG_RUNTIME_DIR/milux-home-frames.log. Buffered: written when the panel closes, nothing per frame. */
+static FILE *q_log;
+static long long q_log_t0;               /* us */
+static long long now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+}
+#define QLOG(...) do { if (q_log) { fprintf(q_log, "%8.1f ", (now_us() - q_log_t0) / 1000.0); fprintf(q_log, __VA_ARGS__); fputc('\n', q_log); } } while (0)
+static void q_log_open(int pull)
+{
+	char p[PATH_MAX], ts[16];
+	const char *rd = getenv("XDG_RUNTIME_DIR");
+	if (q_log) { fclose(q_log); q_log = NULL; }
+	if (!rd || !*rd) return;
+	snprintf(p, sizeof p, "%s/milux-home-debug", rd);
+	if (access(p, F_OK)) return;
+	snprintf(p, sizeof p, "%s/milux-home-frames.log", rd);
+	if (!(q_log = fopen(p, "ae"))) return;
+	q_log_t0 = now_us();
+	time_t t = time(NULL);
+	struct tm tm;
+	localtime_r(&t, &tm);
+	strftime(ts, sizeof ts, "%H:%M:%S", &tm);
+	fprintf(q_log, "--- %s open by %s\n", ts, pull ? "touch-down on the bar" : "signal");
+}
+static void q_log_close(void) { if (q_log) { QLOG("closed"); fclose(q_log); q_log = NULL; } }
+
 static void q_close(void);
 static void pidfile_path(char *p, size_t n);
 
@@ -643,9 +674,9 @@ static void q_draw_card(void)
 }
 
 /* ---------- surfaces ---------- */
-static void q_buf_release(void *d, struct wl_buffer *b) { (void)d; if (b == Q.buf) Q.busy = 0; }
+static void q_buf_release(void *d, struct wl_buffer *b) { (void)d; if (b == Q.buf) { Q.busy = 0; QLOG("buffer released"); } }
 static const struct wl_buffer_listener q_buf_l = { q_buf_release };
-static void q_frame_done(void *d, struct wl_callback *cb, uint32_t t) { (void)d; (void)t; wl_callback_destroy(cb); Q.frame_pending = 0; }
+static void q_frame_done(void *d, struct wl_callback *cb, uint32_t t) { (void)d; (void)t; wl_callback_destroy(cb); Q.frame_pending = 0; QLOG("frame done"); }
 static const struct wl_callback_listener q_frame_l = { q_frame_done };
 
 static void q_flag(int on)
@@ -674,6 +705,7 @@ static void q_destroy(void)
 	q_flag(0);
 	fonts_drop();
 	wl_display_flush(dpy);
+	q_log_close();
 }
 
 /* The backdrop is attached once per open (and on rotation), at full strength: changing it every frame to fade
@@ -686,7 +718,10 @@ static void q_scrim_attach(void)
 	int w = blur ? wsm_w : vporter ? 1 : Q.scrim_w, h = blur ? wsm_h : vporter ? 1 : Q.scrim_h;
 	uint32_t *px;
 	struct wl_buffer *old = Q.scrim_buf;
-	if (memfd_buffer("milux-quick-scrim", w, h, WL_SHM_FORMAT_ARGB8888, &px, &Q.scrim_buf) < 0) { Q.scrim_buf = old; return; }
+	/* the blurred wallpaper at full strength is opaque: as XRGB sway knows it, and skips everything under it (wallpaper,
+	 * home, bar, bar clock) when it composites a frame of the slide; only the backdrop and the card are drawn */
+	uint32_t fmt = blur && a == 255 ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888;
+	if (memfd_buffer("milux-quick-scrim", w, h, fmt, &px, &Q.scrim_buf) < 0) { Q.scrim_buf = old; return; }
 	if (blur) {
 		int m = mul8(D_BLUR, a);
 		for (size_t i = 0; i < (size_t)w * h; i++) {
@@ -774,15 +809,18 @@ static void q_ls_configure(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t s
 	(void)d;
 	zwlr_layer_surface_v1_ack_configure(ls, serial);
 	if (ls == Q.scrim_ls) {
-		if ((int)w == Q.scrim_w && (int)h == Q.scrim_h && Q.scrim_buf) { wl_surface_commit(Q.scrim); return; }
+		/* sway repeats the configure for every layer commit (each frame of the slide): nothing to do then */
+		if ((int)w == Q.scrim_w && (int)h == Q.scrim_h && Q.scrim_buf) return;
 		Q.scrim_w = w; Q.scrim_h = h;
 		if (Q.scrim_buf) { wl_buffer_destroy(Q.scrim_buf); Q.scrim_buf = NULL; }   /* rotated: rebuild */
 		q_scrim_attach();
 		return;
 	}
 	if (ls != Q.card_ls) return;
-	if ((int)w != Q.cw && w > 0) { Q.cw = w; q_layout(); }    /* full width: follows rotation */
 	int bw = (int)w * Q.S, bh = (int)h * Q.S;
+	if (Q.configured && (int)w == Q.cw && Q.buf && bw == Q.bw && bh == Q.bh) return;   /* repeated (every frame) */
+	QLOG("configure card %ux%u", w, h);
+	if ((int)w != Q.cw && w > 0) { Q.cw = w; q_layout(); }    /* full width: follows rotation */
 	if (!Q.buf || bw != Q.bw || bh != Q.bh) {
 		if (Q.buf) { wl_buffer_destroy(Q.buf); munmap(Q.pix, Q.size); Q.buf = NULL; }
 		Q.bw = bw; Q.bh = bh; Q.size = (size_t)bw * bh * 4;
@@ -830,13 +868,14 @@ static void q_scrim_create(void)
 
 static void q_open_at(int pull)
 {
-	launch_boost();   /* CPU and memory clocks up before the first frame: at the idle clock a finger pull ran at ~30 fps */
+	ui_boost();       /* GPU, CPU and memory clocks up before the first frame: at the idle clock a finger pull ran at ~30 fps */
 	if (Q.open) {
 		if (pull) { Q.closing = 0; Q.anim = 0; Q.pulling = 1; }
 		else if (Q.closing) { Q.closing = 0; q_animate(0, 280, QZ_DECEL); }
 		return;
 	}
 	if (!lshell || !comp || !shm) return;
+	q_log_open(pull);
 	if (down) cancel();                                  /* a finger on the grid when the panel comes: not a tap */
 	Q.S = cfg.quick_scale ? cfg.quick_scale : out_scale;
 	Q.icon_px = 24 * Q.S;
@@ -868,6 +907,7 @@ static void q_open_at(int pull)
 	if (pull) { Q.pulling = 1; Q.anim = 0; }
 	else q_animate(0, 320, QZ_DECEL);
 	q_flag(1);
+	QLOG("set up (blurred backdrop %d, card %d px high)", Q.blur, Q.ch);
 }
 
 static void q_open(void) { q_open_at(0); }
@@ -891,9 +931,10 @@ static void q_flush(void)
 {
 	if (!Q.open || !Q.card || !Q.configured) return;
 	if (Q.frame_pending && now_ms() - Q.frame_at > 40) Q.frame_pending = 0;   /* off screen: no callbacks */
-	int any = 0, commit = 0, full = 0;
+	int any = 0, commit = 0, full = 0, drew = 0;
 	for (int e = 0; e <= QE_ALL; e++) any |= Q.dirty[e];
 	if (any && !Q.busy && Q.buf && (!Q.frame_pending || !Q.down)) {
+		long long d0 = q_log ? now_us() : 0;
 		target(Q.pix, Q.bw, Q.bh);
 		if (Q.dirty[QE_ALL]) {
 			full = 1;
@@ -902,6 +943,8 @@ static void q_flush(void)
 		} else
 			for (int e = 0; e < QE_ALL; e++)
 				if (Q.dirty[e]) { q_draw_elem(e); rect r = q_px(q_r[e]); wl_surface_damage_buffer(Q.card, r.x, r.y, r.w, r.h); }
+		QLOG("drew %s in %.1f ms", full ? "the card" : "elements", (now_us() - d0) / 1000.0);
+		drew = 1;
 		memset(Q.dirty, 0, sizeof Q.dirty);
 		wl_surface_set_buffer_scale(Q.card, Q.S);
 		wl_surface_attach(Q.card, Q.buf, 0, 0);
@@ -926,6 +969,7 @@ static void q_flush(void)
 		if (t >= 1) {
 			Q.anim = 0;
 			if (debug) fprintf(stderr, "milux-home: quick slide %s: %d frames in %lld ms\n", Q.closing ? "out" : "in", Q.frames, now - Q.a_t0);
+			QLOG("slide %s done: %d frames in %lld ms", Q.closing ? "out" : "in", Q.frames, now - Q.a_t0);
 			if (Q.closing) { q_destroy(); return; }
 		}
 		zwlr_layer_surface_v1_set_margin(Q.card_ls, -(int)(Q.off + 0.5f), 0, 0, 0);
@@ -940,6 +984,7 @@ static void q_flush(void)
 		}
 	}
 	if (!commit) return;
+	QLOG("commit: margin %d%s", Q.margin, drew ? ", new pixels" : "");
 	if (Q.anim || Q.down || Q.pulling) {
 		struct wl_callback *cb = wl_surface_frame(Q.card);
 		wl_callback_add_listener(cb, &q_frame_l, NULL);
@@ -1303,6 +1348,7 @@ static void pull_motion(float y)
 		}
 		P.active = 1;
 		P.y0 = y - (Q.ch - Q.off);              /* a closing panel is caught where it is */
+		QLOG("finger moved: the pull starts");
 	}
 	float off = Q.ch - (y - P.y0);
 	Q.off = off < 0 ? 0 : off > Q.ch ? Q.ch : off;
@@ -1314,6 +1360,7 @@ static void pull_release(void)
 	P.down = 0;
 	if (!P.active) { if (Q.open && Q.pulling) q_destroy(); return; }   /* only prepared: a tap */
 	if (debug) fprintf(stderr, "milux-home: pull: %d frames, longest gap %lld ms, released at %.0f/%d px, %.2f px/ms\n", Q.pf_n, Q.pf_max, Q.ch - Q.off, Q.ch, P.vel);
+	QLOG("finger up at %.0f/%d px, %.2f px/ms", Q.ch - Q.off, Q.ch, P.vel);
 	Q.pf_n = 0; Q.pf_max = Q.pf_last = 0;
 	if (!Q.open) return;
 	P.active = 0;
