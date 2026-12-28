@@ -17,8 +17,6 @@
 
 # This hook is called when the system reaches a off state (screen off)
 
-sxmo_led.sh blink red blue &
-
 case "$SXMO_WM" in
 	sway)
 		swaymsg mode default -q
@@ -36,10 +34,8 @@ esac
 ~/.local/bin/milux-display off || sxmo_wm.sh display off
 ~/.local/bin/milux-backlight off # MiLux: a panel that doesn't power off is at least dark
 sxmo_wm.sh inputevent touchscreen off
-if [ ! -e "$XDG_CACHE_HOME"/sxmo/sxmo.nosuspend ]; then
-	sxmo_jobs.sh start periodic_blink \
-		sxmo_run_periodically.sh -w 2 -- sxmo_led.sh blink red blue
-fi
+# MiLux: no LED blinking while the screen is off (Sxmo's purple blink every 2 s); the LED shows charging, low
+# battery and unread notifications instead (milux-led, patterns run by the LED chip itself)
 
 
 case "$SXMO_WM" in

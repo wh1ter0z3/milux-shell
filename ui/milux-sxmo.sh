@@ -18,4 +18,6 @@ if [ -r "$_mc/keyboard.args" ]; then
 elif [ -z "${SXMO_KEYBOARD_ARGS:-}" ] && [ -r /usr/share/milux-shell/sxmo/keyboard.args ]; then
 	SXMO_KEYBOARD_ARGS="--hidden --auto $(cat /usr/share/milux-shell/sxmo/keyboard.args)"; export SXMO_KEYBOARD_ARGS
 fi
+# the status LED is MiLux's (milux-led: charging, low battery, notifications), not Sxmo's blinks
+export SXMO_DISABLE_LEDS=1
 unset _mc _s

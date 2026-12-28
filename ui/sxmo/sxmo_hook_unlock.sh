@@ -12,7 +12,7 @@ milux-lockctl wake
 
 # This hook is called when the system becomes unlocked again
 
-sxmo_led.sh blink red green &
+command -v milux-led >/dev/null && milux-led notify off &  # MiLux: seen now
 
 # MiLux: power the panel through sway (milux-display); Sxmo's own way only as a fallback. Panel first, then the
 # backlight: the panel's power-up takes ~0.3 s (datasheet sequence), so lighting it first shows a black screen

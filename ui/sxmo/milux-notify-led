@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# MiLux: dunst runs this for each notification; with the screen off the status LED breathes blue until unlock
+case "$(cat "${SXMO_STATE:-$XDG_RUNTIME_DIR/sxmo.state}" 2>/dev/null)" in
+	screenoff|lock) command -v milux-led >/dev/null && exec milux-led notify on ;;
+esac
+exit 0

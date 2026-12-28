@@ -29,6 +29,9 @@ set_time() {
 }
 
 set_state() {
+	# MiLux: no lock-state circle next to the clock; the MiLux lock screen shows the state itself
+	sxmobar -d state
+	return
 	if [ ! -f "$SXMO_STATE" ]; then
 		return
 	fi
@@ -283,6 +286,11 @@ set_wifi() {
 # $1 = type (wifi, tun)
 # $2 = interface name (wlan0, tun0)
 set_ethernet() {
+	# MiLux: no cable partner, no icon (the USB network's shared profile stays up while only charging)
+	if [ "$(cat /sys/class/net/"$2"/carrier 2>/dev/null)" != 1 ]; then
+		sxmobar -d network-status-"$2" 30
+		return
+	fi
 	conname="$(nmcli -t device show "$2" | grep ^GENERAL.CONNECTION | cut -d: -f2-)"
 	if [ "$conname" = "--" ]; then
 		# not used device
@@ -324,6 +332,21 @@ set_battery() {
 	bgcolor=default
 	style=normal
 	BATCMP=
+
+	# MiLux: plugged in shows the charging icon, steadily. UPower's state flips between charging and discharging when
+	# the tablet uses more than the source gives (gaming on a computer's USB port); then the icon turns orange.
+	plugged=0; draw=0
+	for ps in /sys/class/power_supply/*; do
+		case "$(cat "$ps/type" 2>/dev/null)" in
+			Mains|USB) [ "$(cat "$ps/online" 2>/dev/null)" = 1 ] && plugged=1 ;;
+			Battery) draw=$(cat "$ps/current_now" 2>/dev/null || echo 0) ;;
+		esac
+	done
+	if [ "$plugged" = 1 ] && [ "$state" != fully-charged ]; then
+		state=charging
+	elif [ "$plugged" = 0 ] && [ "$state" = charging ]; then
+		state=discharging
+	fi
 
 	case "$state" in
 		fully-charged)
@@ -388,6 +411,7 @@ set_battery() {
 			fi
 			;;
 	esac
+	[ "$state" = charging ] && [ "${draw:-0}" -lt -50000 ] 2>/dev/null && fgcolor=orange  # plugged, still draining
 
 	sxmobar -a -t "$style" -b "$bgcolor" -f "$fgcolor" \
 		"battery-icon-$name" 40 "$BATCMP"
