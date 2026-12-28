@@ -3553,18 +3553,17 @@ static void build_bt(void)
 		snprintf(s, sizeof s, "Scanning… %ld s", left < 0 ? 0 : left);
 		add_button(A_BTSCAN, 0, s, 0, 1);
 	} else add_button(A_BTSCAN, 0, "Scan for devices", 0, bt.busy);
-	int no = 0, unnamed = 0;
-	for (int i = 0; i < bt.ndev; i++) {
-		if (bt.dev[i].paired > 0) continue;
-		if (!bt.dev[i].named) { unnamed++; continue; }  /* like Android: nameless ones aren't listed */
-		add_nav(A_BTPAIR, i, IC_NONE, bt.dev[i].name, "Tap to pair", NULL);
-		no++;
-	}
+	int no = 0;
+	for (int pass = 0; pass < 2; pass++)            /* named devices first, then the ones without a name */
+		for (int i = 0; i < bt.ndev; i++) {
+			if (bt.dev[i].paired > 0 || bt.dev[i].named != !pass) continue;
+			if (pass) {
+				snprintf(s, sizeof s, "%s · tap to pair", bt.dev[i].mac);
+				add_nav(A_BTPAIR, i, IC_NONE, "Unnamed device", s, NULL);
+			} else add_nav(A_BTPAIR, i, IC_NONE, bt.dev[i].name, "Tap to pair", NULL);
+			no++;
+		}
 	if (!no && !bt.scanning) add_note("Make the other device visible, then scan.");
-	if (unnamed) {
-		snprintf(s, sizeof s, "%d more nearby without a name (hidden)", unnamed);
-		add_note(s);
-	}
 	add_note(bt.status);
 }
 
