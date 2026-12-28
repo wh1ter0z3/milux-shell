@@ -77,7 +77,7 @@ python3 "$S/appshook.py" "$D/default_hooks/sxmo_hook_apps.sh" "$H/.config/sxmo/h
 # links (absolute system paths, also right inside an image built with --rootfs), so package upgrades reach them;
 # screen off and unlock stay copies: milux-lockctl install-hooks rewrites those (through a temp file + mv)
 for f in sxmo_hook_start.sh sxmo_hook_rotate.sh sxmo_hook_inputhandler.sh sxmo_hook_statusbar.sh sxmo_hook_notifications.sh \
-	sxmo_wm.sh; do
+	sxmo_rotate.sh sxmo_wm.sh; do
 	rm -f "$H/.config/sxmo/hooks/$f"
 	ln -s "/usr/share/milux-shell/sxmo/$f" "$H/.config/sxmo/hooks/$f"
 done

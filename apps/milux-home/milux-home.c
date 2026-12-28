@@ -2776,30 +2776,68 @@ static void la_tick(void)
 
 /* ================= rotation cover ================= */
 /* sxmo_autorotate.sh runs sxmo_rotate.sh through PATH, where our wrapper (ui/sxmo) comes first: it asks for this
- * cover (`milux-home --rotate-cover rotleft`) and turns the output 130 ms later. A full-screen overlay (a 1x1 buffer
- * stretched by wp_viewporter, input passes through) fades in to the surface colour (120 ms, M3 standard easing),
- * stays while the output turns and everything re-lays out (our wallpaper and home redraw included; at most
- * RC_MAX ms in all), fades out (240 ms, emphasized decelerate) and is destroyed. Nothing while the screen is off. */
+ * cover (`milux-home --rotate-cover rotleft`), waits for $XDG_RUNTIME_DIR/milux-rotate-ready (at most 250 ms) and
+ * turns the output. The cover is a full-screen overlay (input passes through) showing one capture of the screen,
+ * taken before the turn and kept at a quarter of the panel's resolution (~0.8 MB; the full capture is freed at
+ * once). When the output has turned, the picture turns with it, from where it physically was to upright, shrinking
+ * to fit the new shape (RC_TURN ms, M3 emphasized decelerate), drawn on the CPU at that size and scaled up by the
+ * compositor (~1 ms a frame). It stays while the apps re-lay out (at most RC_MAX ms in all) and fades out through
+ * the alpha modifier (RC_OUT ms); then everything is freed. Pictures are in panel coordinates: wl_surface's buffer
+ * transform follows the output's. Without a capture (no screencopy, or it fails or is late): the earlier cover, a
+ * fade to the surface colour. Nothing while the screen is off. */
 #define RC_IN 120
-#define RC_OUT 240
+#define RC_TURN 380
+#define RC_OUT 220
 #define RC_MAX 1600
+#define RC_DIV 4
 static int out_transform;
+static struct zwlr_screencopy_manager_v1 *scm;   /* bound in registry_global; also used by recents.c */
+static struct wp_alpha_modifier_v1 *amod;
 static struct {
 	struct wl_surface *s;
 	struct zwlr_layer_surface_v1 *ls;
 	struct wp_viewport *vp;
+	struct wp_alpha_modifier_surface_v1 *am;
 	struct wl_buffer *b;
-	int on, phase, w, h, frame_pending, from, frames;
-	long long t0, pt0, frame_at, turned_at;
+	struct zwlr_screencopy_frame_v1 *cf;     /* the capture */
+	struct wl_buffer *cb;
+	uint32_t *cpix, *snap;                   /* full capture (briefly), the quarter-size picture */
+	size_t csize;
+	int cw, ch, cstride, cfmt, chave, cyinv, sw, sh;
+	int on, phase, w, h, w0, h0, frame_pending, from, to, frames, flat, ready;
+	long long t0, pt0, frame_at, turned_at, anim0;
 } RC;
+
+static void rc_ready_flag(void)
+{
+	char p[PATH_MAX];
+	const char *rd = getenv("XDG_RUNTIME_DIR");
+	snprintf(p, sizeof p, "%s/milux-rotate-ready", rd ? rd : "/tmp");
+	int fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+	if (fd >= 0) close(fd);
+	RC.ready = 1;
+}
+
+static void rc_cap_free(void)
+{
+	if (RC.cf) zwlr_screencopy_frame_v1_destroy(RC.cf);
+	if (RC.cb) wl_buffer_destroy(RC.cb);
+	if (RC.cpix) munmap(RC.cpix, RC.csize);
+	RC.cf = NULL; RC.cb = NULL; RC.cpix = NULL;
+}
 
 static void rc_stop(void)
 {
+	rc_cap_free();
+	if (RC.am) wp_alpha_modifier_surface_v1_destroy(RC.am);
 	if (RC.vp) wp_viewport_destroy(RC.vp);
 	if (RC.ls) zwlr_layer_surface_v1_destroy(RC.ls);
 	if (RC.s) wl_surface_destroy(RC.s);
 	if (RC.b) wl_buffer_destroy(RC.b);
-	if (debug && RC.on) fprintf(stderr, "milux-home: rotation cover: %d frames, %lld ms, turned after %lld ms\n", RC.frames, now_ms() - RC.t0, RC.turned_at ? RC.turned_at - RC.t0 : -1);
+	free(RC.snap);
+	if (debug && RC.on) fprintf(stderr, "milux-home: rotation cover (%s): %d frames, %lld ms, turned after %lld ms\n",
+		RC.flat ? "flat" : "turning", RC.frames, now_ms() - RC.t0, RC.turned_at ? RC.turned_at - RC.t0 : -1);
+	if (!RC.ready && RC.on) rc_ready_flag();
 	memset(&RC, 0, sizeof RC);
 }
 static void rc_configure(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t serial, uint32_t w, uint32_t h)
@@ -2807,6 +2845,7 @@ static void rc_configure(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t ser
 	(void)d;
 	zwlr_layer_surface_v1_ack_configure(ls, serial);
 	RC.w = w; RC.h = h;
+	if (!RC.w0) { RC.w0 = w; RC.h0 = h; }
 	if (RC.vp) wp_viewport_set_destination(RC.vp, w, h);
 	wl_surface_commit(RC.s);
 }
@@ -2815,6 +2854,73 @@ static const struct zwlr_layer_surface_v1_listener rc_ls_l = { rc_configure, rc_
 static void rc_frame_done(void *d, struct wl_callback *cb, uint32_t t) { (void)d; (void)t; wl_callback_destroy(cb); RC.frame_pending = 0; }
 static const struct wl_callback_listener rc_frame_l = { rc_frame_done };
 
+/* ---- the capture: full panel resolution in, a quarter-size picture out ---- */
+static void rc_go_flat(void)
+{
+	if (debug) fprintf(stderr, "milux-home: rotation cover: flat (scm %d, have %d, buffer %d, %lld ms)\n", !!scm, RC.chave, !!RC.cb, now_ms() - RC.t0);
+	rc_cap_free();
+	free(RC.snap); RC.snap = NULL;
+	RC.flat = 1; RC.phase = 1; RC.pt0 = 0;
+	rc_ready_flag();                                     /* the flat cover fades in while the output turns */
+}
+static void rc_cap_copy(void)
+{
+	RC.csize = (size_t)RC.cstride * RC.ch;
+	int fd = memfd_create("milux-rotate-capture", MFD_CLOEXEC);
+	if (fd < 0 || ftruncate(fd, RC.csize) < 0) { if (fd >= 0) close(fd); rc_go_flat(); return; }
+	RC.cpix = mmap(NULL, RC.csize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (RC.cpix == MAP_FAILED) { RC.cpix = NULL; close(fd); rc_go_flat(); return; }
+	struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, RC.csize);
+	RC.cb = wl_shm_pool_create_buffer(pool, 0, RC.cw, RC.ch, RC.cstride, RC.cfmt);
+	wl_shm_pool_destroy(pool);
+	close(fd);
+	zwlr_screencopy_frame_v1_copy(RC.cf, RC.cb);
+}
+static void rc_c_buffer(void *d, struct zwlr_screencopy_frame_v1 *f, uint32_t fmt, uint32_t w, uint32_t h, uint32_t stride)
+{
+	(void)d; (void)f;
+	if (debug) fprintf(stderr, "milux-home: rotation cover: capture offers %.4s %ux%u\n", (char *)&fmt, w, h);
+	if (RC.chave || (fmt != WL_SHM_FORMAT_XRGB8888 && fmt != WL_SHM_FORMAT_ARGB8888 &&
+		fmt != WL_SHM_FORMAT_XBGR8888 && fmt != WL_SHM_FORMAT_ABGR8888)) return;
+	RC.cfmt = fmt; RC.cw = w; RC.ch = h; RC.cstride = stride; RC.chave = 1;
+	if (zwlr_screencopy_manager_v1_get_version(scm) < 3) rc_cap_copy();
+}
+static void rc_c_flags(void *d, struct zwlr_screencopy_frame_v1 *f, uint32_t fl) { (void)d; (void)f; RC.cyinv = fl & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT; }
+static void rc_c_failed(void *d, struct zwlr_screencopy_frame_v1 *f) { (void)d; (void)f; if (debug) fprintf(stderr, "milux-home: rotation cover: capture failed\n"); if (RC.on) rc_go_flat(); }
+static void rc_c_damage(void *d, struct zwlr_screencopy_frame_v1 *f, uint32_t x, uint32_t y, uint32_t w, uint32_t h) { (void)d; (void)f; (void)x; (void)y; (void)w; (void)h; }
+static void rc_c_dmabuf(void *d, struct zwlr_screencopy_frame_v1 *f, uint32_t fmt, uint32_t w, uint32_t h) { (void)d; (void)f; (void)fmt; (void)w; (void)h; }
+static void rc_c_bdone(void *d, struct zwlr_screencopy_frame_v1 *f) { (void)d; (void)f; if (!RC.chave) rc_go_flat(); else if (!RC.cb) rc_cap_copy(); }
+static void rc_frame(void);
+static void rc_c_ready(void *d, struct zwlr_screencopy_frame_v1 *f, uint32_t a, uint32_t b, uint32_t c)
+{
+	(void)d; (void)f; (void)a; (void)b; (void)c;
+	if (!RC.on || RC.flat) return;
+	int sw = RC.cw / RC_DIV, sh = RC.ch / RC_DIV, st = RC.cstride / 4;
+	RC.snap = malloc((size_t)sw * sh * 4);
+	if (!RC.snap) { rc_go_flat(); return; }
+	for (int y = 0; y < sh; y++) {                       /* 2x2 of each 4x4 block: cheap and smooth enough */
+		int sy = y * RC_DIV + 1, sy0 = RC.cyinv ? RC.ch - 1 - sy : sy, sy1 = RC.cyinv ? sy0 - 1 : sy0 + 1;
+		const uint32_t *r0 = RC.cpix + (size_t)sy0 * st, *r1 = RC.cpix + (size_t)sy1 * st;
+		uint32_t *o = RC.snap + (size_t)y * sw;
+		for (int x = 0; x < sw; x++) {
+			int sx = x * RC_DIV + 1;
+			uint32_t p0 = r0[sx], p1 = r0[sx + 1], p2 = r1[sx], p3 = r1[sx + 1];
+			uint32_t rb = ((p0 & 0xff00ff) + (p1 & 0xff00ff) + (p2 & 0xff00ff) + (p3 & 0xff00ff)) >> 2 & 0xff00ff;
+			uint32_t g = ((p0 & 0xff00) + (p1 & 0xff00) + (p2 & 0xff00) + (p3 & 0xff00)) >> 2 & 0xff00;
+			o[x] = 0xff000000u | rb | g;
+		}
+		if (RC.cfmt == WL_SHM_FORMAT_XBGR8888 || RC.cfmt == WL_SHM_FORMAT_ABGR8888)   /* R and B swapped */
+			for (int x = 0; x < sw; x++) { uint32_t q = o[x]; o[x] = (q & 0xff00ff00u) | (q >> 16 & 0xff) | (q & 0xff) << 16; }
+	}
+	RC.sw = sw; RC.sh = sh;
+	rc_cap_free();                                       /* the 12 MB capture goes right away */
+	if (debug) fprintf(stderr, "milux-home: rotation cover: capture %dx%d in %lld ms\n", RC.cw, RC.ch, now_ms() - RC.t0);
+	RC.phase = 1;
+	rc_frame();                                          /* the picture, exactly as on screen */
+	rc_ready_flag();
+}
+static const struct zwlr_screencopy_frame_v1_listener rc_c_l = { rc_c_buffer, rc_c_flags, rc_c_ready, rc_c_failed, rc_c_damage, rc_c_dmabuf, rc_c_bdone };
+
 static void rc_start(int tr)
 {
 	char st[32] = "", p[PATH_MAX];
@@ -2822,25 +2928,110 @@ static void rc_start(int tr)
 	snprintf(p, sizeof p, "%s/sxmo.state", rd ? rd : "/tmp");
 	read_small(p, st, sizeof st);
 	if (debug && getenv("MILUX_RC_FORCE")) st[0] = 0;       /* testing with the screen off */
-	if (RC.on || tr == out_transform || !strncmp(st, "screenoff", 9) || !lshell || !vporter) return;
+	if (RC.on || tr == out_transform || !strncmp(st, "screenoff", 9) || !lshell || !vporter) { rc_ready_flag(); return; }
 	RC.s = wl_compositor_create_surface(comp);
 	struct wl_region *empty = wl_compositor_create_region(comp);
 	wl_surface_set_input_region(RC.s, empty);
 	wl_region_destroy(empty);
 	RC.vp = wp_viewporter_get_viewport(vporter, RC.s);
+	RC.am = amod ? wp_alpha_modifier_v1_get_surface(amod, RC.s) : NULL;
 	RC.ls = zwlr_layer_shell_v1_get_layer_surface(lshell, RC.s, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "milux-rotate");
 	zwlr_layer_surface_v1_set_anchor(RC.ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
 		ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
 	zwlr_layer_surface_v1_set_exclusive_zone(RC.ls, -1);
 	zwlr_layer_surface_v1_add_listener(RC.ls, &rc_ls_l, NULL);
 	wl_surface_commit(RC.s);
-	RC.on = 1; RC.phase = 1; RC.from = out_transform; RC.t0 = now_ms(); RC.pt0 = 0;
+	RC.on = 1; RC.from = out_transform; RC.to = tr; RC.t0 = now_ms(); RC.pt0 = 0;
+	snprintf(p, sizeof p, "%s/milux-rotate-ready", rd ? rd : "/tmp");
+	unlink(p);                                           /* the wrapper waits for it */
+	if (scm && output && shm && wl_proxy_get_version((struct wl_proxy *)comp) >= 2 && (RC.cf = zwlr_screencopy_manager_v1_capture_output(scm, 0, output))) {
+		zwlr_screencopy_frame_v1_add_listener(RC.cf, &rc_c_l, NULL);
+		RC.phase = 0;                                    /* capturing: nothing shown yet */
+	} else rc_go_flat();
+}
+
+/* wl_output transform -> how far (degrees, clockwise on the panel) upright content is turned */
+static int rc_deg(int tr) { return (tr & 3) * 90; }
+
+static struct wl_buffer *rc_draw_turned(float ang, float sc, float alpha_unused)
+{
+	(void)alpha_unused;
+	int W = RC.sw, H = RC.sh;
+	uint32_t *px;
+	struct wl_buffer *b;
+	if (memfd_buffer("milux-rotate", W, H, WL_SHM_FORMAT_XRGB8888, &px, &b) < 0) return NULL;
+	/* destination pixel d -> source: rotate by -ang about the centre, divide by the scale (16.16 fixed point) */
+	float cs = cosf(ang) / sc, sn = sinf(ang) / sc, cx = W * 0.5f, cy = H * 0.5f;
+	int32_t dxx = (int32_t)(cs * 65536), dxy = (int32_t)(-sn * 65536), dyx = (int32_t)(sn * 65536), dyy = (int32_t)(cs * 65536);
+	for (int y = 0; y < H; y++) {
+		float fy = y + 0.5f - cy, fx = 0.5f - cx;
+		int32_t u = (int32_t)((cs * fx + sn * fy + cx) * 65536), v = (int32_t)((-sn * fx + cs * fy + cy) * 65536);
+		uint32_t *o = px + (size_t)y * W;
+		for (int x = 0; x < W; x++, u += dxx, v += dxy) {
+			int su = u >> 16, sv = v >> 16;
+			o[x] = (unsigned)su < (unsigned)W && (unsigned)sv < (unsigned)H ? RC.snap[(size_t)sv * W + su] : 0xff000000u;
+		}
+		(void)dyx; (void)dyy;
+	}
+	munmap(px, (size_t)W * H * 4);
+	return b;
+}
+
+static void rc_commit(struct wl_buffer *b, int bw, int bh, int tr, long long t)
+{
+	struct wl_buffer *old = RC.b;
+	RC.b = b;
+	wl_surface_set_buffer_transform(RC.s, tr);
+	wl_surface_attach(RC.s, b, 0, 0);
+	wl_surface_damage_buffer(RC.s, 0, 0, bw, bh);
+	struct wl_callback *cb = wl_surface_frame(RC.s);
+	wl_callback_add_listener(cb, &rc_frame_l, NULL);
+	RC.frame_pending = 1; RC.frame_at = t; RC.frames++;
+	wl_surface_commit(RC.s);
+	if (old) wl_buffer_destroy(old);
 }
 
 static void rc_frame(void)
 {
 	long long t = now_ms();
-	if (!RC.w) return;                                   /* not configured yet */
+	if (!RC.w || RC.phase == 0) return;                  /* not configured yet, or still capturing */
+	if (!RC.flat) {
+		if (RC.phase == 1) {                             /* before and around the turn: the picture where it was */
+			/* start once the overlay has its new size (a quarter turn swaps it; at most 100 ms of waiting) */
+			int sized = !((RC.from ^ out_transform) & 1) || (RC.w == RC.h0 && RC.h == RC.w0) || t - RC.turned_at > 100;
+			if (RC.turned_at && !RC.anim0) { if (!sized) return; RC.anim0 = t; }
+			float ang = 0, sc = 1;
+			if (RC.anim0) {
+				float k = (t - RC.anim0) / (float)(RC_TURN * slow);
+				if (k >= 1) { k = 1; RC.phase = 2; }
+				int d = rc_deg(RC.from) - rc_deg(out_transform);
+				d = ((d % 360) + 540) % 360 - 180;       /* shortest way, 180 stays 180 */
+				if (d == -180) d = 180;
+				float e = EZ_DECEL(k), fit = (d == 90 || d == -90) ? (float)(RC.sw < RC.sh ? RC.sw : RC.sh) / (RC.sw > RC.sh ? RC.sw : RC.sh) : 1;
+				ang = d * (float)M_PI / 180 * e;
+				sc = 1 + (fit - 1) * e;
+			}
+			struct wl_buffer *b = rc_draw_turned(ang, sc, 1);
+			if (b) rc_commit(b, RC.sw, RC.sh, out_transform, t);
+			return;
+		}
+		if (RC.phase == 2) {                             /* turned: wait for the apps (and our home) to redraw */
+			int done = t - RC.anim0 > RC_TURN * slow + 60 && !bg_dirty && !dirty_all && !busy;
+			if (!done && t - RC.t0 < RC_MAX) return;
+			RC.phase = 3; RC.pt0 = t - 16;
+			if (!RC.am) { rc_stop(); return; }
+			return;
+		}
+		float k = (t - RC.pt0) / (float)(RC_OUT * slow);
+		if (k >= 1) { rc_stop(); return; }
+		wp_alpha_modifier_surface_v1_set_multiplier(RC.am, (uint32_t)((1 - EZ_STD(k)) * 4294967295.0));
+		struct wl_callback *cb = wl_surface_frame(RC.s);
+		wl_callback_add_listener(cb, &rc_frame_l, NULL);
+		RC.frame_pending = 1; RC.frame_at = t; RC.frames++;
+		wl_surface_commit(RC.s);
+		return;
+	}
+	/* flat cover: fade to the surface colour, hold while things re-lay out, fade out */
 	float a = 1;
 	if (RC.phase == 1) {
 		if (!RC.pt0) RC.pt0 = t - 16;
@@ -2848,7 +3039,6 @@ static void rc_frame(void)
 		if (k >= 1) { k = 1; RC.phase = 2; }
 		a = EZ_STD(k);
 	} else if (RC.phase == 2) {
-		/* the output has turned, our wallpaper and home are redrawn, two more frames for the apps */
 		int done = RC.turned_at && t - RC.turned_at > 60 && !bg_dirty && !dirty_all && !busy;
 		if (!done && t - RC.t0 < RC_MAX) return;
 		RC.phase = 3; RC.pt0 = t - 16;
@@ -2861,23 +3051,17 @@ static void rc_frame(void)
 	uint32_t c = M3.valid ? M3.surface : TH.light ? 0xf2f2f7 : 0x15161a;
 	int A = (int)(a * 255 + 0.5f);
 	uint32_t *px;
-	struct wl_buffer *b, *old = RC.b;
+	struct wl_buffer *b;
 	if (memfd_buffer("milux-rotate", 1, 1, WL_SHM_FORMAT_ARGB8888, &px, &b) < 0) return;
 	*px = (uint32_t)A << 24 | mul8(c >> 16 & 255, A) << 16 | mul8(c >> 8 & 255, A) << 8 | mul8(c & 255, A);
 	munmap(px, 4);
-	RC.b = b;
-	wl_surface_attach(RC.s, b, 0, 0);
-	wl_surface_damage_buffer(RC.s, 0, 0, 1, 1);
-	struct wl_callback *cb = wl_surface_frame(RC.s);
-	wl_callback_add_listener(cb, &rc_frame_l, NULL);
-	RC.frame_pending = 1; RC.frame_at = t; RC.frames++;
-	wl_surface_commit(RC.s);
-	if (old) wl_buffer_destroy(old);
+	rc_commit(b, 1, 1, 0, t);
 }
 
 static int rc_timeout(void)
 {
 	if (!RC.on) return -1;
+	if (RC.phase == 0) return 16;
 	if (RC.phase == 2) return 16;
 	return RC.frame_pending ? 40 : 0;
 }
@@ -2885,7 +3069,11 @@ static int rc_timeout(void)
 static void rc_tick(void)
 {
 	if (!RC.on) return;
-	if (RC.frame_pending && now_ms() - RC.frame_at > 40) RC.frame_pending = 0;
+	long long t = now_ms();
+	if (RC.phase == 0 && t - RC.t0 > 200) { if (debug) fprintf(stderr, "milux-home: rotation cover: capture late\n"); rc_go_flat(); }
+	if (RC.frame_pending && t - RC.frame_at > 40) RC.frame_pending = 0;
+	/* the output turned: show the picture with the new buffer transform at once (it stays physically in place) */
+	if (!RC.flat && RC.phase == 1 && RC.turned_at && !RC.anim0) RC.frame_pending = 0;
 	if (!RC.frame_pending || RC.phase == 2) rc_frame();
 }
 
