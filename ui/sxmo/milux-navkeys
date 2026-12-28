@@ -1,0 +1,113 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# milux-navkeys: the navigation keys below the screen (MILUX_NAVKEYS_INPUT: Home, the left key, Back), Android style.
+#   Home  tap: closes Recents / the quick settings, leaves fullscreen, else the first empty workspace (home screen)
+#         hold: fullscreen on/off for the current app
+#   left  tap: Recents (milux-home), a second tap closes it;  hold: the app menu
+#   Back  tap: closes Recents / the quick settings / the on-screen keyboard, else the app's back (XF86Back)
+#         hold: closes the app
+# A hold fires after HOLD (0.5 s) while the key is still down, a tap on release. While a menu is open (bemenu, sway
+# mode "menu") the press closes it (navkeys.sway's menu-mode bindings) and the release, back in the default mode,
+# arrives here without its press and does nothing.
+#
+# One resident shell reads the keys from one `swaymsg subscribe`: it rebinds the keys (over the exec bindings of
+# navkeys.sway, which stay as the fallback) to sway "nop navkey KEY press|release" bindings, whose binding events
+# arrive here in order. Before, each press and each release forked a script (~60 ms at 1.2 GHz, ~0.5 s with the CPU
+# at its 204 MHz floor), the hold time came from two racing scripts and a timestamp file (a stale file turned a tap
+# into a hold: Back closed the app), and a press that closed a menu also ran the key's action on release. Each
+# press also asks MILUX_BOOST_FIFO for the CPU and memory boost, so the action and its first frames are not drawn at
+# the clock floor. Costs one ash and one swaymsg (~3 MB RSS, mostly shared).
+. /usr/share/milux-shell/device.sh
+[ -n "${MILUX_NAVKEYS_INPUT:-}" ] || exit 0
+R=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+exec 9> "$R/milux-navkeys.lock"
+flock -n 9 || exit 0                           # one instance
+HOLD=${MILUX_NAVKEYS_HOLD:-50}                  # centiseconds
+BF=${MILUX_BOOST_FIFO:-}
+JQ=/usr/share/milux-shell/sxmo/home.jq
+LX=/usr/libexec/milux-shell
+VIB=${SXMO_VIBRATE_DEV:-/dev/input/by-path/platform-7000c000.i2c-event}
+NK="--input-device=$MILUX_NAVKEYS_INPUT --no-repeat"
+
+# the bindings: ours while this runs, the scripts' (navkeys.sway) again when it ends
+bind() {
+	for k in Home:home XF86MenuKB:left XF86Back:back; do
+		s=${k%%:*} n=${k#*:}
+		if [ "$1" = nop ]; then
+			swaymsg -q -- bindsym $NK "$s" nop navkey "$n" press
+			swaymsg -q -- bindsym --release $NK "$s" nop navkey "$n" release
+		else
+			swaymsg -q -- bindsym $NK "$s" exec "$LX/mocha_$n.sh" press
+			swaymsg -q -- bindsym --release $NK "$s" exec "$LX/mocha_$n.sh" release
+		fi
+	done 2>/dev/null
+}
+
+now() { read -r up _ < /proc/uptime; up=${up%.*}${up#*.}; }   # centiseconds in $up, no fork
+bg() { ( "$@" > /dev/null 2>&1 < /dev/null & ) }
+boost() { [ -p "$BF" ] && { echo boost 1<> "$BF"; } 2>/dev/null; }   # read-write open: never blocks
+buzz() { SXMO_VIBRATE_DEV=$VIB bg sxmo_vibrate 25; }
+open() { [ -e "$R/milux-$1.open" ]; }
+
+home() {
+	open recents && milux-home --recents close 2>/dev/null   # then home as usual
+	if open quick; then milux-home --quick close 2>/dev/null; return; fi
+	c=$(swaymsg -t get_tree | jq -r -f "$JQ") && [ -n "$c" ] && swaymsg -q -- "$c"
+}
+tap() {
+	case $1 in
+	home) home ;;
+	left) milux-home --recents toggle 2>/dev/null || bg sxmo_wmmenu.sh windowswitcher ;;
+	back)
+		if open recents; then milux-home --recents close 2>/dev/null
+		elif open quick; then milux-home --quick close 2>/dev/null
+		elif [ "$(cat "$R/wvkbd.visible" 2>/dev/null)" = 1 ] && pkill -USR1 -x wvkbd-mobintl; then :
+		else bg wtype -k XF86Back
+		fi ;;
+	esac
+}
+hold() {
+	case $1 in
+	home) swaymsg -q fullscreen toggle ;;
+	left) bg sxmo_appmenu.sh applications ;;
+	back)
+		if open recents; then milux-home --recents close 2>/dev/null
+		elif open quick; then milux-home --quick close 2>/dev/null
+		else bg sxmo_killwindow.sh
+		fi ;;
+	esac
+}
+
+# key: the key down (one at a time; another press takes over), t0: when, done: its hold already ran, so its release
+# does nothing
+listen() {
+	key= t0=0 done=
+	while :; do
+		if [ -n "$key" ] && [ -z "$done" ]; then
+			now; r=$((t0 + HOLD - up))
+			if [ "$r" -le 0 ]; then hold "$key"; done=1; continue; fi
+			[ "$r" -lt 10 ] && r=0.0$r || r=$((r / 100)).$((r % 100 / 10))$((r % 10))
+			read -r -t "$r" ev || { [ $? -gt 128 ] && continue; return; }   # timeout: the hold; EOF: sway gone
+		else
+			read -r ev || return
+		fi
+		case $ev in *'navkey '*) ;; *) continue ;; esac
+		ev=${ev#*navkey } ev=${ev%%\"*}
+		k=${ev%% *} s=${ev#* }
+		case $s in
+		press)
+			now; key=$k t0=$up done=
+			boost; buzz ;;
+		release) [ "$k" = "$key" ] || continue; [ -n "$done" ] || tap "$k"; key= ;;
+		esac
+	done
+}
+
+trap 'bind exec' EXIT
+trap 'exit 0' INT TERM HUP
+while swaymsg -q -t get_version 2>/dev/null; do
+	bind nop
+	swaymsg -r -m -t subscribe '["binding"]' 2>/dev/null | listen
+	sleep 1
+done

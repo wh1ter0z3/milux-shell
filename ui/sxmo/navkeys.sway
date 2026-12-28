@@ -1,23 +1,26 @@
 
 # MiLux: navigation keys below the screen (a touch-key array; on the Mi Pad 1 the Atmel maXTouch T15 keys). Only the
 # touch panel's keys, so a USB keyboard's Home/Menu keep their usual meaning. Android style: Home = home screen /
-# hold: fullscreen (mocha_home.sh), left key = app menu / hold: recent apps (mocha_left.sh), Back = the app's back
+# hold: fullscreen (mocha_home.sh), left key = recent apps / hold: app menu (mocha_left.sh), Back = the app's back
 # (browser back) unless a menu is open.
 # milux-shell-setup appends this file to ~/.config/sxmo/sway only when MILUX_NAVKEYS_INPUT is set in
 # /etc/milux-shell/device.conf, after the line
 #   set $navkeys --input-device=<MILUX_NAVKEYS_INPUT> --no-repeat
+# milux-navkeys (started by the start hook) rebinds these keys at runtime to "nop navkey ..." and handles them in one
+# resident shell; the exec bindings below are the fallback when it is not running.
 # Home: tap = home screen, hold = fullscreen on/off
 bindsym $navkeys Home exec ~/.local/bin/mocha_home.sh press
 bindsym --release $navkeys Home exec ~/.local/bin/mocha_home.sh release
-# left key (KEY_MENU, keysym XF86MenuKB): short press = app menu, long press = recent apps
+# left key (KEY_MENU, keysym XF86MenuKB): short press = recent apps, long press = app menu
 bindsym $navkeys XF86MenuKB exec ~/.local/bin/mocha_left.sh press
 bindsym --release $navkeys XF86MenuKB exec ~/.local/bin/mocha_left.sh release
 # Back: short press = the app's back, long press = close the app
 bindsym $navkeys XF86Back exec ~/.local/bin/mocha_back.sh press
 bindsym --release $navkeys XF86Back exec ~/.local/bin/mocha_back.sh release
-# while a Sxmo menu is open sway is in its "menu" mode: the keys must work there too (a first press closes the menu)
+# while a Sxmo menu is open sway is in its "menu" mode: the keys must work there too (a first press closes the menu;
+# only that: the key's release, back in the default mode, is ignored by milux-navkeys)
 mode "menu" {
     bindsym $navkeys XF86Back exec pkill -x bemenu
-    bindsym $navkeys Home exec ~/.local/bin/mocha_home.sh
+    bindsym $navkeys Home exec pkill -x bemenu
     bindsym $navkeys XF86MenuKB exec pkill -x bemenu
 }

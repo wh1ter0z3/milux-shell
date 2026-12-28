@@ -94,6 +94,8 @@ case "$SXMO_WM" in
 		superctl start bonsaid
 		# mocha: hold a volume key to change the volume smoothly (after sxmo_swayinitconf.sh's bonsai bindings)
 		[ -x "$HOME/.local/bin/mocha_volkeys.sh" ] && (sleep 2; "$HOME/.local/bin/mocha_volkeys.sh") &
+		# MiLux: the navigation keys below the screen (MILUX_NAVKEYS_INPUT), one resident handler
+		[ -x /usr/libexec/milux-shell/milux-navkeys ] && setsid -f /usr/libexec/milux-shell/milux-navkeys >/dev/null 2>&1
 		;;
 	dwm|i3)
 		superctl start sxmo_xob
