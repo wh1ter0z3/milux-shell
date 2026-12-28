@@ -14,14 +14,18 @@
  * renders into a sub-surface of ours (GstVideoOverlay, sharing our wl_display through a
  * GstGLDisplayWayland), and the controls are three small ARGB sub-surfaces above it (top bar,
  * bottom bar, centre bubble) that only exist while shown. H.264 goes to the Tegra VDE
- * (v4l2slh264dec) and its NB12 dmabufs through nb12glconvert, decided per stream from the caps
- * (anything else is decoded in software and uploaded by glimagesink).
+ * (v4l2slh264dec), decided per stream from the caps; its NB12 dmabufs go to a sub-surface of ours,
+ * scanned out by the display controller when the compositor offers it, else drawn with our own
+ * GLES shader (see "zero copy" below). Anything else is decoded in software and uploaded by glimagesink.
  * Resume positions: ~/.cache/milux-videos/resume. Screen kept on with zwp_idle_inhibitor_v1.
  * Each video plays in its own process (`milux-videos <file>`, started by the library or a file
  * manager), so GStreamer and Mesa leave memory again when you go back.
  *
  * Usage: milux-videos [file]     (no file: the library, single instance)
- * Env: MILUX_VIDEOS_SW=1 software decoding only.
+ * Env: MILUX_VIDEOS_SW=1 software decoding only; MILUX_VIDEOS_NOSCANOUT=1 no direct scan-out;
+ *      MILUX_VIDEOS_NOZC=1 the old nb12glconvert ! glimagesink path; MILUX_VIDEOS_STATS=1 frame counts;
+ *      MILUX_VIDEOS_DEBUG=1 zero-copy mode/fps every 2 s; MILUX_VIDEOS_NOSYNC=1 frames as fast as decoded (benchmark);
+ *      MILUX_VIDEOS_NO_AFILTER=1 leave resampling to the sound server.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -41,6 +45,7 @@
 #include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/eventfd.h>
 #include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -51,10 +56,19 @@
 #include "xdg-shell-client-protocol.h"
 #include "viewporter-client-protocol.h"
 #include "idle-inhibit-unstable-v1-client-protocol.h"
+#include "linux-dmabuf-v1-client-protocol.h"
+#include "single-pixel-buffer-v1-client-protocol.h"
+#include <wayland-egl.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
 
 #include <gst/gst.h>
 #include <gst/video/video.h>
 #include <gst/video/videooverlay.h>
+#include <gst/app/gstappsink.h>
+#include <gst/allocators/gstdmabuf.h>
 #include <gst/gl/gl.h>
 #include <gst/gl/wayland/gstgldisplay_wayland.h>
 
@@ -432,6 +446,8 @@ static struct wl_surface *surf;
 static struct xdg_surface *xsurf;
 static struct xdg_toplevel *top;
 static struct wp_viewport *viewport;
+static struct zwp_linux_dmabuf_v1 *dmabuf_mgr;
+static struct wp_single_pixel_buffer_manager_v1 *spb_mgr;
 
 static int W = 768, H = 1024, S = 1, out_scale = 1;
 static int configured, quit, activated, suspended;
@@ -824,6 +840,8 @@ static void make_1x1(void)
 {
 	uint32_t *p;
 	size_t sz;
+	/* a single-pixel buffer: the compositor knows it is black and leaves it out (direct scan-out of the video) */
+	if (!blackbuf && spb_mgr) blackbuf = wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(spb_mgr, 0, 0, 0, UINT32_MAX);
 	if (!blackbuf) { blackbuf = shm_buffer(1, 1, WL_SHM_FORMAT_XRGB8888, &p, &sz); if (blackbuf) { p[0] = 0xff000000u; munmap(p, sz); } }
 }
 
@@ -1016,7 +1034,572 @@ static void hide_controls(void)
 	ctl_dirty = 1;
 }
 
-/* ---------- the video sink bin: identity ! [queue ! nb12glconvert ! queue !] glimagesink ---------- */
+/* ---------- zero copy: VDE NB12 frames on our own sub-surface ----------
+ * The hardware branch ends in an appsink. Each decoded frame (Tegra VDE, YUV420 block-linear, three planes
+ * in dmabufs) goes to a sub-surface of ours ("vsurf", below the control panels) in one of two ways:
+ *  - scan-out: the decoder's own buffer is attached as a linux-dmabuf wl_buffer (YU12, modifier
+ *    16BX2_BLOCK(0)) and the display controller shows it on a plane, scaled and rotated: no GPU, no copy.
+ *    MiLux's wlroots accepts such scan-out-only buffers; it offers them in a SCANOUT tranche of the
+ *    surface's dmabuf feedback while the surface is the only thing on screen (fullscreen, no panels), and
+ *    would draw them black if it had to composite them (then it sends composition feedback at once).
+ *  - GL: when no scan-out is offered (controls or a keyboard/notification on top, a size the plane cannot
+ *    take), we detile and convert the frame ourselves with GLES 3 into an EGL window on the same surface,
+ *    at most at the size it is shown at (a 4K frame is sampled down to the panel, not converted at 4K).
+ * Before showing our own panels we switch to GL first (re-rendering the frame on screen), so the video does
+ * not go black under them. The appsink syncs to the clock (A/V sync) and drops frames that come too late.
+ * MILUX_VIDEOS_NOSCANOUT=1: GL only. MILUX_VIDEOS_NOZC=1: the old nb12glconvert ! glimagesink branch. */
+#define FOURCC(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+#define FMT_YU12 FOURCC('Y', 'U', '1', '2')
+#define FMT_R8 FOURCC('R', '8', ' ', ' ')
+#define MOD_16BX2_0 0x0300000000000010ULL
+#define NB12_CAPS "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=(string){YU12:0x03000000004fe010,YU12:0x03000000000fe010}"
+
+static struct wl_surface *vsurf;
+static struct wl_subsurface *vss;
+static struct wp_viewport *vvp;
+static struct zwp_linux_dmabuf_feedback_v1 *vfb;
+static GstElement *zq, *zsink;              /* hardware branch: queue ! appsink */
+static int zc_off, zc_noscan;               /* MILUX_VIDEOS_NOZC, MILUX_VIDEOS_NOSCANOUT */
+static int zdebug;                          /* MILUX_VIDEOS_DEBUG */
+static int vw, vh, vpar_n = 1, vpar_d = 1;  /* video size from the caps */
+static int vx, vy, vdw, vdh;                /* where it is shown (logical, window coordinates) */
+static int vgeom_dirty = 1;
+static int scan_offered, scan_failed, overlay_up;
+enum { VM_NONE, VM_GL, VM_SCAN };
+static int vmode;
+static GstBuffer *last_buf;                 /* the frame on screen (re-rendered on a mode switch) */
+static GMutex zlock;
+static GstBuffer *zpend;                    /* handed over by the streaming thread */
+static int zfd = -1;                        /* eventfd: a frame is waiting */
+static unsigned long long zshown, zskipped, zglfail;
+static int zcaps_gen, zcaps_seen;           /* new caps: the decoder's buffers (and our wl_buffers/textures) are new */
+
+/* --- dmabuf feedback: is YU12 + 16BX2_BLOCK(0) in a scan-out tranche? --- */
+static uint8_t *fb_table;
+static size_t fb_table_size;
+static uint32_t fb_tr_flags;
+static int fb_tr_has, fb_pend_scan;
+static void fb_done(void *d, struct zwp_linux_dmabuf_feedback_v1 *f);
+static void fb_format_table(void *d, struct zwp_linux_dmabuf_feedback_v1 *f, int32_t fd, uint32_t size)
+{
+	if (fb_table) munmap(fb_table, fb_table_size);
+	fb_table = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (fb_table == MAP_FAILED) fb_table = NULL;
+	fb_table_size = size;
+	close(fd);
+}
+static void fb_main_device(void *d, struct zwp_linux_dmabuf_feedback_v1 *f, struct wl_array *a) { }
+static void fb_tranche_done(void *d, struct zwp_linux_dmabuf_feedback_v1 *f)
+{
+	if ((fb_tr_flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT) && fb_tr_has) fb_pend_scan = 1;
+	fb_tr_flags = 0; fb_tr_has = 0;
+}
+static void fb_tranche_target_device(void *d, struct zwp_linux_dmabuf_feedback_v1 *f, struct wl_array *a) { }
+static void fb_tranche_formats(void *d, struct zwp_linux_dmabuf_feedback_v1 *f, struct wl_array *a)
+{
+	uint16_t *i;
+	if (!fb_table) return;
+	wl_array_for_each(i, a) {
+		if ((size_t)*i * 16 + 16 > fb_table_size) continue;
+		uint32_t fmt; uint64_t mod;
+		memcpy(&fmt, fb_table + *i * 16, 4);
+		memcpy(&mod, fb_table + *i * 16 + 8, 8);
+		if (fmt == FMT_YU12 && mod == MOD_16BX2_0) fb_tr_has = 1;
+	}
+}
+static void fb_tranche_flags(void *d, struct zwp_linux_dmabuf_feedback_v1 *f, uint32_t flags) { fb_tr_flags = flags; }
+static const struct zwp_linux_dmabuf_feedback_v1_listener fb_l = {
+	fb_done, fb_format_table, fb_main_device, fb_tranche_done, fb_tranche_target_device, fb_tranche_formats, fb_tranche_flags
+};
+
+/* --- scan-out wl_buffers, one per decoder buffer, kept while the pool lives --- */
+/* identified by the dmabuf itself (inode of plane 0's fd) and the offset: the decoder's allocator may wrap
+ * the same buffer in new GstMemory objects / fds */
+typedef struct {
+	ino_t ino;
+	gsize off;
+	struct wl_buffer *b;
+	GstBuffer *held;      /* the frame the compositor may be reading */
+} zbuf;
+#define NZBUF 40
+static zbuf zbufs[NZBUF];
+static int nzbuf;
+
+static void zbuf_release(void *d, struct wl_buffer *b)
+{
+	zbuf *z = d;
+	if (z && z->held) { gst_buffer_unref(z->held); z->held = NULL; }
+}
+static const struct wl_buffer_listener zbuf_l = { zbuf_release };
+
+static ino_t fd_ino(int fd)
+{
+	struct stat st;
+	return fstat(fd, &st) ? 0 : st.st_ino;
+}
+
+static int plane_of(GstBuffer *buf, GstVideoMeta *m, int i, int *fd, gsize *off, GstMemory **memp)
+{
+	guint idx, len;
+	gsize skip, moff;
+	GstMemory *mem;
+	if (!gst_buffer_find_memory(buf, m->offset[i], 1, &idx, &len, &skip)) return 0;
+	mem = gst_buffer_peek_memory(buf, idx);
+	if (!gst_is_dmabuf_memory(mem)) return 0;
+	gst_memory_get_sizes(mem, &moff, NULL);
+	*fd = gst_dmabuf_memory_get_fd(mem);
+	*off = moff + skip;
+	if (memp) *memp = mem;
+	return 1;
+}
+
+static int zbuf_created, zbuf_failed;
+static void params_created(void *d, struct zwp_linux_buffer_params_v1 *p, struct wl_buffer *b) { *(struct wl_buffer **)d = b; zbuf_created = 1; }
+static void params_failed(void *d, struct zwp_linux_buffer_params_v1 *p) { zbuf_failed = 1; }
+static const struct zwp_linux_buffer_params_v1_listener params_l = { params_created, params_failed };
+
+static zbuf *zbuf_get(GstBuffer *buf)
+{
+	GstVideoMeta *m = gst_buffer_get_video_meta(buf);
+	int fd[3];
+	gsize off[3];
+	if (!m || m->n_planes != 3) return NULL;
+	for (int i = 0; i < 3; i++) if (!plane_of(buf, m, i, &fd[i], &off[i], NULL)) return NULL;
+	ino_t ino = fd_ino(fd[0]);
+	for (int i = 0; i < nzbuf; i++)
+		if (zbufs[i].ino == ino && zbufs[i].off == off[0]) return &zbufs[i];
+	if (nzbuf == NZBUF || !dmabuf_mgr) return NULL;
+	/* created asynchronously on a private queue, so a buffer the compositor refuses is a 'failed' event
+	 * (GL from then on), not a protocol error */
+	struct wl_event_queue *q = wl_display_create_queue(dpy);
+	struct zwp_linux_dmabuf_v1 *mgr = wl_proxy_create_wrapper(dmabuf_mgr);
+	wl_proxy_set_queue((struct wl_proxy *)mgr, q);
+	struct zwp_linux_buffer_params_v1 *p = zwp_linux_dmabuf_v1_create_params(mgr);
+	struct wl_buffer *wb = NULL;
+	zwp_linux_buffer_params_v1_add_listener(p, &params_l, &wb);
+	for (int i = 0; i < 3; i++)
+		zwp_linux_buffer_params_v1_add(p, fd[i], i, off[i], m->stride[i], MOD_16BX2_0 >> 32, MOD_16BX2_0 & 0xffffffff);
+	zbuf_created = zbuf_failed = 0;
+	zwp_linux_buffer_params_v1_create(p, vw, vh, FMT_YU12, 0);
+	while (!zbuf_created && !zbuf_failed)
+		if (wl_display_roundtrip_queue(dpy, q) < 0) break;
+	zwp_linux_buffer_params_v1_destroy(p);
+	wl_proxy_wrapper_destroy(mgr);
+	if (wb) wl_proxy_set_queue((struct wl_proxy *)wb, NULL);   /* release events on the main queue */
+	wl_event_queue_destroy(q);
+	if (!wb) { fprintf(stderr, "milux-videos: the compositor refused a scan-out buffer: GL from now on\n"); return NULL; }
+	zbuf *z = &zbufs[nzbuf++];
+	*z = (zbuf){ ino, off[0], wb, NULL };
+	wl_buffer_add_listener(wb, &zbuf_l, z);
+	return z;
+}
+
+static void zbufs_drop(void)
+{
+	for (int i = 0; i < nzbuf; i++) {
+		if (zbufs[i].b) wl_buffer_destroy(zbufs[i].b);
+		if (zbufs[i].held) gst_buffer_unref(zbufs[i].held);
+	}
+	memset(zbufs, 0, sizeof zbufs);
+	nzbuf = 0;
+}
+
+/* --- GL --- */
+static EGLDisplay edpy = EGL_NO_DISPLAY;
+static EGLContext ectx = EGL_NO_CONTEXT;
+static EGLConfig ecfg;
+static EGLSurface esurf = EGL_NO_SURFACE;
+static struct wl_egl_window *ewin;
+static int ew, eh;                          /* EGL window size (device px) */
+static int gl_ok = -1;                      /* -1 not tried, 0 failed, 1 ready */
+static GLuint gprog, gvao;
+static GLint u_ty, u_tu, u_tv, u_py, u_pc, u_scale, u_vmax, u_rh, u_m, u_off, u_box;
+static PFNEGLCREATEIMAGEKHRPROC p_create_image;
+static PFNEGLDESTROYIMAGEKHRPROC p_destroy_image;
+static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC p_image_target;
+typedef struct { ino_t ino; gsize off; int stride, rows; EGLImageKHR img; GLuint tex; } gtex;
+#define NGTEX 120
+static gtex gtexs[NGTEX];
+static int ngtex;
+
+static const char *zvs =
+	"#version 300 es\n"
+	"void main () {\n"
+	"  vec2 p = vec2 (float (gl_VertexID & 1), float (gl_VertexID >> 1));\n"
+	"  gl_Position = vec4 (p * 2.0 - 1.0, 0.0, 1.0);\n"
+	"}\n";
+/* byte (x, y) of a plane in the desktop 16Bx2 GOB order, blocks one GOB high (see nb12glconvert); output
+ * pixel -> source pixel by `scale`; when sampling down by more than 1.5 the luma is a 2x2 average */
+static const char *zfs =
+	"#version 300 es\n"
+	"precision highp float;\n"
+	"precision highp int;\n"
+	"uniform highp sampler2D ty, tu, tv;\n"
+	"uniform int py, pc, rh, box;\n"
+	"uniform vec2 scale;\n"
+	"uniform ivec2 vmax;\n"
+	"uniform mat3 m;\n"
+	"uniform vec3 off;\n"
+	"out vec4 frag;\n"
+	"float bl (highp sampler2D t, int pitch, ivec2 p) {\n"
+	"  int a = (p.x >> 6) * 512 + ((p.x >> 5) & 1) * 256 + ((p.y >> 1) & 3) * 64 +\n"
+	"      ((p.x >> 4) & 1) * 32 + (p.y & 1) * 16 + (p.x & 15);\n"
+	"  return texelFetch (t, ivec2 (a % pitch, (p.y & ~7) + a / pitch), 0).r;\n"
+	"}\n"
+	"void main () {\n"
+	"  vec2 o = vec2 (gl_FragCoord.x, float (rh) - gl_FragCoord.y);\n"
+	"  ivec2 s = min (ivec2 (o * scale), vmax);\n"
+	"  float y = bl (ty, py, s);\n"
+	"  if (box != 0) {\n"
+	"    ivec2 s1 = min (s + 1, vmax);\n"
+	"    y = 0.25 * (y + bl (ty, py, ivec2 (s1.x, s.y)) + bl (ty, py, ivec2 (s.x, s1.y)) + bl (ty, py, s1));\n"
+	"  }\n"
+	"  ivec2 c = s >> 1;\n"
+	"  vec3 rgb = m * (vec3 (y, bl (tu, pc, c), bl (tv, pc, c)) - off);\n"
+	"  frag = vec4 (clamp (rgb, 0.0, 1.0), 1.0);\n"
+	"}\n";
+
+static GLuint gl_shader(GLenum t, const char *src)
+{
+	GLuint s = glCreateShader(t);
+	GLint ok = 0;
+	glShaderSource(s, 1, &src, NULL);
+	glCompileShader(s);
+	glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+	if (!ok) { char l[512]; glGetShaderInfoLog(s, sizeof l, NULL, l); fprintf(stderr, "milux-videos: shader: %s\n", l); return 0; }
+	return s;
+}
+
+static int gl_init(void)
+{
+	if (gl_ok >= 0) return gl_ok;
+	gl_ok = 0;
+	edpy = eglGetDisplay((EGLNativeDisplayType)dpy);
+	EGLint maj, min, n = 0;
+	if (edpy == EGL_NO_DISPLAY || !eglInitialize(edpy, &maj, &min)) return 0;
+	eglBindAPI(EGL_OPENGL_ES_API);
+	static const EGLint ca[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+		EGL_ALPHA_SIZE, 0, EGL_RENDERABLE_TYPE, 0x40 /* EGL_OPENGL_ES3_BIT */, EGL_NONE };
+	if (!eglChooseConfig(edpy, ca, &ecfg, 1, &n) || n < 1) return 0;
+	static const EGLint xa[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
+	ectx = eglCreateContext(edpy, ecfg, EGL_NO_CONTEXT, xa);
+	if (ectx == EGL_NO_CONTEXT) return 0;
+	p_create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+	p_destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+	p_image_target = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+	if (!p_create_image || !p_destroy_image || !p_image_target) return 0;
+	if (!eglMakeCurrent(edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ectx)) return 0;
+	GLuint v = gl_shader(GL_VERTEX_SHADER, zvs), f = gl_shader(GL_FRAGMENT_SHADER, zfs);
+	if (!v || !f) return 0;
+	gprog = glCreateProgram();
+	glAttachShader(gprog, v); glAttachShader(gprog, f);
+	glLinkProgram(gprog);
+	GLint ok = 0;
+	glGetProgramiv(gprog, GL_LINK_STATUS, &ok);
+	if (!ok) return 0;
+	u_ty = glGetUniformLocation(gprog, "ty"); u_tu = glGetUniformLocation(gprog, "tu"); u_tv = glGetUniformLocation(gprog, "tv");
+	u_py = glGetUniformLocation(gprog, "py"); u_pc = glGetUniformLocation(gprog, "pc"); u_rh = glGetUniformLocation(gprog, "rh");
+	u_box = glGetUniformLocation(gprog, "box"); u_scale = glGetUniformLocation(gprog, "scale"); u_vmax = glGetUniformLocation(gprog, "vmax");
+	u_m = glGetUniformLocation(gprog, "m"); u_off = glGetUniformLocation(gprog, "off");
+	glGenVertexArrays(1, &gvao);
+	gl_ok = 1;
+	return 1;
+}
+
+static GLuint gtex_get(int fd, gsize off, int stride, int rows)
+{
+	ino_t ino = fd_ino(fd);
+	for (int i = 0; i < ngtex; i++)
+		if (gtexs[i].ino == ino && gtexs[i].off == off && gtexs[i].stride == stride && gtexs[i].rows == rows)
+			return gtexs[i].tex;
+	if (ngtex == NGTEX) {     /* full (should not happen with one pool): start over */
+		for (int i = 0; i < ngtex; i++) { glDeleteTextures(1, &gtexs[i].tex); p_destroy_image(edpy, gtexs[i].img); }
+		ngtex = 0;
+	}
+	EGLint a[] = { EGL_WIDTH, stride, EGL_HEIGHT, rows, EGL_LINUX_DRM_FOURCC_EXT, FMT_R8,
+		EGL_DMA_BUF_PLANE0_FD_EXT, fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)off, EGL_DMA_BUF_PLANE0_PITCH_EXT, stride, EGL_NONE };
+	EGLImageKHR img = p_create_image(edpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, a);
+	if (img == EGL_NO_IMAGE_KHR) return 0;
+	GLuint t;
+	glGenTextures(1, &t);
+	glBindTexture(GL_TEXTURE_2D, t);
+	p_image_target(GL_TEXTURE_2D, img);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	gtexs[ngtex++] = (gtex){ ino, off, stride, rows, img, t };
+	return t;
+}
+
+static void gtex_drop(void)
+{
+	if (gl_ok != 1) return;
+	eglMakeCurrent(edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ectx);
+	for (int i = 0; i < ngtex; i++) { glDeleteTextures(1, &gtexs[i].tex); p_destroy_image(edpy, gtexs[i].img); }
+	ngtex = 0;
+}
+
+static void esurf_drop(void)
+{
+	if (esurf != EGL_NO_SURFACE) { eglMakeCurrent(edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ectx); eglDestroySurface(edpy, esurf); }
+	esurf = EGL_NO_SURFACE;
+	if (ewin) wl_egl_window_destroy(ewin);
+	ewin = NULL;
+	ew = eh = 0;
+}
+
+static int gl_draw(GstBuffer *buf)
+{
+	GstVideoMeta *m = gst_buffer_get_video_meta(buf);
+	if (!m || m->n_planes != 3 || vdw <= 0 || vdh <= 0 || !gl_init()) return 0;
+	/* render size: the video's own, or the shown size in device px when that is smaller */
+	int rw = vw, rh = vh;
+	if (vw > vdw * S || vh > vdh * S) { rw = vdw * S; rh = vdh * S; }
+	if (!ewin) {
+		ewin = wl_egl_window_create(vsurf, rw, rh);
+		esurf = eglCreateWindowSurface(edpy, ecfg, (EGLNativeWindowType)ewin, NULL);
+		if (esurf == EGL_NO_SURFACE) { gl_ok = 0; return 0; }
+		ew = rw; eh = rh;
+		eglMakeCurrent(edpy, esurf, esurf, ectx);
+		eglSwapInterval(edpy, 0);
+	} else if (rw != ew || rh != eh) { wl_egl_window_resize(ewin, rw, rh, 0, 0); ew = rw; eh = rh; }
+	if (!eglMakeCurrent(edpy, esurf, esurf, ectx)) return 0;
+	GLuint t[3];
+	for (int i = 0; i < 3; i++) {
+		int fd;
+		gsize off;
+		int rows = i ? ((vh + 1) / 2 + 7) & ~7 : (vh + 7) & ~7;
+		if (!plane_of(buf, m, i, &fd, &off, NULL) || !(t[i] = gtex_get(fd, off, m->stride[i], rows))) return 0;
+	}
+	static const GLfloat m709[9] = { 1.164f, 1.164f, 1.164f, 0.0f, -0.213f, 2.112f, 1.793f, -0.533f, 0.0f };
+	static const GLfloat m601[9] = { 1.164f, 1.164f, 1.164f, 0.0f, -0.392f, 2.017f, 1.596f, -0.813f, 0.0f };
+	glViewport(0, 0, rw, rh);
+	glUseProgram(gprog);
+	for (int i = 0; i < 3; i++) { glActiveTexture(GL_TEXTURE0 + i); glBindTexture(GL_TEXTURE_2D, t[i]); }
+	glUniform1i(u_ty, 0); glUniform1i(u_tu, 1); glUniform1i(u_tv, 2);
+	glUniform1i(u_py, m->stride[0]); glUniform1i(u_pc, m->stride[1]); glUniform1i(u_rh, rh);
+	float sx = (float)vw / rw, sy = (float)vh / rh;
+	glUniform1i(u_box, sx > 1.5f || sy > 1.5f);
+	glUniform2f(u_scale, sx, sy);
+	glUniform2i(u_vmax, vw - 1, vh - 1);
+	glUniformMatrix3fv(u_m, 1, GL_FALSE, vh >= 720 ? m709 : m601);
+	glUniform3f(u_off, 16.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f);
+	glBindVertexArray(gvao);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	/* the buffer this swap attaches replaces a scan-out buffer, if one was on the surface */
+	return eglSwapBuffers(edpy, esurf);
+}
+
+/* --- placement: letterboxed into the window, by the display aspect ratio --- */
+static void video_geometry(void)
+{
+	if (!vsurf || vw <= 0 || vh <= 0) return;
+	double dar = (double)vw * vpar_n / ((double)vh * vpar_d);
+	int w = W, h = (int)(W / dar + 0.5);
+	if (h > H) { h = H; w = (int)(H * dar + 0.5); }
+	vdw = w; vdh = h; vx = (W - w) / 2; vy = (H - h) / 2;
+	wl_subsurface_set_position(vss, vx, vy);
+	wp_viewport_set_destination(vvp, vdw, vdh);
+	struct wl_region *r = wl_compositor_create_region(comp);
+	wl_region_add(r, 0, 0, vdw, vdh);
+	wl_surface_set_opaque_region(vsurf, r);
+	wl_region_destroy(r);
+	vgeom_dirty = 0;
+}
+
+static void video_present(GstBuffer *buf)
+{
+	if (!vsurf || !buf) return;
+	if (vgeom_dirty) { video_geometry(); wl_surface_commit(surf); }
+	/* frames above 2560x1600 stay in GL: the plane fetches the whole frame every refresh (4K: ~750 MB/s at
+	 * 60 Hz on top of the decoder's own traffic) and 4K30 crawled on the plane while GL kept 30 fps */
+	if (scan_offered && !scan_failed && !overlay_up && !zc_noscan && (long)vw * vh <= 2560L * 1600) {
+		zbuf *z = zbuf_get(buf);
+		if (z) {
+			if (z->held != buf) { if (z->held) gst_buffer_unref(z->held); z->held = gst_buffer_ref(buf); }
+			wl_surface_attach(vsurf, z->b, 0, 0);
+			wl_surface_damage_buffer(vsurf, 0, 0, INT32_MAX, INT32_MAX);
+			wl_surface_commit(vsurf);
+			vmode = VM_SCAN;
+			return;
+		}
+		scan_failed = 1;
+	}
+	if (gl_draw(buf)) vmode = VM_GL;
+	else zglfail++;
+}
+
+static void video_redraw(void)
+{
+	if (last_buf) video_present(last_buf);
+}
+
+static void fb_done(void *d, struct zwp_linux_dmabuf_feedback_v1 *f)
+{
+	int o = fb_pend_scan;
+	fb_pend_scan = 0;
+	if (o == scan_offered) return;
+	scan_offered = o;
+	if (zdebug) fprintf(stderr, "milux-videos: scan-out %s\n", o ? "offered" : "not offered");
+	/* a scan-out buffer that has to be composited is drawn black: re-render the frame in GL at once */
+	if ((o && vmode != VM_SCAN) || (!o && vmode == VM_SCAN)) video_redraw();
+}
+
+/* called before our panels go up / after they are gone */
+static void video_overlay(int up)
+{
+	if (up == overlay_up) return;
+	overlay_up = up;
+	if ((up && vmode == VM_SCAN) || (!up && scan_offered && vmode != VM_SCAN)) video_redraw();
+}
+
+/* streaming thread: newest frame wins; the main loop presents it */
+static void zhand(GstBuffer *b)
+{
+	g_mutex_lock(&zlock);
+	if (zpend) { gst_buffer_unref(zpend); zskipped++; }
+	zpend = gst_buffer_ref(b);
+	g_mutex_unlock(&zlock);
+	uint64_t one = 1;
+	if (write(zfd, &one, 8) < 0) {}
+}
+static GstFlowReturn z_sample(GstAppSink *s, gpointer d)
+{
+	GstSample *smp = gst_app_sink_pull_sample(s);
+	if (!smp) return GST_FLOW_EOS;
+	GstBuffer *b = gst_sample_get_buffer(smp);
+	if (b) zhand(b);
+	gst_sample_unref(smp);
+	return GST_FLOW_OK;
+}
+static GstFlowReturn z_preroll(GstAppSink *s, gpointer d)
+{
+	GstSample *smp = gst_app_sink_pull_preroll(s);
+	if (!smp) return GST_FLOW_EOS;
+	GstBuffer *b = gst_sample_get_buffer(smp);
+	if (b) zhand(b);
+	gst_sample_unref(smp);
+	return GST_FLOW_OK;
+}
+
+static void zc_take(void)
+{
+	uint64_t v;
+	if (read(zfd, &v, 8) < 0) {}
+	g_mutex_lock(&zlock);
+	GstBuffer *b = zpend;
+	zpend = NULL;
+	int gen = zcaps_gen;
+	g_mutex_unlock(&zlock);
+	if (!b) return;
+	if (gen != zcaps_seen) { zcaps_seen = gen; zbufs_drop(); gtex_drop(); scan_failed = 0; }
+	if (last_buf) gst_buffer_unref(last_buf);
+	last_buf = b;
+	zshown++;
+	video_present(b);
+	static long long dbg_t;
+	static unsigned long long dbg_n;
+	if (zdebug && now_ms() - dbg_t >= 2000) {
+		long long t = now_ms();
+		fprintf(stderr, "milux-videos: %.1f fps, %s, %d scan-out buffers, %d textures, %llu replaced, %llu GL failures\n",
+			(zshown - dbg_n) * 1000.0 / (t - dbg_t), vmode == VM_SCAN ? "scan-out" : vmode == VM_GL ? "GL" : "-", nzbuf, ngtex,
+			zskipped, zglfail);
+		dbg_t = t; dbg_n = zshown;
+	}
+}
+
+/* the appsink's caps: video size and pixel aspect for the placement (main thread reads them on the next frame) */
+static GstPadProbeReturn zsink_probe(GstPad *pad, GstPadProbeInfo *info, gpointer d)
+{
+	if (info->type & GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM) {
+		GstQuery *q = GST_PAD_PROBE_INFO_QUERY(info);
+		if (GST_QUERY_TYPE(q) != GST_QUERY_ALLOCATION) return GST_PAD_PROBE_OK;
+		/* the decoder needs GstVideoMeta (padded planes); frames held here: the queue's 3, the one being
+		 * handed over, the one on screen and the one before it (scan-out keeps it until the next flip) */
+		gst_query_add_allocation_meta(q, GST_VIDEO_META_API_TYPE, NULL);
+		GstBufferPool *pool = gst_buffer_pool_new();
+		gst_query_add_allocation_pool(q, pool, 4 << 20, 7, 0);
+		gst_object_unref(pool);
+		return GST_PAD_PROBE_HANDLED;
+	}
+	GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
+	if (GST_EVENT_TYPE(ev) == GST_EVENT_CAPS) {
+		GstCaps *c;
+		GstStructure *s;
+		gst_event_parse_caps(ev, &c);
+		if (c && (s = gst_caps_get_structure(c, 0))) {
+			int w = 0, h = 0, pn = 1, pd = 1;
+			gst_structure_get_int(s, "width", &w);
+			gst_structure_get_int(s, "height", &h);
+			if (!gst_structure_get_fraction(s, "pixel-aspect-ratio", &pn, &pd) || pn <= 0 || pd <= 0) pn = pd = 1;
+			g_mutex_lock(&zlock);
+			if (w != vw || h != vh || pn != vpar_n || pd != vpar_d) { vw = w; vh = h; vpar_n = pn; vpar_d = pd; vgeom_dirty = 1; zcaps_gen++; }
+			g_mutex_unlock(&zlock);
+		}
+	}
+	return GST_PAD_PROBE_OK;
+}
+
+/* light hardware playback (zero copy, up to 1080p): tell mocha-powercap (Mi Pad) to keep the CPU/GPU ceilings low
+ * while it lasts; it drops the caps by itself a few seconds after the last hint. No such FIFO elsewhere: no-op. */
+static long long hint_tick;
+static void power_hint(long long t)
+{
+	if (t < hint_tick) return;
+	hint_tick = t + 4000;
+	if (!zsink || !want_play || !started || eos || vw <= 0 || (long)vw * vh > 1920L * 1088) return;
+	int fd = open("/run/mocha-powercap.fifo", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) return;
+	if (write(fd, "video\n", 6) < 0) {}
+	close(fd);
+}
+
+/* main thread, at start_player for a hardware-capable pipeline */
+static void zc_start(void)
+{
+	if (zc_off || !dmabuf_mgr || !vporter || vsurf) return;
+	if (zfd < 0) zfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	vsurf = wl_compositor_create_surface(comp);
+	vss = wl_subcompositor_get_subsurface(subcomp, vsurf, surf);
+	wl_subsurface_set_desync(vss);
+	vvp = wp_viewporter_get_viewport(vporter, vsurf);
+	empty_input(vsurf);
+	vfb = zwp_linux_dmabuf_v1_get_surface_feedback(dmabuf_mgr, vsurf);
+	zwp_linux_dmabuf_feedback_v1_add_listener(vfb, &fb_l, NULL);
+	scan_offered = scan_failed = overlay_up = 0;
+	vmode = VM_NONE;
+	vgeom_dirty = 1;
+	zshown = zskipped = 0;
+	zcaps_gen = zcaps_seen = 0;
+}
+
+/* main thread, after the pipeline is in NULL */
+static void zc_stop(void)
+{
+	g_mutex_lock(&zlock);
+	if (zpend) gst_buffer_unref(zpend);
+	zpend = NULL;
+	g_mutex_unlock(&zlock);
+	if (last_buf) gst_buffer_unref(last_buf);
+	last_buf = NULL;
+	if (!vsurf) return;
+	if (getenv("MILUX_VIDEOS_STATS")) fprintf(stderr, "milux-videos: zero copy: %llu frames shown, %llu replaced before shown\n", zshown, zskipped);
+	esurf_drop();
+	gtex_drop();
+	if (vfb) zwp_linux_dmabuf_feedback_v1_destroy(vfb);
+	vfb = NULL;
+	wp_viewport_destroy(vvp);
+	wl_subsurface_destroy(vss);
+	wl_surface_destroy(vsurf);
+	vsurf = NULL; vss = NULL; vvp = NULL;
+	zbufs_drop();
+	if (fb_table) munmap(fb_table, fb_table_size);
+	fb_table = NULL;
+	vw = vh = 0;
+	vmode = VM_NONE;
+}
+
+/* ---------- the video sink bin: identity ! ([queue ! appsink] | [queue ! nb12glconvert ! queue ! glimagesink] |
+ * glimagesink) ---------- */
 static GstElement *mkqueue(int n)
 {
 	GstElement *q = gst_element_factory_make("queue", NULL);
@@ -1024,9 +1607,70 @@ static GstElement *mkqueue(int n)
 	return q;
 }
 
+static GstElement *make_glsink(void)
+{
+	GstElement *s = gst_element_factory_make("glimagesink", NULL);
+	if (s) gst_object_ref_sink(s);
+	return s;
+}
+
+/* zero-copy branch: ident ! queue(3) ! appsink, replacing glimagesink (runs in the streaming thread, on the
+ * caps event, before anything reached the sink) */
+static int set_branch_zc(int hw)
+{
+	if (hw) {
+		if (!vsurf) return 0;
+		zq = mkqueue(3);        /* the VDE decodes ahead while the sink waits for the clock */
+		zsink = gst_element_factory_make("appsink", NULL);
+		if (!zq || !zsink) {
+			if (zq) gst_object_unref(zq);
+			if (zsink) gst_object_unref(zsink);
+			zq = zsink = NULL;
+			return 0;
+		}
+		GstCaps *c = gst_caps_from_string(NB12_CAPS);
+		g_object_set(zsink, "caps", c, "sync", !getenv("MILUX_VIDEOS_NOSYNC"), "qos", TRUE, "max-lateness", (gint64)(20 * GST_MSECOND),
+			"enable-last-sample", FALSE, "max-buffers", 1, "drop", FALSE, "wait-on-eos", FALSE, NULL);
+		gst_caps_unref(c);
+		GstAppSinkCallbacks cb = { 0 };
+		cb.new_sample = z_sample;
+		cb.new_preroll = z_preroll;
+		gst_app_sink_set_callbacks(GST_APP_SINK(zsink), &cb, NULL, NULL);
+		GstPad *p = gst_element_get_static_pad(zsink, "sink");
+		gst_pad_add_probe(p, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, zsink_probe, NULL, NULL);
+		gst_object_unref(p);
+		GstElement *old = vsink;
+		gst_element_unlink(ident, old);
+		gst_bin_remove(GST_BIN(vbin), old);
+		gst_element_set_state(old, GST_STATE_NULL);
+		vsink = NULL;
+		gst_object_unref(old);
+		gst_bin_add_many(GST_BIN(vbin), zq, zsink, NULL);
+		gst_element_link_many(ident, zq, zsink, NULL);
+		gst_element_sync_state_with_parent(zsink);
+		gst_element_sync_state_with_parent(zq);
+		used_hw = 1;
+	} else {
+		GstElement *g = make_glsink();
+		if (!g) return 0;
+		gst_element_unlink_many(ident, zq, zsink, NULL);
+		gst_bin_remove_many(GST_BIN(vbin), zq, zsink, NULL);
+		gst_element_set_state(zq, GST_STATE_NULL);
+		gst_element_set_state(zsink, GST_STATE_NULL);
+		zq = zsink = NULL;
+		vsink = g;
+		gst_bin_add(GST_BIN(vbin), g);
+		gst_element_link(ident, g);
+		gst_element_sync_state_with_parent(g);
+	}
+	branch_hw = hw;
+	return 1;
+}
+
 static void set_branch(int hw)
 {
 	if (hw == branch_hw) return;
+	if (zsink || (hw && vsurf)) { if (set_branch_zc(hw)) return; if (zsink) return; }
 	if (hw) {
 		/* queue(4) before the convert: the VDE decodes the next frame while the GPU converts this one
 		 * (1440p30 dropped 121 of 141 frames without it); queue(3) after it lets decoding run ahead
@@ -1111,7 +1755,7 @@ static GstElement *make_vbin(void)
 {
 	GstElement *bin = gst_bin_new("milux-vsink");
 	ident = gst_element_factory_make("identity", NULL);
-	vsink = gst_element_factory_make("glimagesink", NULL);
+	vsink = make_glsink();
 	if (!ident || !vsink) return NULL;
 	g_object_set(ident, "silent", TRUE, NULL);
 	gst_bin_add_many(GST_BIN(bin), ident, vsink, NULL);
@@ -1125,7 +1769,37 @@ static GstElement *make_vbin(void)
 	gst_object_unref(srcp);
 	branch_hw = 0;
 	nbinq = nbconv = nbqueue = NULL;
+	zq = zsink = NULL;
 	return bin;
+}
+
+/* The sound server's own rate (pactl info, once): when it is 48 kHz (the Mi Pad's codec link is fixed at 48 kHz)
+ * we resample and downmix here, which cost less in total than PulseAudio doing it (44.1 kHz AAC: PulseAudio
+ * ~12 % of a core resampling vs ~5 % without, our audioresample quality 2 within the noise). 0 = unknown: leave it. */
+static int server_rate(void)
+{
+	static int rate = -1;
+	if (rate >= 0) return rate;
+	rate = 0;
+	FILE *p = popen("pactl info 2>/dev/null", "re");
+	if (!p) return 0;
+	char l[256];
+	while (fgets(l, sizeof l, p)) {
+		char *s = strstr(l, "Default Sample Specification:");
+		char *hz = s ? strstr(s, "Hz") : NULL;
+		if (hz) { char *b = hz; while (b > s && isdigit((unsigned char)b[-1])) b--; rate = atoi(b); }
+	}
+	pclose(p);
+	return rate;
+}
+
+static GstElement *make_afilter(void)
+{
+	int r = server_rate();
+	if (r <= 0 || getenv("MILUX_VIDEOS_NO_AFILTER")) return NULL;
+	char d[160];
+	snprintf(d, sizeof d, "audioconvert ! audioresample quality=2 ! capsfilter caps=audio/x-raw,rate=%d,channels=2", r);
+	return gst_parse_bin_from_description(d, TRUE, NULL);
 }
 
 static void set_hw_rank(int on)
@@ -1149,6 +1823,13 @@ static int init_gst(void)
 		}
 		gst_object_unref(nf);
 	}
+	zc_off = getenv("MILUX_VIDEOS_NOZC") != NULL;
+	zc_noscan = getenv("MILUX_VIDEOS_NOSCANOUT") != NULL;
+	zdebug = getenv("MILUX_VIDEOS_DEBUG") != NULL;
+	if (!zc_off && dmabuf_mgr && vporter) {   /* our own branch takes the decoder's NB12 output directly */
+		if (nb12_caps) gst_caps_unref(nb12_caps);
+		nb12_caps = gst_caps_from_string(NB12_CAPS);
+	}
 	if (!nb12_caps) hw_off = 1;
 	gldisp = GST_GL_DISPLAY(gst_gl_display_wayland_new_with_display(dpy));
 	gst_ready = 1;
@@ -1169,7 +1850,7 @@ struct wl_egl_window *wl_egl_window_create(struct wl_surface *s, int w, int h)
 	static struct wl_egl_window *(*real)(struct wl_surface *, int, int);
 	if (!real) real = (struct wl_egl_window *(*)(struct wl_surface *, int, int))dlsym(RTLD_NEXT, "wl_egl_window_create");
 	if (!real) return NULL;
-	if (s != surf && gl_scale > 1 && vporter) {
+	if (s != surf && s != vsurf && gl_scale > 1 && vporter) {
 		g_mutex_lock(&gl_vp_lock);
 		if (gl_vp) wp_viewport_destroy(gl_vp);
 		gl_vp = wp_viewporter_get_viewport(vporter, s);
@@ -1278,15 +1959,16 @@ static void apply_toplevel(void);
 /* MILUX_VIDEOS_STATS=1: frames rendered/dropped by the video sink, on stderr at the end */
 static void print_stats(void)
 {
-	if (!getenv("MILUX_VIDEOS_STATS") || !vsink) return;
+	if (!getenv("MILUX_VIDEOS_STATS") || (!vsink && !zsink)) return;
 	GstElement *inner = NULL;
 	GstStructure *st = NULL;
-	g_object_get(vsink, "sink", &inner, NULL);
+	if (zsink) inner = gst_object_ref(zsink);
+	else g_object_get(vsink, "sink", &inner, NULL);
 	if (inner) { g_object_get(inner, "stats", &st, NULL); gst_object_unref(inner); }
 	guint64 r = 0, d = 0;
 	if (st) { gst_structure_get_uint64(st, "rendered", &r); gst_structure_get_uint64(st, "dropped", &d); gst_structure_free(st); }
 	fprintf(stderr, "milux-videos: %s: rendered %llu, dropped %llu (%s)\n", cur_name,
-		(unsigned long long)r, (unsigned long long)d, used_hw ? "hardware" : "software");
+		(unsigned long long)r, (unsigned long long)d, zsink ? "hardware, zero copy" : used_hw ? "hardware" : "software");
 }
 
 static void stop_player(void)
@@ -1300,8 +1982,10 @@ static void stop_player(void)
 	bus = NULL;
 	busfd.fd = -1;
 	gst_object_unref(pipe_);
+	if (vsink) gst_object_unref(vsink);
 	gl_vp_drop();
-	pipe_ = vbin = ident = vsink = nbinq = nbconv = nbqueue = NULL;
+	pipe_ = vbin = ident = vsink = nbinq = nbconv = nbqueue = zq = zsink = NULL;
+	zc_stop();
 	branch_hw = 0;
 	set_inhibit(0);
 	destroy_panels();
@@ -1324,6 +2008,7 @@ static int start_player(const char *path, long long at_ms)
 	pipe_hw = !hw_off && !sw_retry;
 	gl_scale = getenv("MILUX_VIDEOS_LOWRES") || !vporter ? 1 : S;
 	set_hw_rank(pipe_hw);
+	if (pipe_hw) zc_start();
 
 	pipe_ = gst_element_factory_make("playbin", NULL);
 	vbin = make_vbin();
@@ -1331,6 +2016,10 @@ static int start_player(const char *path, long long at_ms)
 	gchar *uri = gst_filename_to_uri(path, NULL);
 	/* video | audio | soft-volume; no subtitles/deinterlace/colorbalance (they would force system memory) */
 	g_object_set(pipe_, "uri", uri, "video-sink", vbin, "flags", 0x1 | 0x2 | 0x10, NULL);
+	/* with our filter, playsink's own audioconvert ! audioresample goes (native-audio): it negotiated the
+	 * stream back to the source rate after the filter, and resamples at quality 4 */
+	GstElement *af = make_afilter();
+	if (af) g_object_set(pipe_, "audio-filter", af, "flags", 0x1 | 0x2 | 0x10 | 0x20, NULL);
 	g_free(uri);
 	GstContext *ctx = gst_context_new(GST_GL_DISPLAY_CONTEXT_TYPE, TRUE);
 	gst_context_set_gl_display(ctx, gldisp);
@@ -1732,11 +2421,15 @@ static void ctl_draw(void)
 {
 	if (!panels_ok) return;            /* until the video sub-surface exists */
 	ctl_layout();
+	int bub = bubble[0] && now_ms() < bubble_until;
+	/* scan-out cannot show our panels: the video goes to GL before they appear, back after they left */
+	if (ctl_visible || bub) video_overlay(1);
 	if (ctl_visible) { draw_top(); draw_bot(); }
 	else { panel_hide(&panels[P_TOP]); panel_hide(&panels[P_BOT]); }
-	if (bubble[0] && now_ms() < bubble_until) draw_bubble();
+	if (bub) draw_bubble();
 	else { bubble[0] = 0; panel_hide(&panels[P_BUB]); }
 	wl_surface_commit(surf);              /* sub-surface positions apply on the parent's commit */
+	if (!ctl_visible && !bub) video_overlay(0);
 	ctl_dirty = 0;
 }
 
@@ -2250,6 +2943,7 @@ static void xs_configure(void *d, struct xdg_surface *x, uint32_t s)
 	}
 	if (mode == M_PLAYER) {
 		if (first || resized) apply_toplevel();
+		if (resized && vsurf) { vgeom_dirty = 1; video_redraw(); }
 		if (resized && vsink) {
 			gl_vp_size();
 			set_render_rect(GST_VIDEO_OVERLAY(vsink));
@@ -2290,6 +2984,8 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
 	else if (!strcmp(iface, wl_output_interface.name) && !output) { output = wl_registry_bind(r, name, &wl_output_interface, ver < 2 ? ver : 2); wl_output_add_listener(output, &out_l, NULL); }
 	else if (!strcmp(iface, wp_viewporter_interface.name)) vporter = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
 	else if (!strcmp(iface, zwp_idle_inhibit_manager_v1_interface.name)) inhib_mgr = wl_registry_bind(r, name, &zwp_idle_inhibit_manager_v1_interface, 1);
+	else if (!strcmp(iface, zwp_linux_dmabuf_v1_interface.name) && ver >= 4) dmabuf_mgr = wl_registry_bind(r, name, &zwp_linux_dmabuf_v1_interface, 4);
+	else if (!strcmp(iface, wp_single_pixel_buffer_manager_v1_interface.name)) spb_mgr = wl_registry_bind(r, name, &wp_single_pixel_buffer_manager_v1_interface, 1);
 }
 static void reg_remove(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
 static const struct wl_registry_listener reg_l = { reg_global, reg_remove };
@@ -2474,17 +3170,19 @@ int main(int argc, char **argv)
 			if (bubble[0]) DL(bubble_until);
 			if (ctl_visible && want_play) DL(pos_tick);
 			if (want_play) DL(resume_tick);
+			if (want_play && zsink) DL(hint_tick);
 		}
 		int timeout = dl < 0 ? -1 : dl > t ? (int)(dl - t) : 0;
 
-		struct pollfd pf[5] = { { wfd, POLLIN, 0 }, { sfd, POLLIN, 0 }, { scan_fd, POLLIN, 0 }, { busfd.fd, POLLIN, 0 }, { thfd, POLLIN, 0 } };
-		int n = poll(pf, 5, timeout);
+		struct pollfd pf[6] = { { wfd, POLLIN, 0 }, { sfd, POLLIN, 0 }, { scan_fd, POLLIN, 0 }, { busfd.fd, POLLIN, 0 }, { thfd, POLLIN, 0 }, { zfd, POLLIN, 0 } };
+		int n = poll(pf, 6, timeout);
 		if (n > 0 && (pf[4].revents & POLLIN)) { char tb[1024]; while (read(thfd, tb, sizeof tb) > 0) {} theme_load(); dirty = 1; }
 		if (n > 0 && (pf[0].revents & POLLIN)) { if (wl_display_read_events(dpy) < 0) break; }
 		else wl_display_cancel_read(dpy);
 		if (n > 0 && (pf[0].revents & (POLLERR | POLLHUP))) break;
 		if (wl_display_dispatch_pending(dpy) < 0) break;
 		if (n > 0 && scan_fd >= 0 && (pf[2].revents & (POLLIN | POLLHUP | POLLERR))) scan_read();
+		if (n > 0 && zfd >= 0 && (pf[5].revents & POLLIN)) zc_take();
 		if (bus) pump_bus();
 		if (n > 0 && (pf[1].revents & POLLIN)) {
 			struct signalfd_siginfo si;
@@ -2510,6 +3208,7 @@ int main(int argc, char **argv)
 			}
 			if (bubble[0] && t >= bubble_until) ctl_dirty = 1;
 			if (want_play && t >= resume_tick) { resume_tick = t + 10000; if (started) save_resume(); }
+			power_hint(t);
 		}
 	}
 	stop_player();

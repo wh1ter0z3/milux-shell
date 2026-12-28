@@ -1,15 +1,15 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-videos
 pkgver=0.1
-pkgrel=6
+pkgrel=8
 pkgdesc="MiLux video player: touch library and player, hardware H.264 through milux-video"
 url="https://postmarketos.org"
 arch="all"
 license="GPL-3.0-or-later"
-# hardware H.264 needs a device's GStreamer path, e.g. milux-video (nb12glconvert: Tegra VDE frames -> GL) in
-# milux-pmaports, pulled in by the device meta-package; without it everything decodes in software
+# hardware H.264 needs a device's GStreamer path (Tegra VDE NB12 output, shown zero copy; milux-video's nb12glconvert is the
+# fallback), pulled in by the device meta-package from milux-pmaports; without it everything decodes in software
 depends="font-dejavu gst-plugins-base gst-plugins-good gst-libav"
-makedepends="wayland-dev wayland-protocols libxkbcommon-dev stb gstreamer-dev gst-plugins-base-dev"
+makedepends="wayland-dev wayland-protocols libxkbcommon-dev stb gstreamer-dev gst-plugins-base-dev mesa-dev"
 options="!check"
 source="milux-videos.c Makefile milux-videos.desktop milux-videos.svg sxmo-mimeapps.list"
 builddir="$srcdir"
@@ -21,9 +21,10 @@ build() {
 package() {
 	make DESTDIR="$pkgdir" PREFIX=/usr install
 }
+
 sha512sums="
-46d4e87153fff5afd89509896f3d763b61aeb78f2120ce47d82d2f96895a2eebdf0f4bab3fea2878e3b20fa395c2cbd0a27ebf579c47ac35b644aff0af5f9f02  milux-videos.c
-b291e7cbf6824794cbef7a159956c0c653c41907d31443dcaf2dea4bd5a114b9f64e8e414acf35d412b131dad31ca15c80b411dbc9c02aee7476e7241cab2e5a  Makefile
+9c9da8c0900258582ec2b23d5a0be082f3f477bddc107b14778d43c383e71cccc538d99ce127350c4b02c0b37d469fab1d64e58983223bd5fc6f54cfb64488d2  milux-videos.c
+1b0e702a72bb91b76fb2371d8ebb7bb55204722e7e65209d178f70ccf0796da00c9d2506222e9021678442187dae912d9a154eab390c204ba6b0d819da831504  Makefile
 74fd5c526c3a4a1c2129c1621b844862ba5bb82341dfc4a1a902cba06794d777b6e83dddd7116a2933d2ae4e9a0ab48b324e250df12c13863ebd8cb5dd79933e  milux-videos.desktop
 56ab10f04bf82280b0fc1e876ef60aa7d25683d1d46b1a40d56adbf7aa63458bbc1b1ec828f0247869a3f51b91a323b6600ec51e489646669e17d205cbb5d842  milux-videos.svg
 332b6e2d3f425dffeb6b7c4998b9194ac2ce4a7b66ab91224f7282cd79959319d86247c9d24707214bf1225d15a798691f9a661f41e5442c9f622c37aa5f5f39  sxmo-mimeapps.list

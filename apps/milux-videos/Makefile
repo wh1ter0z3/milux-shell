@@ -7,12 +7,14 @@ override CFLAGS += -std=gnu99 -Wall -Wextra -Wno-unused-function -Wno-sign-compa
 PKG_CONFIG ?= pkg-config
 WL_PROTO := $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)
 WL_SCANNER := $(shell $(PKG_CONFIG) --variable=wayland_scanner wayland-scanner)
-PKGS := wayland-client xkbcommon gstreamer-1.0 gstreamer-video-1.0 gstreamer-gl-1.0
+PKGS := wayland-client wayland-egl egl glesv2 xkbcommon gstreamer-1.0 gstreamer-video-1.0 gstreamer-gl-1.0 \
+	gstreamer-app-1.0 gstreamer-allocators-1.0
 override CFLAGS += $(shell $(PKG_CONFIG) --cflags $(PKGS))
 LIBS := $(shell $(PKG_CONFIG) --libs $(PKGS)) -lm
 LDFLAGS += -Wl,--export-dynamic-symbol=wl_egl_window_create
 PROTOS := $(WL_PROTO)/stable/xdg-shell/xdg-shell.xml $(WL_PROTO)/stable/viewporter/viewporter.xml \
-	$(WL_PROTO)/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml
+	$(WL_PROTO)/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml \
+	$(WL_PROTO)/stable/linux-dmabuf/linux-dmabuf-v1.xml $(WL_PROTO)/staging/single-pixel-buffer/single-pixel-buffer-v1.xml
 GEN_H := $(patsubst %.xml,%-client-protocol.h,$(notdir $(PROTOS)))
 GEN_C := $(patsubst %.xml,%-protocol.c,$(notdir $(PROTOS)))
 
