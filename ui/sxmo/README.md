@@ -8,7 +8,8 @@ milux-pmaports (device-xiaomi-mocha).
 
 - (optional, no longer used) `mocha-touchbar` + `touchbar.sway`: a bottom tap bar. Replaced by the navigation keys. Bottom bar with 8 tap buttons: Menu, Apps, Keys, Vol −/+, Radio, Books, Close. It resizes on rotation.
 - Gestures (lisgd): the user must be in the `input` group (`sudo addgroup $USER input`, then log in again).
-  - Swipe down from the top edge: the MiLux quick settings panel (`milux-home --quick open`; the Sxmo menu if milux-home is not running). Swipe up from the top edge closes it.
+  - Swipe down from the top edge (one or two fingers): the MiLux quick settings panel (`milux-home --quick open`). Swipe up from the top edge closes it. The corner swipes no longer open Sxmo's system / scripts menus.
+- Keys (`milux-navkeys`, one resident shell): Power tap = screen off/on (at once on release), Power hold = the MiLux power menu (`milux-home --power`: power off, restart, lock; restart to bootloader with developer options on); left key hold = the MiLux app menu (`milux-home --appmenu`: full screen, keyboard, close app). No Sxmo (bemenu) menu is reachable from keys or gestures.
   - Swipe up from the bottom edge: keyboard.
   - Swipe from the left or right edges: switch workspace.
   - Slide along the right edge: volume.

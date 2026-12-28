@@ -52,13 +52,6 @@ sxmo_jobs.sh stop idle_locker
 
 wait
 
-case "$SXMO_WM" in
-	sway)
-		if command -v peanutbutter > /dev/null; then
-			peanutbutter --font Sxmo --statuscommand sxmo_hook_lockstatusbar.sh && sxmo_hook_statusbar.sh state_change &
-		fi
-		;;
-esac
-
+# MiLux: no Sxmo lock screen (peanutbutter); the MiLux PIN lock below
 # MiLux PIN lock: ask the PIN once the screen has been off for the grace period
 milux-lockctl screenoff

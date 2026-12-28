@@ -1,12 +1,21 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 psigod
-# milux-navkeys: the navigation keys below the screen (MILUX_NAVKEYS_INPUT: Home, the left key, Back), Android style.
-#   Home  tap: closes Recents / the quick settings, leaves fullscreen, else the first empty workspace (home screen)
-#         hold: fullscreen on/off for the current app
-#   left  tap: Recents (milux-home), a second tap closes it;  hold: the app menu
-#   Back  tap: closes Recents / the quick settings / the on-screen keyboard, else the app's back (XF86Back)
+# milux-navkeys: the navigation keys below the screen (MILUX_NAVKEYS_INPUT: Home, the left key, Back) and the Power
+# key, Android style.
+#   Home  tap: closes Recents / the quick settings / a menu, leaves fullscreen, else the first empty workspace (home
+#         screen);  hold: fullscreen on/off for the current app
+#   left  tap: Recents (milux-home), a second tap closes it;  hold: the app menu (milux-home --appmenu: full screen,
+#         keyboard, close app)
+#   Back  tap: closes Recents / the quick settings / a menu / the on-screen keyboard, else the app's back (XF86Back)
 #         hold: closes the app
+#   Power tap: screen off / on (Sxmo's powerbutton_one, at once on release: Sxmo's multikey waited 0.3 s for more
+#         presses);  hold (MILUX_POWER_HOLD, 0.5 s): the power menu (milux-home --power: power off, restart, lock),
+#         while the screen is on and unlocked (not under the PIN lock); with the screen off a hold just wakes it. A tap within POWER_BOUNCE of
+#         the last one is ignored (one press on the Mi Pad 1 often arrives twice: Sxmo saw "powerbutton_two").
+#         The Power key is bound on the device Sxmo binds it on (SXMO_POWER_BUTTON, from the device profile) and on
+#         any device; when this ends, Sxmo's own binding (multikey) comes back. sxmo_swayinitconf.sh rebinds it at
+#         sway start (a race with this script) and on reload: seeing that binding fire makes us take it back.
 # A hold fires after HOLD (0.5 s) while the key is still down, a tap on release. While a menu is open (bemenu, sway
 # mode "menu") the press closes it (navkeys.sway's menu-mode bindings) and the release, back in the default mode,
 # arrives here without its press and does nothing.
@@ -19,19 +28,45 @@
 # press also asks MILUX_BOOST_FIFO for the CPU and memory boost, so the action and its first frames are not drawn at
 # the clock floor. Costs one ash and one swaymsg (~3 MB RSS, mostly shared).
 . /usr/share/milux-shell/device.sh
-[ -n "${MILUX_NAVKEYS_INPUT:-}" ] || exit 0
 R=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 exec 9> "$R/milux-navkeys.lock"
 flock -n 9 || exit 0                           # one instance
 HOLD=${MILUX_NAVKEYS_HOLD:-50}                  # centiseconds
+PHOLD=${MILUX_POWER_HOLD:-50}
+POWER_BOUNCE=40
+# the Power key's device: Sxmo's device profile (not in our environment when started outside the Sxmo session)
+if [ -z "${SXMO_POWER_BUTTON+x}" ]; then
+	_d=${SXMO_DEVICE_NAME:-$(tr -c '\0[:alnum:].,-' '_' < /proc/device-tree/compatible 2>/dev/null | tr '\0' '\n' | head -n 1)}
+	_p=$(command -v "sxmo_deviceprofile_$_d.sh" 2>/dev/null) && . "$_p"
+fi
+PWR=${SXMO_POWER_BUTTON:-}
 BF=${MILUX_BOOST_FIFO:-}
 JQ=/usr/share/milux-shell/sxmo/home.jq
 LX=/usr/libexec/milux-shell
 VIB=${SXMO_VIBRATE_DEV:-/dev/input/by-path/platform-7000c000.i2c-event}
 NK="--input-device=$MILUX_NAVKEYS_INPUT --no-repeat"
 
-# the bindings: ours while this runs, the scripts' (navkeys.sway) again when it ends
+# the bindings: ours while this runs, the scripts' (navkeys.sway) and Sxmo's (Power) again when it ends
+bind_power() {
+	for d in ${PWR:+"--input-device=$PWR"} ""; do
+		if [ "$1" = nop ]; then
+			swaymsg -q -- bindsym --locked --no-repeat $d XF86PowerOff nop navkey power press
+			swaymsg -q -- bindsym --locked --release $d XF86PowerOff nop navkey power release
+		else
+			swaymsg -q -- unbindsym --locked --release $d XF86PowerOff
+			if [ -n "$d" ]; then
+				swaymsg -q -- bindsym --locked $d XF86PowerOff exec sxmo_multikey.sh powerbutton powerbutton_one powerbutton_two powerbutton_three
+			elif [ -n "$PWR" ]; then
+				swaymsg -q -- unbindsym --locked XF86PowerOff
+			else
+				swaymsg -q -- bindsym --locked XF86PowerOff exec sxmo_hook_inputhandler.sh powerbutton_one
+			fi
+		fi
+	done 2>/dev/null
+}
 bind() {
+	bind_power "$1"
+	[ -n "${MILUX_NAVKEYS_INPUT:-}" ] || return 0
 	for k in Home:home XF86MenuKB:left XF86Back:back; do
 		s=${k%%:*} n=${k#*:}
 		if [ "$1" = nop ]; then
@@ -52,15 +87,36 @@ open() { [ -e "$R/milux-$1.open" ]; }
 
 home() {
 	open recents && milux-home --recents close 2>/dev/null   # then home as usual
+	if open menu; then milux-home --power close 2>/dev/null; milux-home --appmenu close 2>/dev/null; return; fi
 	if open quick; then milux-home --quick close 2>/dev/null; return; fi
 	c=$(swaymsg -t get_tree | jq -r -f "$JQ") && [ -n "$c" ] && swaymsg -q -- "$c"
+}
+menu_close() { milux-home --power close 2>/dev/null; milux-home --appmenu close 2>/dev/null; }
+# Power: the screen on/off goes through Sxmo's input hook (it knows the lock states and the camera app)
+ptap() {
+	now
+	[ $((up - plast)) -lt $POWER_BOUNCE ] && return
+	plast=$up
+	open menu && menu_close
+	bg sxmo_hook_inputhandler.sh powerbutton_one
+}
+phold() {
+	read -r st < "$R/sxmo.state" 2>/dev/null
+	if [ "${st:-unlock}" = unlock ]; then
+		pgrep -x milux-lock >/dev/null && return   # the PIN lock covers every overlay: no menu behind it
+		buzz
+		milux-home --power toggle 2>/dev/null
+	else ptap                                  # screen off or locked: just wake it
+	fi
 }
 tap() {
 	case $1 in
 	home) home ;;
-	left) milux-home --recents toggle 2>/dev/null || bg sxmo_wmmenu.sh windowswitcher ;;
+	left) if open menu; then menu_close; else milux-home --recents toggle 2>/dev/null; fi ;;
+	power) ptap ;;
 	back)
-		if open recents; then milux-home --recents close 2>/dev/null
+		if open menu; then menu_close
+		elif open recents; then milux-home --recents close 2>/dev/null
 		elif open quick; then milux-home --quick close 2>/dev/null
 		elif [ "$(cat "$R/wvkbd.visible" 2>/dev/null)" = 1 ] && pkill -USR1 -x wvkbd-mobintl; then :
 		else bg wtype -k XF86Back
@@ -70,9 +126,11 @@ tap() {
 hold() {
 	case $1 in
 	home) swaymsg -q fullscreen toggle ;;
-	left) bg sxmo_appmenu.sh applications ;;
+	left) open recents && milux-home --recents close 2>/dev/null; milux-home --appmenu toggle 2>/dev/null ;;
+	power) phold ;;
 	back)
-		if open recents; then milux-home --recents close 2>/dev/null
+		if open menu; then menu_close
+		elif open recents; then milux-home --recents close 2>/dev/null
 		elif open quick; then milux-home --quick close 2>/dev/null
 		else bg sxmo_killwindow.sh
 		fi ;;
@@ -82,23 +140,27 @@ hold() {
 # key: the key down (one at a time; another press takes over), t0: when, done: its hold already ran, so its release
 # does nothing
 listen() {
-	key= t0=0 done=
+	key= t0=0 done= plast=-1000
 	while :; do
 		if [ -n "$key" ] && [ -z "$done" ]; then
-			now; r=$((t0 + HOLD - up))
+			now; h=$HOLD; [ "$key" = power ] && h=$PHOLD; r=$((t0 + h - up))
 			if [ "$r" -le 0 ]; then hold "$key"; done=1; continue; fi
 			[ "$r" -lt 10 ] && r=0.0$r || r=$((r / 100)).$((r % 100 / 10))$((r % 10))
 			read -r -t "$r" ev || { [ $? -gt 128 ] && continue; return; }   # timeout: the hold; EOF: sway gone
 		else
 			read -r ev || return
 		fi
-		case $ev in *'navkey '*) ;; *) continue ;; esac
+		case $ev in
+		*'navkey '*) ;;
+		*'multikey.sh powerbutton'*|*'inputhandler.sh powerbutton'*) bind_power nop; continue ;;   # Sxmo took it back
+		*) continue ;;
+		esac
 		ev=${ev#*navkey } ev=${ev%%\"*}
 		k=${ev%% *} s=${ev#* }
 		case $s in
 		press)
 			now; key=$k t0=$up done=
-			boost; buzz ;;
+			boost; [ "$k" = power ] || buzz ;;
 		release) [ "$k" = "$key" ] || continue; [ -n "$done" ] || tap "$k"; key= ;;
 		esac
 	done

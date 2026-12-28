@@ -46,7 +46,7 @@ wlr-gamma-control-unstable-v1-client-protocol.h:
 wlr-gamma-control-unstable-v1-protocol.c:
 	$(WL_SCANNER) private-code $(GAMMA) $@
 
-milux-home: milux-home.c quick.c osd.c recents.c gesture.c milux-device.h $(GEN)
+milux-home: milux-home.c quick.c osd.c recents.c menu.c gesture.c milux-device.h $(GEN)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -I. -o $@ milux-home.c wlr-layer-shell-unstable-v1-protocol.c xdg-shell-protocol.c \
 		viewporter-protocol.c wlr-screencopy-unstable-v1-protocol.c alpha-modifier-v1-protocol.c $(LDFLAGS) $(LIBS)
 

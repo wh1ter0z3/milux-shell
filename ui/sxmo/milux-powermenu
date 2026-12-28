@@ -1,14 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 psigod
-# milux-powermenu: the power menu (Power pressed three times): lock, reboot, reboot to the stock
-# bootloader's fastboot (for recovery/flashing), power off. Each destructive choice asks to confirm.
-. sxmo_common.sh
-confirm() { printf "No\nYes\n" | sxmo_dmenu.sh -p "$1?" | grep -q Yes; }
-choice=$(printf "Lock\nReboot\nReboot to fastboot\nPower off\nCancel\n" | sxmo_dmenu.sh -p "Power")
-case "$choice" in
-	Lock) sxmo_state.sh set lock ;;
-	Reboot) confirm Reboot && sxmo_power.sh reboot ;;
-	"Reboot to fastboot") confirm "Reboot to fastboot" && sudo -n systemctl reboot --reboot-argument=bootloader ;;
-	"Power off") confirm "Power off" && sxmo_power.sh poweroff ;;
-esac
+# milux-powermenu [open|close|toggle]: the power menu (power off, restart, lock; restart to the bootloader with
+# developer options on), drawn by milux-home: a small animated card opened by a signal (no process stays, no RAM
+# while closed). Holding Power opens it (milux-navkeys). Kept for scripts and old bindings.
+exec milux-home --power "${1:-open}"

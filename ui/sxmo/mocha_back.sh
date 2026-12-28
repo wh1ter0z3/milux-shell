@@ -14,7 +14,8 @@ case $1 in
 press) buzz; now > "$T" ;;
 release|back)
 	if [ "$1" = back ]; then t0=$(now); else t0=$(cat "$T" 2>/dev/null || now); rm -f "$T"; fi
-	if pgrep -x bemenu >/dev/null; then pkill -x bemenu
+	if [ -e "$XDG_RUNTIME_DIR/milux-menu.open" ]; then milux-home --power close; milux-home --appmenu close
+	elif pgrep -x bemenu >/dev/null; then pkill -x bemenu
 	elif [ -e "$XDG_RUNTIME_DIR/milux-recents.open" ]; then milux-home --recents close
 	elif [ -e "$XDG_RUNTIME_DIR/milux-quick.open" ]; then milux-home --quick close
 	elif d=$(( $(now) - t0 )); [ $d -ge 50 ] && [ $d -lt 300 ]; then sxmo_killwindow.sh

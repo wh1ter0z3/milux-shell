@@ -391,7 +391,9 @@ case "$ACTION" in
 		exit 0
 		;;
 	"powerbutton_three")
-		~/.local/bin/milux-powermenu # mocha: power menu (lock, reboot, fastboot, power off)
+		# MiLux: the power menu. milux-navkeys normally owns the Power key (hold = this menu); this is Sxmo's
+		# multikey binding while it is not running (three presses or a held key)
+		milux-home --power open
 		exit 0
 		;;
 	"voldown_one")
@@ -492,14 +494,13 @@ case "$ACTION" in
 		;;
 	"downtopedge")
 		# MiLux: milux-home's top-edge strip pulls the panel down with the finger (it exists while the flag does);
-		# else the quick settings panel at the end of the swipe, else the Sxmo menu
+		# else the quick settings panel at the end of the swipe (no Sxmo menu)
 		[ -e "$XDG_RUNTIME_DIR/milux-pull" ] && exit 0
-		milux-home --quick open 2>/dev/null && exit 0
-		sxmo_dmenu.sh isopen || sxmo_appmenu.sh "$WMCLASS" "$WMNAME"
+		milux-home --quick open
 		exit 0
 		;;
 	"twodowntopedge")
-		sxmo_hook_quickactions.sh
+		milux-home --quick open # MiLux: the quick settings, not Sxmo's quick-actions menu
 		exit 0
 		;;
 	"uptopedge")
@@ -536,12 +537,8 @@ case "$ACTION" in
 		sxmo_type.sh -k BackSpace
 		exit 0
 		;;
-	"topleftcorner")
-		sxmo_appmenu.sh sys
-		exit 0
-		;;
-	"toprightcorner")
-		sxmo_appmenu.sh scripts
+	"topleftcorner"|"toprightcorner")
+		# MiLux: no Sxmo system / scripts menus (the quick settings and Settings have what users need)
 		exit 0
 		;;
 	"bottomleftcorner")

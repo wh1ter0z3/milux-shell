@@ -178,7 +178,7 @@ static int ranim_step(ranim *a, long long now)       /* 1 while it moves */
 /* ---------- state ---------- */
 typedef struct {
 	long id;
-	int pid, ws, visible, focused;
+	int pid, ws, visible, focused, fs;          /* fs: sway's fullscreen_mode */
 	rect wr;                                   /* the window, logical output coordinates */
 	char app_id[96], title[160];
 } rwin;
@@ -232,9 +232,11 @@ static void rv_window_closed(long id);
 static void rv_window_title(long id, const char *title);
 static void rv_thumbs_clear(void);
 static void rv_thumb_del(long id);
+static void mn_got_tree(const rwin *w, int n);   /* menu.c: the app menu's window */
+static void mn_tree_failed(void);
 
 /* ---------- sway IPC ---------- */
-enum { TQ_SEED, TQ_OPEN, TQ_REFRESH };
+enum { TQ_SEED, TQ_OPEN, TQ_REFRESH, TQ_MENU };
 static struct { int fd; char *b; size_t len, cap; int q[16], qn, backoff; long long retry_at; } SI = { .fd = -1 };
 static long mru[64];
 static int nmru;
@@ -285,12 +287,13 @@ static void si_fail(void)
 {
 	if (SI.fd >= 0) { close(SI.fd); if (debug) fprintf(stderr, "milux-home: recents: sway IPC closed\n"); }
 	SI.fd = -1; SI.len = 0;
-	int open_pending = 0;
-	for (int i = 0; i < SI.qn; i++) open_pending |= SI.q[i] == TQ_OPEN;
+	int open_pending = 0, menu_pending = 0;
+	for (int i = 0; i < SI.qn; i++) { open_pending |= SI.q[i] == TQ_OPEN; menu_pending |= SI.q[i] == TQ_MENU; }
 	SI.qn = 0;
 	SI.backoff = SI.backoff ? (SI.backoff * 2 > 30000 ? 30000 : SI.backoff * 2) : 1000;
 	SI.retry_at = now_ms() + SI.backoff;
 	if (open_pending) rv_tree_failed();
+	if (menu_pending) mn_tree_failed();
 }
 
 static int si_send(uint32_t type, const char *payload)
@@ -364,6 +367,7 @@ static void tree_walk(int node, int ws, int vis, rwin *out, int *n, int depth)
 		w->pid = (int)j_n(node, "pid", 0);
 		w->ws = ws;
 		w->focused = j_n(node, "focused", 0) != 0;
+		w->fs = (int)j_n(node, "fullscreen_mode", 0);
 		w->visible = vis && (j_get(node, "visible") < 0 || j_n(node, "visible", 0) != 0);
 		int r = j_get(node, "rect");
 		w->wr = (rect){ (int)j_n(r, "x", 0), (int)j_n(r, "y", 0), (int)j_n(r, "width", 0), (int)j_n(r, "height", 0) };
@@ -414,6 +418,7 @@ static void si_message(uint32_t type, char *payload)
 		int n = 0;
 		tree_walk(root, -1, 0, w, &n, 0);
 		if (why == TQ_SEED) { for (int i = 0; i < n; i++) mru_back(w[i].id); }
+		else if (why == TQ_MENU) mn_got_tree(w, n);
 		else {
 			for (int i = 0; i < n; i++) mru_back(w[i].id);
 			for (int i = 0; i < nmru; i++) {                  /* forget windows that are gone */

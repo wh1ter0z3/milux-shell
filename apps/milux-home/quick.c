@@ -37,13 +37,17 @@ enum { QE_BRIGHT, QE_VOL, QE_T0, QE_P0 = QE_T0 + QT_N, QE_N = QE_P0 + 4, QE_HDR 
 enum { T_WIFI, T_BT, T_ROT, T_KBD, T_RADIO, T_SHOT, T_THEME, T_SETTINGS, T_EYE, T_READ, T_SENS };
 enum { P_LOCK, P_SLEEP, P_REBOOT, P_OFF };
 enum { I_BRIGHT, I_VOL, I_MUTE, I_WIFI, I_WIFI_OFF, I_BT, I_BT_OFF, I_ROTLOCK, I_ROT, I_KBD, I_RADIO, I_SHOT,
-	I_LOCK, I_SLEEP, I_REBOOT, I_OFF, I_SUN, I_AUTO, I_SETTINGS, I_VOL_LO, I_VOL_MID, I_READ, I_SENS, I_N };
+	I_LOCK, I_SLEEP, I_REBOOT, I_OFF, I_SUN, I_AUTO, I_SETTINGS, I_VOL_LO, I_VOL_MID, I_READ, I_SENS,
+	I_FULL, I_UNFULL, I_CLOSE, I_N };              /* the last three: the app menu (menu.c) */
 static const char *const q_icon_name[I_N] = {
 	"display-brightness", "audio-volume-high", "audio-volume-muted", "network-wireless-signal-excellent",
 	"network-wireless-disabled", "bluetooth-active", "bluetooth-disabled", "rotation-locked", "rotation-allowed",
 	"input-keyboard", "audio-x-generic", "applets-screenshooter", "system-lock-screen", "weather-clear-night",
 	"system-reboot", "system-shutdown", "weather-clear", "night-light", "emblem-system",
-	"audio-volume-low", "audio-volume-medium", "accessories-dictionary", "camera-disabled" };
+	"audio-volume-low", "audio-volume-medium", "accessories-dictionary", "camera-disabled",
+	"view-fullscreen", "view-restore", "window-close" };
+/* Lock (here and in the power menu, menu.c): the PIN lock at once when it is set up (milux-lockctl), screen off */
+#define MN_LOCK_CMD "sleep 0.25; command -v milux-lockctl >/dev/null && milux-lockctl lock; sxmo_state.sh set screenoff"
 
 static struct {
 	int open, closing, S;
@@ -1068,7 +1072,7 @@ static void q_activate(int e, int longpress)
 			"grim -t jpeg \"$f\" && { command -v notify-send >/dev/null && notify-send -t 3000 Screenshot \"$f\"; }");
 		q_run(c);
 		break;
-	case QE_P0 + P_LOCK: q_close(); q_run("sleep 0.3; sxmo_state.sh set lock"); break;
+	case QE_P0 + P_LOCK: q_close(); q_run(MN_LOCK_CMD); break;
 	case QE_P0 + P_SLEEP:
 		q_close();
 		/* logind refuses (the device package sets AllowSuspend=no): suspend directly, running the system-sleep hooks */
@@ -1191,7 +1195,7 @@ static void k_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32
 {
 	(void)d; (void)k; (void)s; (void)t;
 	if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
-	if (rv_key(key)) return;
+	if (mn_key(key) || rv_key(key)) return;
 	if (Q.open && (key == 1 || key == 158 || key == 172)) q_close();
 }
 static void k_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t a, uint32_t b, uint32_t c, uint32_t g) { (void)d; (void)k; (void)s; (void)a; (void)b; (void)c; (void)g; }

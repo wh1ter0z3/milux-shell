@@ -27,6 +27,8 @@
  *
  * Quick settings (quick.c, included below): `milux-home --quick [open|close|toggle]` shows a panel on the
  * OVERLAY layer that exists only while open (it covers Sxmo's bar and blurs/dims what is behind it).
+ * Menus (menu.c): `milux-home --power` / `--appmenu [open|close|toggle]`, the power menu and the app menu, small
+ * animated cards that also exist only while open.
  *
  * Config: ~/.config/milux/home.conf (key=value), re-read on SIGHUP (`milux-home --reload`).
  * Debugging: MILUX_DEBUG=1 (draw/animation timings on stderr), MILUX_SLOW=n (animations n times slower),
@@ -3657,9 +3659,11 @@ static void rc_tick(void)
 
 static void cancel(void);
 static int rv_key(uint32_t key);
+static int mn_key(uint32_t key);
 #include "quick.c"
 #include "osd.c"
 #include "recents.c"
+#include "menu.c"
 #include "gesture.c"
 
 /* ================= input ================= */
@@ -3829,7 +3833,7 @@ static void fling_step(void)
 	dirty_grid = 1;
 }
 
-static int touch_id = -1, touch_q;       /* touch_q: 1 the quick settings panel, 2 the pull-down strip, 3 Recents, 4 the bottom-edge gesture */
+static int touch_id = -1, touch_q;       /* touch_q: 1 the quick settings panel, 2 the pull-down strip, 3 Recents, 4 the bottom-edge gesture, 5 a menu */
 static void t_down(void *d, struct wl_touch *t, uint32_t serial, uint32_t time, struct wl_surface *s, int32_t id, wl_fixed_t x, wl_fixed_t y)
 {
 	(void)d; (void)t; (void)serial;
@@ -3837,9 +3841,11 @@ static void t_down(void *d, struct wl_touch *t, uint32_t serial, uint32_t time, 
 		if (touch_q == 2) pull_cancel();
 		if (touch_q == 3) rv_cancel();
 		if (touch_q == 4) g_cancel();
+		if (touch_q == 5) mn_cancel();
 		if (!touch_q && down && !multi) { multi = 1; if (pressed >= 0) dirty_grid = 1; if (dock_pressed >= 0) dirty_dock = 1; pressed = dock_pressed = -1; }
 		return;
 	}
+	if (mn_owns(s)) { touch_id = id; touch_q = 5; mn_press(wl_fixed_to_double(x), wl_fixed_to_double(y)); return; }
 	if (g_owns(s)) { touch_id = id; touch_q = 4; g_press(wl_fixed_to_double(y)); return; }
 	if (rv_owns(s)) { touch_id = id; touch_q = 3; rv_press(wl_fixed_to_double(x), wl_fixed_to_double(y)); return; }
 	if (pull_owns(s)) { touch_id = id; touch_q = 2; pull_press(wl_fixed_to_double(y)); return; }
@@ -3854,20 +3860,21 @@ static void t_up(void *d, struct wl_touch *t, uint32_t serial, uint32_t time, in
 	(void)d; (void)t; (void)serial; (void)time;
 	if (id != touch_id) return;
 	touch_id = -1;
-	if (touch_q == 4) g_release(); else if (touch_q == 3) rv_release(); else if (touch_q == 2) pull_release(); else if (touch_q) q_release(); else release();
+	if (touch_q == 5) mn_release(); else if (touch_q == 4) g_release(); else if (touch_q == 3) rv_release(); else if (touch_q == 2) pull_release(); else if (touch_q) q_release(); else release();
 }
 static void t_motion(void *d, struct wl_touch *t, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y)
 {
 	(void)d; (void)t; (void)time;
 	if (id != touch_id) return;
-	if (touch_q == 4) g_motion(wl_fixed_to_double(y));
+	if (touch_q == 5) mn_motion(wl_fixed_to_double(x), wl_fixed_to_double(y));
+	else if (touch_q == 4) g_motion(wl_fixed_to_double(y));
 	else if (touch_q == 3) rv_motion(wl_fixed_to_double(x), wl_fixed_to_double(y));
 	else if (touch_q == 2) pull_motion(wl_fixed_to_double(y));
 	else if (touch_q) q_motion(wl_fixed_to_double(x), wl_fixed_to_double(y));
 	else motion(wl_fixed_to_double(x), wl_fixed_to_double(y));
 }
 static void t_frame(void *d, struct wl_touch *t) { (void)d; (void)t; }
-static void t_cancel(void *d, struct wl_touch *t) { (void)d; (void)t; touch_id = -1; if (touch_q == 4) g_cancel(); else if (touch_q == 3) rv_cancel(); else if (touch_q == 2) pull_cancel(); else if (touch_q) q_cancel(); else cancel(); }
+static void t_cancel(void *d, struct wl_touch *t) { (void)d; (void)t; touch_id = -1; if (touch_q == 5) mn_cancel(); else if (touch_q == 4) g_cancel(); else if (touch_q == 3) rv_cancel(); else if (touch_q == 2) pull_cancel(); else if (touch_q) q_cancel(); else cancel(); }
 static void t_shape(void *d, struct wl_touch *t, int32_t id, wl_fixed_t a, wl_fixed_t b) { (void)d; (void)t; (void)id; (void)a; (void)b; }
 static void t_orient(void *d, struct wl_touch *t, int32_t id, wl_fixed_t o) { (void)d; (void)t; (void)id; (void)o; }
 static const struct wl_touch_listener touch_l = { t_down, t_up, t_motion, t_frame, t_cancel, t_shape, t_orient };
@@ -3878,16 +3885,17 @@ static struct wl_surface *p_surf;
 static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y)
 { (void)d; (void)p; (void)s; p_surf = sf; p_on = sf == ui_surf; px_ = wl_fixed_to_double(x); py_ = wl_fixed_to_double(y); }
 static void p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf)
-{ (void)d; (void)p; (void)s; (void)sf; p_on = 0; p_surf = NULL; if (down) cancel(); if (Q.down) q_cancel(); if (RV.down) rv_cancel(); }
+{ (void)d; (void)p; (void)s; (void)sf; p_on = 0; p_surf = NULL; if (down) cancel(); if (Q.down) q_cancel(); if (RV.down) rv_cancel(); if (MN.down) mn_cancel(); }
 static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
 	(void)d; (void)p; (void)t; px_ = wl_fixed_to_double(x); py_ = wl_fixed_to_double(y);
-	if (rv_owns(p_surf)) rv_motion(px_, py_); else if (q_owns(p_surf)) q_motion(px_, py_); else motion(px_, py_);
+	if (mn_owns(p_surf)) mn_motion(px_, py_); else if (rv_owns(p_surf)) rv_motion(px_, py_); else if (q_owns(p_surf)) q_motion(px_, py_); else motion(px_, py_);
 }
 static void p_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t state)
 {
 	(void)d; (void)p; (void)s; (void)t;
 	if (b != 0x110) return;
+	if (mn_owns(p_surf)) { if (state) mn_press(px_, py_); else mn_release(); return; }
 	if (rv_owns(p_surf)) { if (state) rv_press(px_, py_); else rv_release(); return; }
 	if (q_owns(p_surf)) { if (state) q_press(p_surf, px_, py_); else q_release(); return; }
 	if (!p_on) return;
@@ -4097,13 +4105,15 @@ int main(int argc, char **argv)
 	if (argc > 1 && !strcmp(argv[1], "--reload")) return reload_main();
 	if (argc > 1 && !strcmp(argv[1], "--quick")) return quick_main(argc > 2 ? argv[2] : NULL);
 	if (argc > 1 && !strcmp(argv[1], "--recents")) return recents_main(argc > 2 ? argv[2] : NULL);
+	if (argc > 1 && !strcmp(argv[1], "--power")) return menu_main(MN_POWER, argc > 2 ? argv[2] : NULL);
+	if (argc > 1 && !strcmp(argv[1], "--appmenu")) return menu_main(MN_APP, argc > 2 ? argv[2] : NULL);
 	if (argc > 2 && !strcmp(argv[1], "--rotate-cover")) {        /* sxmo's rotnormal / rotright / rotinvert / rotleft */
 		static const char *const r[] = { "rotnormal", "rotright", "rotinvert", "rotleft" };
 		for (int i = 0; i < 4; i++) if (!strcmp(argv[2], r[i])) return home_signal(10 + i);
 		return 2;
 	}
 	if (argc > 1 && !strcmp(argv[1], "--version")) { puts("milux-home " VERSION); return 0; }
-	if (argc > 1 && strcmp(argv[1], "--snapshot")) { fprintf(stderr, "usage: milux-home [--reload | --quick [open|close|toggle] | --recents [open|close|toggle] | --launch file.desktop | --version]\n"); return 2; }
+	if (argc > 1 && strcmp(argv[1], "--snapshot")) { fprintf(stderr, "usage: milux-home [--reload | --quick|--recents|--power|--appmenu [open|close|toggle] | --launch file.desktop | --version]\n"); return 2; }
 
 	const char *h = getenv("HOME");
 	snprintf(homedir, sizeof homedir, "%s", h ? h : "/tmp");
@@ -4240,6 +4250,7 @@ int main(int argc, char **argv)
 		q_flush();
 		rv_flush();
 		osd_flush();
+		mn_flush();
 		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
 		if (wl_display_flush(dpy) < 0 && errno != EAGAIN) { wl_display_cancel_read(dpy); break; }
 
@@ -4254,6 +4265,7 @@ int main(int argc, char **argv)
 		{ int ot = osd_timeout(); if (ot >= 0 && (timeout < 0 || ot < timeout)) timeout = ot; }
 		{ int rt = rc_timeout(); if (rt >= 0 && (timeout < 0 || rt < timeout)) timeout = rt; }
 		{ int vt = rv_timeout(); if (vt >= 0 && (timeout < 0 || vt < timeout)) timeout = vt; }
+		{ int mt = mn_timeout(); if (mt >= 0 && (timeout < 0 || mt < timeout)) timeout = mt; }
 		if (ui_idle()) { int dt = ui_drop_at > t ? (int)(ui_drop_at - t) : 0; if (timeout < 0 || dt < timeout) timeout = dt; }
 		if (ui_buf && busy) { long long st = ui_commit_at + UI_STUCK_MS + 1 - t; int dt = st > 0 ? (int)st : 0; if (timeout < 0 || dt < timeout) timeout = dt; }
 		struct pollfd p[10 + NJOBS + QJN] = { { wfd, POLLIN, 0 }, { tfd, POLLIN, 0 }, { sfd, POLLIN, 0 }, { ifd, POLLIN, 0 } };
@@ -4297,9 +4309,10 @@ int main(int argc, char **argv)
 					bg_dirty = 1; dirty_all = 1;
 					pressed = dock_pressed = -1;
 				} else if (si.ssi_signo == SIGUSR1) {
-					if (si.ssi_int >= 20 && si.ssi_int <= 22) rv_toggle(si.ssi_int - 20);
+					if (si.ssi_int >= 30 && si.ssi_int <= 35) mn_toggle(si.ssi_int >= 33 ? MN_APP : MN_POWER, (si.ssi_int - 30) % 3);
+					else if (si.ssi_int >= 20 && si.ssi_int <= 22) { if (MN.open && (si.ssi_int == 21 || !RV.want)) mn_close(); rv_toggle(si.ssi_int - 20); }
 					else if (si.ssi_int >= 10) rc_start(si.ssi_int - 10);
-					else { if (RV.open || RV.want) rv_toggle(2); q_toggle(si.ssi_int); }
+					else { if (RV.open || RV.want) rv_toggle(2); if (MN.open && si.ssi_int != 2) mn_close(); q_toggle(si.ssi_int); }
 				}
 				else quit = 1;
 			}
@@ -4336,6 +4349,7 @@ int main(int argc, char **argv)
 		}
 		q_tick();
 		rv_tick();
+		mn_tick();
 		la_tick();
 		if (preload_at && now_ms() >= preload_at) preload_apps();
 		rc_tick();
@@ -4354,6 +4368,7 @@ int main(int argc, char **argv)
 	pull_flag(0);
 	q_flag(0);
 	rv_flag(0);
+	mn_flag(0);
 	g_flag(0);
 	return exit_code;
 }

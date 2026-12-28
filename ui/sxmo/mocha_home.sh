@@ -12,6 +12,7 @@ T="$XDG_RUNTIME_DIR/mocha_home.t"
 now() { read -r u _ < /proc/uptime; echo "${u%.*}${u#*.}"; }   # centiseconds (no exec)
 home() {
 	[ -e "$XDG_RUNTIME_DIR/milux-recents.open" ] && milux-home --recents close   # then home as usual
+	if [ -e "$XDG_RUNTIME_DIR/milux-menu.open" ]; then milux-home --power close; milux-home --appmenu close; return; fi
 	if [ -e "$XDG_RUNTIME_DIR/milux-quick.open" ]; then milux-home --quick close; return; fi
 	if pgrep -x bemenu >/dev/null; then pkill -x bemenu; return; fi
 	c=$(swaymsg -t get_tree | jq -r -f /usr/share/milux-shell/sxmo/home.jq) && [ -n "$c" ] && swaymsg -q -- "$c"   # one jq run
