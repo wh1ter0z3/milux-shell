@@ -1554,6 +1554,8 @@ static void btact_done(int tag, int arg, int status, char *out)
 	else snprintf(bt.status, sizeof bt.status, "%s", what[arg >= 0 && arg < 7 ? arg : 0]);
 	if (!status && arg == 3 && PAGE == PG_BT_DEV) pop_page();
 	bt_refresh();
+	/* the status bar's Bluetooth icon (on / connected / off) follows at once */
+	run(NULL, 0, 0, 0, "sxmo_hook_statusbar.sh", "bluetooth", NULL);
 }
 
 static void btscan_done(int tag, int arg, int status, char *out)

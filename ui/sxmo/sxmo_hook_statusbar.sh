@@ -513,6 +513,21 @@ set_updates() {
 	) >/dev/null 2>&1 &
 }
 
+# MiLux: Bluetooth like Android: nothing while off, the Bluetooth icon while on, the connected icon while a
+# device is connected (BlueZ's Powered over D-Bus, ~10 ms; a connection shows up as /sys/class/bluetooth/hci0:N)
+set_bluetooth() {
+	if [ "$(busctl get-property org.bluez /org/bluez/hci0 org.bluez.Adapter1 Powered 2>/dev/null)" != "b true" ]; then
+		sxmobar -d bluetooth-status
+		return
+	fi
+	set -- /sys/class/bluetooth/hci0:*
+	if [ -e "$1" ]; then
+		sxmobar -a bluetooth-status 31 "󰂱"
+	else
+		sxmobar -a bluetooth-status 31 "$icon_bth"
+	fi
+}
+
 set_notch() {
 	if [ -n "$SXMO_NOTCH" ] && ! pidof peanutbutter > /dev/null; then
 		sxmobar -a notch "${SXMO_NOTCH_PRIO:-29}" "$SXMO_NOTCH"
@@ -531,7 +546,7 @@ case "$1" in
 		shift
 		set_battery "$@"
 		;;
-	time|modem|volume|state|notifications|notch)
+	time|modem|volume|state|notifications|notch|bluetooth)
 		set_"$1"
 		;;
 	periodics|state_change) # 55 s loop and screenlock triggers
@@ -540,9 +555,11 @@ case "$1" in
 		set_notch
 		set_state
 		set_updates
+		set_bluetooth
 		;;
 	all)
 		sxmobar -r
+		set_bluetooth
 		set_time
 		set_modem
 		if [ -z "$SXMO_NO_AUDIO" ]; then
