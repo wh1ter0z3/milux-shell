@@ -169,6 +169,7 @@ static size_t ui_size;
 static int ui_bw, ui_bh, busy, frame_pending;
 static long long frame_at;
 static int dirty_all = 1, dirty_clock, dirty_grid, dirty_dock;
+static int debug;                    /* MILUX_DEBUG=1: draw timings on stderr */
 static long long ui_drop_at;                            /* when the idle UI buffer may be unmapped */
 static long long ui_commit_at;                          /* last commit of the UI buffer */
 #define UI_KEEP_MS 2500
@@ -1812,15 +1813,178 @@ static void battery_status(char *sb, size_t n)
 	}
 }
 
+/* ================= weather ================= */
+/* The place is ~/.config/milux/weather (city=, lat=, lon=; milux-settings → Privacy & location writes it). The
+ * forecast comes from Open-Meteo (no key, no account): curl runs in the background (its stdout is one more fd in the
+ * main poll) at most every WX_EVERY s and only while the screen is on; the answer (~1 KB of JSON) is parsed into WX
+ * and kept in ~/.cache/milux-home/weather, so a restart shows it at once. Only the portrait home shows it. */
+#define WX_EVERY (30 * 60)
+#define WX_RETRY (10 * 60)                 /* after a failed fetch (offline) */
+static struct {
+	int place;                           /* a place is set */
+	char city[96];
+	double lat, lon;
+	int ok, code, day;                   /* a forecast is in; the current WMO weather code; daylight */
+	float temp, hi[4], lo[4];
+	int dcode[4], dwday[4], ndays;       /* today and the next days */
+	time_t at, tried;                    /* when the forecast was fetched, the last attempt */
+	int fd, len;
+	char buf[4096];
+} WX = { .fd = -1 };
+
+static void wx_cache_path(char *out, size_t n) { snprintf(out, n, "%s/../weather", cachedir); }
+
+/* number after "key": (or the first element after "key":[), searched from p; NULL when absent */
+static const char *js_at(const char *p, const char *key)
+{
+	char k[64];
+	snprintf(k, sizeof k, "\"%s\":", key);
+	const char *q = p ? strstr(p, k) : NULL;
+	return q ? q + strlen(k) : NULL;
+}
+
+static int wx_parse(const char *b)
+{
+	const char *cur = js_at(b, "current"), *dly = js_at(b, "daily"), *v;
+	if (!cur || !dly || *cur != '{') return 0;
+	if (!(v = js_at(cur, "temperature_2m")) || v > dly) return 0;
+	WX.temp = strtof(v, NULL);
+	WX.code = (v = js_at(cur, "weather_code")) && v < dly ? atoi(v) : 0;
+	WX.day = (v = js_at(cur, "is_day")) && v < dly ? atoi(v) : 1;
+	const char *tm = js_at(dly, "time"), *wc = js_at(dly, "weather_code"), *hi = js_at(dly, "temperature_2m_max"), *lo = js_at(dly, "temperature_2m_min");
+	if (!tm || !wc || !hi || !lo || *tm != '[' || *wc != '[' || *hi != '[' || *lo != '[') return 0;
+	tm++; wc++; hi++; lo++;
+	int n = 0;
+	while (n < 4) {
+		int y, mo, d;
+		while (*tm == ' ' || *tm == '"') tm++;
+		if (sscanf(tm, "%d-%d-%d", &y, &mo, &d) != 3) break;
+		struct tm t = { .tm_year = y - 1900, .tm_mon = mo - 1, .tm_mday = d, .tm_hour = 12, .tm_isdst = -1 };
+		mktime(&t);
+		char *e1, *e2, *e3;
+		WX.dwday[n] = t.tm_wday;
+		WX.dcode[n] = (int)strtol(wc, &e1, 10);
+		WX.hi[n] = strtof(hi, &e2);
+		WX.lo[n] = strtof(lo, &e3);
+		if (e1 == wc || e2 == hi || e3 == lo) break;
+		n++;
+		if (!(tm = strchr(tm, ',')) || *e1 != ',' || *e2 != ',' || *e3 != ',') break;
+		tm++; wc = e1 + 1; hi = e2 + 1; lo = e3 + 1;
+	}
+	WX.ndays = n;
+	return n > 0;
+}
+
+/* re-read the place; 1 when it changed (the old forecast no longer applies) */
+static int wx_place(void)
+{
+	char p[PATH_MAX], b[512], city[96] = "";
+	double lat = 0, lon = 0;
+	int got = 0;
+	th_dir(p, sizeof p);
+	strncat(p, "/weather", sizeof p - strlen(p) - 1);
+	if (read_small(p, b, sizeof b) > 0)
+		for (char *l = strtok(b, "\n"); l; l = strtok(NULL, "\n")) {
+			if (!strncmp(l, "city=", 5)) snprintf(city, sizeof city, "%s", l + 5);
+			else if (!strncmp(l, "lat=", 4)) { lat = strtod(l + 4, NULL); got |= 1; }
+			else if (!strncmp(l, "lon=", 4)) { lon = strtod(l + 4, NULL); got |= 2; }
+		}
+	int place = got == 3;
+	int changed = place != WX.place || (place && (fabs(lat - WX.lat) > 1e-4 || fabs(lon - WX.lon) > 1e-4));
+	if (strcmp(city, WX.city)) { snprintf(WX.city, sizeof WX.city, "%s", city); dirty_grid = 1; }
+	WX.place = place; WX.lat = lat; WX.lon = lon;
+	if (changed) { WX.ok = 0; WX.at = WX.tried = 0; dirty_grid = 1; }
+	return changed;
+}
+
+/* the cached answer, when it is for this place */
+static void wx_load_cache(void)
+{
+	char p[PATH_MAX], b[4096];
+	struct stat st;
+	wx_cache_path(p, sizeof p);
+	if (!WX.place || stat(p, &st) < 0 || read_small(p, b, sizeof b) <= 0) return;
+	double lat, lon;
+	char *nl = strchr(b, '\n');
+	if (!nl || sscanf(b, "%lf %lf", &lat, &lon) != 2 || fabs(lat - WX.lat) > 1e-4 || fabs(lon - WX.lon) > 1e-4) return;
+	if (wx_parse(nl + 1)) { WX.ok = 1; WX.at = st.st_mtime; }
+}
+
+static int screen_off(void)
+{
+	char st[32] = "", p[PATH_MAX];
+	const char *rd = getenv("XDG_RUNTIME_DIR");
+	snprintf(p, sizeof p, "%s/sxmo.state", rd ? rd : "/tmp");
+	read_small(p, st, sizeof st);
+	return !strncmp(st, "screenoff", 9);
+}
+
+static void wx_fetch(void)
+{
+	if (!WX.place || WX.fd >= 0 || screen_off()) return;
+	WX.tried = time(NULL);
+	char url[400];
+	snprintf(url, sizeof url, "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+		"&current=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min"
+		"&timezone=auto&forecast_days=4", WX.lat, WX.lon);
+	int pfd[2];
+	if (pipe2(pfd, O_CLOEXEC) < 0) return;
+	pid_t pid = fork();
+	if (pid == 0) {
+		child_reset();
+		int nul = open("/dev/null", O_RDWR);
+		dup2(nul, 0); dup2(pfd[1], 1); dup2(nul, 2);
+		execlp("curl", "curl", "-sf", "--connect-timeout", "10", "--max-time", "25", url, (char *)NULL);
+		_exit(127);
+	}
+	close(pfd[1]);
+	if (pid < 0) { close(pfd[0]); return; }
+	fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+	WX.fd = pfd[0]; WX.len = 0;
+	if (debug) fprintf(stderr, "milux-home: weather: fetching for %s\n", WX.city);
+}
+
+static void wx_read(void)
+{
+	ssize_t r;
+	while ((r = read(WX.fd, WX.buf + WX.len, sizeof WX.buf - 1 - WX.len)) > 0) WX.len += r;
+	if (r < 0 && errno == EAGAIN && WX.len < (int)sizeof WX.buf - 1) return;
+	close(WX.fd); WX.fd = -1;
+	WX.buf[WX.len] = 0;
+	int ok = WX.len > 0 && wx_parse(WX.buf);
+	if (debug) fprintf(stderr, "milux-home: weather: %s (%d bytes)\n", ok ? "updated" : "fetch failed", WX.len);
+	if (!ok) return;
+	WX.ok = 1; WX.at = time(NULL); dirty_grid = 1;
+	char p[PATH_MAX], t[PATH_MAX + 8];
+	wx_cache_path(p, sizeof p);
+	snprintf(t, sizeof t, "%s.new", p);
+	FILE *f = fopen(t, "we");
+	if (!f) return;
+	fprintf(f, "%.4f %.4f\n%s\n", WX.lat, WX.lon, WX.buf);
+	if (fclose(f) == 0) rename(t, p);
+}
+
+/* the minute tick (and start-up): fetch when the forecast is old */
+static void wx_tick(void)
+{
+	time_t now = time(NULL);
+	if (WX.place && WX.fd < 0 && now - WX.at >= WX_EVERY && now - WX.tried >= WX_RETRY) wx_fetch();
+}
+
 /* ================= layout ================= */
-/* iPad-like. Landscape: a left column (thin clock, date, widget cards: month, battery, FM radio) beside a
- * 6-column grid. Portrait: the clock and date above a 5-column grid (the widget cards are landscape only).
- * grid. A floating glass dock holds the favourites. All in buffer px (logical * S). */
+/* Landscape: a left column (thin clock, date, widget cards: month, battery, FM radio) beside a 6-column grid.
+ * Portrait: a block of three glance widgets (weather, an analog clock, the date) takes the top-left 2 x 3 cells of
+ * a 5-column grid and scrolls with it; the icons flow beside and below it. A floating glass dock holds the
+ * favourites (portrait: and, after a divider, the apps last opened from here). All in buffer px (logical * S). */
 static struct {
 	int land, cols, rows, cellw, cellh, cardw, cardh, label_px, content, smax, gx, gw;
 	rect side, pane, view, dock, dockbar, cal, bat, radio, sys;
 	int dcell;
+	int wcols, wrows;             /* portrait: grid cells taken by the widget block (0 in landscape) */
+	rect wx, wc, wd;              /* portrait widgets (weather, clock, date) at scroll 0 */
+	int dk[12], ndk, nrec;        /* dock: app indices, favourites first, then nrec recent apps */
 } L;
+static long long wblk_key;                 /* the cached widget picture's state (see draw_widgets) */
 static float scroll, vel;
 static int pressed = -1, dock_pressed = -1, radio_pressed, flash = -1;
 static long long flash_until;
@@ -1841,11 +2005,15 @@ static int cal_weeks(void)
 static int cal_height_rows(int weeks, int rowh) { return 40 * S + 20 * S + weeks * rowh * S + 10 * S; }
 static int cal_height(void) { return cal_height_rows(6, 24); }
 
+static void dock_build(void);
 static void layout(void)
 {
 	int W = ui_bw, H = ui_bh, P = icon_px;
 	L.land = W > H;
-	int dockh = cfg.dock && nfav ? P + 24 * S + 22 * S : 12 * S;
+	/* portrait: the dock floats higher, clear of the bottom-edge gesture strip */
+	int dockh = cfg.dock && nfav ? P + 24 * S + (L.land ? 22 : 34) * S : 12 * S;
+	L.wcols = L.wrows = 0;
+	L.wx = L.wc = L.wd = (rect){ 0, 0, 0, 0 };
 	L.cal = L.sys = (rect){ 0, 0, 0, 0 };
 	if (L.land) {
 		int sw = W * 33 / 100, cx = 36 * S, cw = sw - cx - 16 * S, y = 176 * S, gap = 14 * S, ch = 96 * S;
@@ -1863,9 +2031,9 @@ static void layout(void)
 		L.bat = (rect){ cx, y, cw, ch }; y += ch + gap;
 		L.radio = (rect){ cx, y, cw, ch };
 	} else {
-		/* portrait: only the clock and date above the grid; the widget cards (battery, radio, memory & storage,
-		 * calendar) look cramped beside a portrait clock, so they live in the landscape column only */
-		int hh = 182 * S;
+		/* portrait: no big clock and no landscape cards (cramped here); a strip under the bar, then the grid with
+		 * its widget block. The side strip stays empty. */
+		int hh = 34 * S;
 		L.side = (rect){ 0, 0, W, hh };
 		L.pane = (rect){ 0, hh, W, H - hh - dockh };
 		L.bat = L.radio = (rect){ 0, 0, 0, 0 };
@@ -1877,38 +2045,105 @@ static void layout(void)
 	L.cols = L.land ? 6 : 5;
 	while (L.cols > 3 && L.gw / L.cols < 92 * S) L.cols--;
 	L.cellw = L.gw / L.cols;
-	L.cellh = (L.land ? 100 : 110) * S;
+	L.cellh = (L.land ? 100 : 116) * S;
 	L.cardw = L.cellw - 4 * S;
 	L.cardh = L.cellh - 8 * S;
 	L.label_px = 13 * S;
 	int top = L.land ? 28 * S : 0;
 	L.view = (rect){ L.pane.x, L.pane.y + top, L.pane.w, L.pane.h - top };
-	L.rows = (napps + L.cols - 1) / L.cols;
+	if (!L.land && L.cols >= 4) {
+		/* the widget block: weather across the top, below it the clock face and the date side by side */
+		L.wcols = 2; L.wrows = 3;
+		int bx = L.gx + 8 * S, by = L.view.y + 6 * S, bw = L.wcols * L.cellw - 16 * S, bh = L.wrows * L.cellh - 14 * S;
+		int g = 14 * S, wh = bh * 48 / 100, hw = (bw - g) / 2;
+		L.wx = (rect){ bx, by, bw, wh };
+		L.wc = (rect){ bx, by + wh + g, hw, bh - wh - g };
+		L.wd = (rect){ bx + hw + g, by + wh + g, bw - hw - g, bh - wh - g };
+	}
+	int beside = (L.cols - L.wcols) * L.wrows;            /* icons to the right of the widget block */
+	L.rows = napps <= beside ? (napps ? L.wrows : 0) : L.wrows + (napps - beside + L.cols - 1) / L.cols;
 	L.content = L.rows * L.cellh + 4 * S;
 	L.smax = L.content - L.view.h;
 	if (L.smax < 0) L.smax = 0;
 	if (scroll > L.smax) scroll = L.smax;
 	if (scroll < 0) scroll = 0;
 	L.dcell = P + 24 * S;
-	int bw = nfav * L.dcell + 20 * S;
-	L.dockbar = (rect){ (W - bw) / 2, L.dock.y + 8 * S, bw, P + 24 * S };
+	dock_build();
+	wblk_key = -1;                       /* theme, scale or place changed: the widget picture is redrawn */
 }
 
 static rect cell_rect(int i)
 {
-	int c = i % L.cols, r = i / L.cols;
+	int c, r, beside = (L.cols - L.wcols) * L.wrows;
+	if (i < beside) { r = i / (L.cols - L.wcols); c = L.wcols + i % (L.cols - L.wcols); }
+	else { r = L.wrows + (i - beside) / L.cols; c = (i - beside) % L.cols; }
 	return (rect){ L.gx + c * L.cellw + (L.cellw - L.cardw) / 2, L.view.y + 4 * S + r * L.cellh - (int)scroll, L.cardw, L.cardh };
 }
 
+/* a widget's place on screen now (the block scrolls with the grid) */
+static rect wscroll(rect r) { r.y -= (int)scroll; return r; }
+static int in_rect(rect r, int x, int y) { return r.w > 0 && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h; }
+
+#define DOCK_SEP (24 * S)                 /* the gap holding the divider between favourites and recent apps */
 static rect dock_rect(int k)
 {
-	return (rect){ L.dockbar.x + 10 * S + k * L.dcell, L.dockbar.y, L.dcell, L.dockbar.h };
+	return (rect){ L.dockbar.x + 10 * S + k * L.dcell + (k >= L.ndk - L.nrec && L.nrec ? DOCK_SEP : 0), L.dockbar.y, L.dcell, L.dockbar.h };
 }
 
 static app *find_app(const char *id)
 {
 	for (int i = 0; i < napps; i++) if (!strcmp(apps[i].id, id)) return &apps[i];
 	return NULL;
+}
+
+/* Apps last opened from the home screen (desktop ids, newest first), kept in ~/.cache/milux-home/recent-apps so
+ * they survive restarts. Portrait shows up to DOCK_REC of them that are not favourites, after the dock's divider. */
+#define DOCK_REC 3
+static char recent_ids[8][128];
+static int nrecent, recent_loaded;
+static void recent_path(char *out, size_t n) { snprintf(out, n, "%s/../recent-apps", cachedir); }
+static void recent_load(void)
+{
+	char p[PATH_MAX], b[1200];
+	recent_loaded = 1; nrecent = 0;
+	recent_path(p, sizeof p);
+	if (read_small(p, b, sizeof b) <= 0) return;
+	for (char *l = strtok(b, "\n"); l && nrecent < 8; l = strtok(NULL, "\n"))
+		if (*l) snprintf(recent_ids[nrecent++], sizeof recent_ids[0], "%s", l);
+}
+static void recent_push(const char *id)
+{
+	if (!recent_loaded) recent_load();
+	int k = 0;
+	while (k < nrecent && strcmp(recent_ids[k], id)) k++;
+	if (k == nrecent && nrecent < 8) nrecent++;
+	if (k >= nrecent) k = nrecent - 1;
+	memmove(recent_ids[1], recent_ids[0], (size_t)k * sizeof recent_ids[0]);
+	snprintf(recent_ids[0], sizeof recent_ids[0], "%s", id);
+	char p[PATH_MAX], t[PATH_MAX + 8];
+	recent_path(p, sizeof p);
+	snprintf(t, sizeof t, "%s.new", p);
+	FILE *f = fopen(t, "we");
+	if (!f) return;
+	for (int i = 0; i < nrecent; i++) fprintf(f, "%s\n", recent_ids[i]);
+	if (fclose(f) == 0) rename(t, p);
+}
+
+/* the dock's contents and plate (buffer px); recent apps in portrait only */
+static void dock_build(void)
+{
+	if (!recent_loaded) recent_load();
+	L.ndk = L.nrec = 0;
+	for (int k = 0; k < nfav && L.ndk < 12; k++) L.dk[L.ndk++] = fav[k];
+	for (int i = 0; i < nrecent && !L.land && L.nrec < DOCK_REC && L.ndk < 12; i++) {
+		app *a = find_app(recent_ids[i]);
+		if (!a) continue;
+		int ai = (int)(a - apps), dup = 0;
+		for (int k = 0; k < L.ndk; k++) dup |= L.dk[k] == ai;
+		if (!dup) { L.dk[L.ndk++] = ai; L.nrec++; }
+	}
+	int bw = L.ndk * L.dcell + 20 * S + (L.nrec ? DOCK_SEP : 0);
+	L.dockbar = (rect){ (ui_bw - bw) / 2, L.dock.y + 8 * S, bw, icon_px + 24 * S };
 }
 
 /* ================= drawing ================= */
@@ -2072,9 +2307,341 @@ static void draw_radio_card(rect r)
 	if (radio_pressed) round_rect(r.x, r.y, r.w, r.h, 16 * S, TH.state, 31);   /* M3 pressed state layer, 12 % */
 }
 
+/* ---- portrait glance widgets: weather, clock face, date ----
+ * Vector shapes drawn per pixel with a distance test (antialiased by coverage), only inside the clip, no images:
+ * a capsule (a thick line with round ends; a disc when both ends meet) is the one shape most things are made of. */
+static void capsule(float x0, float y0, float x1, float y1, float r, uint32_t c, int a)
+{
+	int i0 = (int)floorf(fminf(x0, x1) - r - 1), i1 = (int)ceilf(fmaxf(x0, x1) + r + 1);
+	int j0 = (int)floorf(fminf(y0, y1) - r - 1), j1 = (int)ceilf(fmaxf(y0, y1) + r + 1);
+	if (i0 < cx0) i0 = cx0;
+	if (j0 < cy0) j0 = cy0;
+	if (i1 > cx1) i1 = cx1;
+	if (j1 > cy1) j1 = cy1;
+	float dx = x1 - x0, dy = y1 - y0, l2 = dx * dx + dy * dy;
+	for (int j = j0; j < j1; j++)
+		for (int i = i0; i < i1; i++) {
+			float px = i + 0.5f - x0, py = j + 0.5f - y0, t = l2 > 0 ? (px * dx + py * dy) / l2 : 0;
+			t = t < 0 ? 0 : t > 1 ? 1 : t;
+			float ex = px - t * dx, ey = py - t * dy, cov = r + 0.5f - sqrtf(ex * ex + ey * ey);
+			if (cov > 0) px_over(&cv[j * cvw + i], c, cov >= 1 ? a : (int)(cov * a));
+		}
+}
+static void disc(float x, float y, float r, uint32_t c, int a) { capsule(x, y, x, y, r, c, a); }
+
+/* a ring of thickness t (outer radius r) */
+static void ring(float x, float y, float r, float t, uint32_t c, int a)
+{
+	for (int j = (int)(y - r - 1); j <= (int)(y + r + 1); j++)
+		for (int i = (int)(x - r - 1); i <= (int)(x + r + 1); i++) {
+			float d = hypotf(i + 0.5f - x, j + 0.5f - y), c1 = r + 0.5f - d, c2 = d - (r - t) + 0.5f;
+			float cov = c1 < c2 ? c1 : c2;
+			if (cov > 0) blend(i, j, c, cov >= 1 ? a : (int)(cov * a));
+		}
+}
+
+/* a crescent moon: a disc less an offset one */
+static void crescent(float x, float y, float r, uint32_t c, int a)
+{
+	float ox = x + r * 0.48f, oy = y - r * 0.36f, orr = r * 0.8f;
+	for (int j = (int)(y - r - 1); j <= (int)(y + r + 1); j++)
+		for (int i = (int)(x - r - 1); i <= (int)(x + r + 1); i++) {
+			float c1 = r + 0.5f - hypotf(i + 0.5f - x, j + 0.5f - y), c2 = hypotf(i + 0.5f - ox, j + 0.5f - oy) - orr + 0.5f;
+			c1 = c1 > 1 ? 1 : c1; c2 = c2 > 1 ? 1 : c2;
+			if (c1 > 0 && c2 > 0) blend(i, j, c, (int)(c1 * c2 * a));
+		}
+}
+
+/* Soft shadow outside a rounded rect (offset dy down, fading over b px): nothing under the shape itself, the glass
+ * card on top is translucent. Rows inside the shape only visit its ends. */
+static void soft_shadow(rect s, int r, int b, int dy, int alpha)
+{
+	float hw = s.w * 0.5f, hh = s.h * 0.5f, mx = s.x + hw, my = s.y + hh + dy;
+	for (int j = s.y + dy - b; j < s.y + s.h + dy + b; j++) {
+		if (j < cy0 || j >= cy1) continue;
+		/* the span of this row the shape covers (whole pixels, a pixel in from its curved edge) is skipped */
+		int skip0 = INT_MAX, skip1 = 0;
+		if (j >= s.y && j < s.y + s.h) {
+			int jj = j - s.y < s.h - 1 - (j - s.y) ? j - s.y : s.h - 1 - (j - s.y);
+			float in = 0, ddy = r - jj - 0.5f;
+			if (ddy > 0) in = r - sqrtf(r * r - ddy * ddy > 0 ? r * r - ddy * ddy : 0);
+			skip0 = s.x + (int)ceilf(in) + 1; skip1 = s.x + s.w - (int)ceilf(in) - 1;
+		}
+		for (int i = s.x - b; i < s.x + s.w + b; i++) {
+			if (i == skip0 && skip1 > skip0) i = skip1;
+			if (i < cx0 || i >= cx1) continue;
+			if (i >= s.x && i < s.x + s.w && j >= s.y && j < s.y + s.h) {     /* under the shape: only its corners' outside */
+				float qx = fabsf(i + 0.5f - mx) - (hw - r), qy = fabsf(j + 0.5f - (s.y + hh)) - (hh - r);
+				if (qx <= 0 || qy <= 0 || qx * qx + qy * qy <= (float)r * r) continue;
+			}
+			float qx = fabsf(i + 0.5f - mx) - (hw - r), qy = fabsf(j + 0.5f - my) - (hh - r);
+			float ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
+			float d = sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0) - r;     /* < 0 inside the shadow's shape */
+			if (d >= b) continue;
+			float t = d <= 0 ? 1 : 1 - d / b;
+			px_over(&cv[j * cvw + i], 0, (int)(alpha * t * t));
+		}
+	}
+}
+#define SHADOW_A (TH.wlight ? 40 : 64)
+
+/* a rounded card whose tint runs from c0 (top) to c1 (bottom) */
+static void card_grad(rect q, int r, uint32_t c0, uint32_t c1, int a)
+{
+	if (r * 2 > q.h) r = q.h / 2;
+	for (int j = 0; j < q.h; j++) {
+		int y = q.y + j;
+		if (y < cy0 || y >= cy1) continue;
+		uint32_t c = mix(c0, c1, q.h > 1 ? j * 255 / (q.h - 1) : 0);
+		int jj = j < r ? j : q.h - 1 - j;
+		if (jj >= r) { fill_rect(q.x, y, q.w, 1, c, a); continue; }
+		fill_rect(q.x + r, y, q.w - 2 * r, 1, c, a);
+		for (int i = 0; i < r; i++) {
+			float dx = r - i - 0.5f, dy = r - jj - 0.5f, cov = r - sqrtf(dx * dx + dy * dy) + 0.5f;
+			if (cov <= 0) continue;
+			int aa = cov >= 1 ? a : (int)(cov * a);
+			blend(q.x + i, y, c, aa);
+			blend(q.x + q.w - 1 - i, y, c, aa);
+		}
+	}
+}
+
+/* weather glyphs, s = box size (WMO codes: 0 clear, 1-2 partly, 3 overcast, 45-48 fog, 51-67 + 80-82 rain,
+ * 71-77 + 85-86 snow, 95-99 thunder) */
+#define WX_SUN  0xffc23du
+#define WX_MOON 0xf1e3a6u
+#define WX_RAIN 0x5ba8ffu
+#define WX_SNOW 0xcfe8ffu
+static void wx_sun(float x, float y, float s)
+{
+	disc(x, y, s * 0.2f, WX_SUN, 255);
+	for (int k = 0; k < 8; k++) {
+		float a = k * (float)M_PI / 4, c = cosf(a), n = sinf(a);
+		capsule(x + c * s * 0.31f, y + n * s * 0.31f, x + c * s * 0.41f, y + n * s * 0.41f, s * 0.035f, WX_SUN, 255);
+	}
+}
+static void wx_cloud(float x, float y, float s, uint32_t c)
+{
+	disc(x - s * 0.17f, y + s * 0.03f, s * 0.17f, c, 255);
+	disc(x + s * 0.03f, y - s * 0.07f, s * 0.23f, c, 255);
+	disc(x + s * 0.21f, y + s * 0.05f, s * 0.15f, c, 255);
+	capsule(x - s * 0.2f, y + s * 0.12f, x + s * 0.24f, y + s * 0.12f, s * 0.08f, c, 255);
+}
+static int wx_kind(int code)
+{
+	return code <= 0 ? 0 : code <= 2 ? 1 : code == 3 ? 2 : code <= 48 ? 3 : code >= 95 ? 6 :
+		(code >= 71 && code <= 77) || code == 85 || code == 86 ? 5 : 4;
+}
+static void wx_glyph(int code, int day, float x, float y, float s)
+{
+	uint32_t cl = TH.light ? 0xa3acbfu : 0xe9edf4u, dk = TH.light ? 0x7d879bu : 0xb4bbc8u;
+	switch (wx_kind(code)) {
+	case 0: if (day) wx_sun(x, y, s); else crescent(x, y, s * 0.3f, WX_MOON, 255); break;
+	case 1:
+		if (day) wx_sun(x - s * 0.14f, y - s * 0.13f, s * 0.72f); else crescent(x - s * 0.12f, y - s * 0.14f, s * 0.22f, WX_MOON, 255);
+		wx_cloud(x + s * 0.07f, y + s * 0.09f, s * 0.78f, cl);
+		break;
+	case 2: wx_cloud(x + s * 0.12f, y - s * 0.1f, s * 0.62f, dk); wx_cloud(x - s * 0.03f, y + s * 0.05f, s * 0.86f, cl); break;
+	case 3:
+		for (int k = 0; k < 3; k++) {
+			float w = s * (k == 1 ? 0.36f : 0.28f), o = k == 2 ? s * 0.06f : -s * 0.03f * k;
+			capsule(x - w + o, y + (k - 1) * s * 0.16f, x + w + o, y + (k - 1) * s * 0.16f, s * 0.045f, cl, 255);
+		}
+		break;
+	case 4: case 5:
+		wx_cloud(x, y - s * 0.1f, s * 0.86f, cl);
+		for (int k = -1; k <= 1; k++) {
+			float dx = x + k * s * 0.15f;
+			if (wx_kind(code) == 4) capsule(dx, y + s * 0.2f, dx - s * 0.05f, y + s * 0.33f, s * 0.035f, WX_RAIN, 255);
+			else disc(dx - s * 0.02f, y + s * 0.27f + (k & 1) * s * 0.05f, s * 0.045f, WX_SNOW, 255);
+		}
+		break;
+	default:
+		wx_cloud(x, y - s * 0.12f, s * 0.86f, dk);
+		capsule(x + s * 0.05f, y + s * 0.1f, x - s * 0.05f, y + s * 0.25f, s * 0.035f, WX_SUN, 255);
+		capsule(x - s * 0.05f, y + s * 0.25f, x + s * 0.05f, y + s * 0.25f, s * 0.035f, WX_SUN, 255);
+		capsule(x + s * 0.05f, y + s * 0.25f, x - s * 0.04f, y + s * 0.41f, s * 0.035f, WX_SUN, 255);
+	}
+}
+static const char *wx_text(int code)
+{
+	switch (code) {
+	case 0: return "Clear";
+	case 1: return "Mostly clear";
+	case 2: return "Partly cloudy";
+	case 3: return "Overcast";
+	case 45: case 48: return "Fog";
+	case 51: case 53: case 55: return "Drizzle";
+	case 56: case 57: return "Freezing drizzle";
+	case 61: return "Light rain";
+	case 63: return "Rain";
+	case 65: return "Heavy rain";
+	case 66: case 67: return "Freezing rain";
+	case 71: case 73: case 75: return "Snow";
+	case 77: return "Snow grains";
+	case 80: case 81: case 82: return "Showers";
+	case 85: case 86: return "Snow showers";
+	case 95: return "Thunderstorm";
+	case 96: case 99: return "Thunder, hail";
+	}
+	return "—";
+}
+
+#define W_R (24 * S)                       /* widget card corner radius */
+static void wtemp(char *b, size_t n, float t) { int v = (int)lrintf(t); snprintf(b, n, "%d°", v == 0 ? 0 : v); }
+
+/* Weather: place, a big thin temperature and the glyph; the condition with today's high / low; the next three days.
+ * The card's tint runs from the scheme's primary container (top) into the plain glass. */
+static void draw_weather(rect r, int hl)
+{
+	soft_shadow(r, W_R, 16 * S, 5 * S, SHADOW_A);
+	card_grad(r, W_R, M3.valid ? mix(C_GLASS, M3.primary_container, 170) : C_GLASS, C_GLASS, TH.glass_a);
+	int x = r.x + 18 * S, rx = r.x + r.w - 18 * S;
+	char t[128], b[32];
+	snprintf(t, sizeof t, "%s", WX.place && WX.city[0] ? WX.city : "WEATHER");
+	for (char *c = t; *c; c++) *c = toupper((unsigned char)*c);
+	text_fit(t, x, r.y + 24 * S, 12 * S, TH.title, r.w - 36 * S);
+	float gs = 66 * S;
+	if (!WX.place || !WX.ok) {
+		wx_glyph(WX.place ? 3 : 2, 1, rx - gs / 2, r.y + r.h * 0.42f, gs);
+		draw_text(WX.place ? "No forecast yet" : "Set your city", x, r.y + r.h * 46 / 100, 20 * S, C_TEXT);
+		text_fit(WX.place ? (WX.fd >= 0 ? "Updating…" : "Needs Wi‑Fi; tries every 10 min") : "Settings › Privacy & location",
+			x, r.y + r.h * 66 / 100, 13 * S, C_DIM, r.w - 36 * S - (int)gs);
+	} else {
+		snprintf(b, sizeof b, "%d", (int)lrintf(WX.temp));
+		stbtt_fontinfo sv = font;
+		if (have_thin) font = thin;
+		int tw = text_width(b, 54 * S);
+		draw_text(b, x - 2 * S, r.y + 66 * S, 54 * S, C_TEXT);
+		font = sv;
+		/* the thin face's degree sign sits far off: a small ring of our own instead */
+		float dr = 5.5f * S, dx = x + tw + 3 * S + dr, dy = r.y + 66 * S - cap_height(54 * S) / 2 + dr;
+		ring(dx, dy, dr, 1.6f * S, C_TEXT, 255);
+		wx_glyph(WX.code, WX.day, rx - gs / 2 + 4 * S, r.y + 60 * S, gs);
+		char hl2[48], h1[16], l1[16];
+		wtemp(h1, sizeof h1, WX.hi[0]); wtemp(l1, sizeof l1, WX.lo[0]);
+		snprintf(hl2, sizeof hl2, "%s / %s", h1, l1);
+		int hw = text_width(hl2, 13 * S), cyl = r.y + 106 * S;
+		text_fit(wx_text(WX.code), x, cyl, 14 * S, C_TEXT, rx - hw - 12 * S - x);
+		draw_text(hl2, rx - hw, cyl, 13 * S, C_DIM);
+		fill_rect(x, r.y + 124 * S, rx - x, S, TH.text, 28);            /* hairline over the coming days */
+		static const char *const dn[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+		int nd = WX.ndays - 1 < 3 ? WX.ndays - 1 : 3, cw = (rx - x) / 3, cy = r.y + (124 * S + r.h) / 2;
+		for (int k = 0; k < nd; k++) {                   /* day | glyph | high, the high right-aligned in its third */
+			int c0 = x + k * cw, c1 = c0 + cw - (k < 2 ? 14 * S : 0);
+			draw_text(dn[WX.dwday[k + 1]], c0, cy, 12 * S, C_DIM);
+			wtemp(b, sizeof b, WX.hi[k + 1]);
+			int bw2 = text_width(b, 13 * S), d0 = c0 + text_width("Wed", 12 * S);
+			draw_text(b, c1 - bw2, cy, 13 * S, C_TEXT);
+			wx_glyph(WX.dcode[k + 1], 1, (d0 + c1 - bw2) / 2.0f, cy, 22 * S);
+		}
+	}
+	if (hl) round_rect(r.x, r.y, r.w, r.h, W_R, TH.state, 31);
+}
+
+/* Clock: a round glass face (no card), twelve dots (the 12 o'clock one in the accent colour), a short thick hour
+ * hand and a long accent minute hand with round ends. It changes once a minute, like the rest. */
+static void draw_clock_face(rect r, int hl, const struct tm *tm)
+{
+	int d = r.w < r.h ? r.w : r.h;
+	rect f = { r.x + (r.w - d) / 2, r.y + (r.h - d) / 2, d, d };
+	float R = d * 0.5f, cx = f.x + R, cy = f.y + R;
+	soft_shadow(f, d / 2, 16 * S, 5 * S, SHADOW_A);
+	round_rect(f.x, f.y, d, d, d / 2, C_GLASS, TH.glass_a + (255 - TH.glass_a) / 5);
+	for (int k = 0; k < 12; k++) {
+		float a = k * (float)M_PI / 6, rr = R * 0.8f;
+		disc(cx + sinf(a) * rr, cy - cosf(a) * rr, k % 3 ? R * 0.025f : R * 0.045f, k ? TH.dim : C_ACCENT, k % 3 ? 150 : 255);
+	}
+	float mm = tm->tm_min, hh = (tm->tm_hour % 12) + mm / 60;
+	float ha = hh * (float)M_PI / 6, ma = mm * (float)M_PI / 30;
+	capsule(cx - sinf(ha) * R * 0.08f, cy + cosf(ha) * R * 0.08f, cx + sinf(ha) * R * 0.46f, cy - cosf(ha) * R * 0.46f, R * 0.055f, C_TEXT, 255);
+	capsule(cx - sinf(ma) * R * 0.1f, cy + cosf(ma) * R * 0.1f, cx + sinf(ma) * R * 0.68f, cy - cosf(ma) * R * 0.68f, R * 0.035f, C_ACCENT, 255);
+	disc(cx, cy, R * 0.06f, C_ACCENT, 255);
+	disc(cx, cy, R * 0.025f, TH.on_accent, 255);
+	if (hl) round_rect(f.x, f.y, d, d, d / 2, TH.state, 31);
+}
+
+/* Date: the weekday in the accent colour, the day of the month large, the month, and a strip of this week's days
+ * (Monday first) with today on an accent pill. */
+static void draw_date(rect r, int hl, const struct tm *tm)
+{
+	soft_shadow(r, W_R, 16 * S, 5 * S, SHADOW_A);
+	round_rect(r.x, r.y, r.w, r.h, W_R, C_GLASS, TH.glass_a);
+	int x = r.x + 16 * S;
+	char t[32];
+	snprintf(t, sizeof t, "%s", wd[tm->tm_wday]);
+	for (char *c = t; *c; c++) *c = toupper((unsigned char)*c);
+	text_fit(t, x, r.y + 22 * S, 12 * S, C_ACCENT, r.w - 32 * S);
+	snprintf(t, sizeof t, "%d", tm->tm_mday);
+	int px = r.h * 36 / 100;
+	draw_text(t, x - S, r.y + r.h * 46 / 100, px, C_TEXT);
+	text_fit(mon[tm->tm_mon], x, r.y + r.h * 66 / 100, 13 * S, C_DIM, r.w - 32 * S);
+	static const char *const dl[] = { "M", "T", "W", "T", "F", "S", "S" };
+	int today = (tm->tm_wday + 6) % 7, cw = (r.w - 20 * S) / 7, x0 = r.x + 10 * S + (r.w - 20 * S - 7 * cw) / 2, cy = r.y + r.h - 20 * S;
+	for (int k = 0; k < 7; k++) {
+		int c = x0 + k * cw + cw / 2, w = text_width(dl[k], 10 * S);
+		if (k == today) round_rect(c - 8 * S, cy - 9 * S, 16 * S, 18 * S, 8 * S, C_ACCENT, 255);
+		draw_text(dl[k], c - w / 2, cy, 10 * S, k == today ? TH.on_accent : k >= 5 ? TH.dim2 : C_DIM);
+	}
+	if (hl) round_rect(r.x, r.y, r.w, r.h, W_R, TH.state, 31);
+}
+
+static int wid_pressed;                     /* 1 weather, 2 clock, 3 date */
+/* The block (cards, shadows) is drawn once into its own picture (~2 MB at scale 2, premultiplied) and blitted on
+ * every grid redraw (scrolling, a pressed icon: ~6 ms instead of ~50 ms of blending); it is redrawn when the minute,
+ * the weather or a widget's pressed state changes, and freed with the UI buffer. */
+static uint32_t *wblk;
+static int wblk_w, wblk_h, wblk_pad;
+static long long wblk_key = -1;
+static void wblk_free(void) { free(wblk); wblk = NULL; wblk_key = -1; }
+static void draw_widgets(void)
+{
+	if (!L.wx.w) return;
+	time_t t = time(NULL);
+	long long key = ((((long long)(t / 60) * 4 + wid_pressed) * 2 + WX.ok) * 2 + WX.place) * 2 + (WX.fd >= 0);
+	key = key * 1000003 + WX.at;
+	int pad = 22 * S, bw = L.wx.w + 2 * pad, bh = L.wd.y + L.wd.h - L.wx.y + 2 * pad;
+	if (!wblk || wblk_w != bw || wblk_h != bh) { free(wblk); wblk = malloc((size_t)bw * bh * 4); wblk_w = bw; wblk_h = bh; wblk_key = -1; }
+	if (!wblk) return;
+	wblk_pad = pad;
+	if (key != wblk_key) {
+		long long t0 = debug ? now_ms() : 0;
+		uint32_t *scv = cv;
+		int sw = cvw, sh = cvh, s0 = cx0, s1 = cy0, s2 = cx1, s3 = cy1;
+		memset(wblk, 0, (size_t)bw * bh * 4);
+		target(wblk, bw, bh);
+		struct tm tm;
+		localtime_r(&t, &tm);
+		int ox = L.wx.x - pad, oy = L.wx.y - pad;
+		rect a = L.wx, b = L.wc, c = L.wd;
+		a.x -= ox; a.y -= oy; b.x -= ox; b.y -= oy; c.x -= ox; c.y -= oy;
+		draw_weather(a, wid_pressed == 1);
+		draw_clock_face(b, wid_pressed == 2, &tm);
+		draw_date(c, wid_pressed == 3, &tm);
+		cv = scv; cvw = sw; cvh = sh; cx0 = s0; cy0 = s1; cx1 = s2; cy1 = s3;
+		wblk_key = key;
+		if (debug) fprintf(stderr, "milux-home: widgets drawn in %lld ms\n", now_ms() - t0);
+	}
+	rect a = wscroll(L.wx);
+	blit_pm(wblk, bw, bh, a.x - pad, a.y - pad);
+}
+/* the app a widget opens: weather → Settings (the place), clock → Clocks, date → Calendar */
+static app *widget_app(int k)
+{
+	return k == 1 ? find_app("milux-settings.desktop") : k == 2 ? find_app("org.gnome.clocks.desktop") :
+		k == 3 ? find_app("org.gnome.Calendar.desktop") : NULL;
+}
+static int hit_widget(int x, int y)
+{
+	if (!L.wx.w || y < L.view.y || y >= L.view.y + L.view.h) return 0;
+	int k = in_rect(wscroll(L.wx), x, y) ? 1 : in_rect(wscroll(L.wc), x, y) ? 2 : in_rect(wscroll(L.wd), x, y) ? 3 : 0;
+	return k && widget_app(k) ? k : 0;
+}
+
 static void draw_side(void)
 {
 	clear_rect(L.side);
+	if (!L.land) return;                 /* portrait: the clock and date are widgets in the grid */
 	clip_set(L.side.x, L.side.y, L.side.x + L.side.w, L.side.y + L.side.h);
 	time_t t = time(NULL);
 	struct tm tm;
@@ -2156,6 +2723,7 @@ static void draw_grid(void)
 {
 	clear_rect(L.pane);
 	clip_set(L.view.x, L.view.y, L.view.x + L.view.w, L.view.y + L.view.h);
+	draw_widgets();
 	long long t = now_ms();
 	for (int i = 0; i < napps; i++) {
 		rect r = cell_rect(i);
@@ -2191,12 +2759,17 @@ static void draw_dock(void)
 	if (!L.dock.h || !nfav || !cfg.dock) return;
 	clip_set(L.dock.x, L.dock.y, L.dock.x + L.dock.w, L.dock.y + L.dock.h);
 	rect b = L.dockbar;
-	round_rect(b.x, b.y, b.w, b.h, 28 * S, C_GLASS, TH.dock_a);           /* M3 extra-large shape */
+	if (!L.land) soft_shadow(b, 30 * S, 18 * S, 6 * S, SHADOW_A);       /* portrait: it floats */
+	round_rect(b.x, b.y, b.w, b.h, (L.land ? 28 : 30) * S, C_GLASS, TH.dock_a);   /* M3 extra-large shape */
+	if (L.nrec) {                        /* divider between the favourites and the recent apps */
+		int dx = dock_rect(L.ndk - L.nrec).x - DOCK_SEP / 2 - S;
+		round_rect(dx, b.y + b.h / 4, 2 * S, b.h / 2, S, TH.text, 60);
+	}
 	long long t = now_ms();
-	for (int k = 0; k < nfav; k++) {
+	for (int k = 0; k < L.ndk; k++) {
 		rect r = dock_rect(k);
-		draw_icon(&apps[fav[k]], r.x + (r.w - icon_px) / 2, r.y + (r.h - icon_px) / 2,
-			k == dock_pressed || (fav[k] == flash && t < flash_until));
+		draw_icon(&apps[L.dk[k]], r.x + (r.w - icon_px) / 2, r.y + (r.h - icon_px) / 2,
+			k == dock_pressed || (L.dk[k] == flash && t < flash_until));
 	}
 	clip_reset();
 }
@@ -2220,7 +2793,6 @@ static int memfd_buffer(const char *name, int w, int h, uint32_t fmt, uint32_t *
 }
 
 /* the idle UI buffer goes away (sway keeps its texture); the next draw maps a new one and redraws all */
-static int debug;                    /* MILUX_DEBUG=1: draw timings on stderr */
 static int snap_used;                /* this buffer starts from the cached frame: damage all of it */
 static int ui_hidden, snap_ok, snap_bw, snap_bh;   /* see snap_save() */
 static int snap_load(void);
@@ -2232,6 +2804,7 @@ static void ui_drop_buffer(void)
 	if (!ui_buf || busy) return;
 	if (debug) fprintf(stderr, "milux-home: ui buffer dropped\n");
 	fonts_drop();
+	wblk_free();
 	wl_buffer_destroy(ui_buf);
 	munmap(ui_pix, ui_size);
 	ui_buf = NULL; ui_pix = NULL;
@@ -2326,6 +2899,7 @@ static void ui_force_drop(void)
 	munmap(ui_pix, ui_size);
 	ui_buf = NULL; ui_pix = NULL; busy = 0;
 	fonts_drop();
+	wblk_free();
 }
 
 
@@ -2333,6 +2907,7 @@ static void ui_draw(void)
 {
 	long long t0 = debug ? now_ms() : 0;
 	int full = dirty_all || !ui_buf;
+	if (!L.land && dirty_clock) dirty_grid = 1;      /* portrait: the clock and date widgets scroll with the grid */
 	ui_make_buffer();
 	target(ui_pix, ui_bw, ui_bh);
 	if (dirty_all) {
@@ -2783,12 +3358,14 @@ static void la_tick(void)
  * to fit the new shape (RC_TURN ms, M3 emphasized decelerate), drawn on the CPU at that size and scaled up by the
  * compositor (~1 ms a frame). It stays while the apps re-lay out (at most RC_MAX ms in all) and fades out through
  * the alpha modifier (RC_OUT ms); then everything is freed. Pictures are in panel coordinates: wl_surface's buffer
- * transform follows the output's. Without a capture (no screencopy, or it fails or is late): the earlier cover, a
- * fade to the surface colour. Nothing while the screen is off. */
-#define RC_IN 120
+ * transform follows the output's. The wrapper is told to turn only once the compositor has shown the picture (its
+ * first frame callback), and when the output has turned, the new size and the picture for it go in one commit (the
+ * old buffer stretched to the new size would show for a frame). Without a capture (no screencopy; it fails, as it
+ * does at once while the panel is powered off: sway 1.12 disables the output, wlroots refuses; or it is late)
+ * there is no cover at all: a flat colour fade over the turn looked worse than the turn itself. */
 #define RC_TURN 380
 #define RC_OUT 220
-#define RC_MAX 1600
+#define RC_MAX 2200
 #define RC_DIV 4
 static int out_transform;
 static struct zwlr_screencopy_manager_v1 *scm;   /* bound in registry_global; also used by recents.c */
@@ -2804,7 +3381,7 @@ static struct {
 	uint32_t *cpix, *snap;                   /* full capture (briefly), the quarter-size picture */
 	size_t csize;
 	int cw, ch, cstride, cfmt, chave, cyinv, sw, sh;
-	int on, phase, w, h, w0, h0, frame_pending, from, to, frames, flat, ready;
+	int on, phase, w, h, w0, h0, frame_pending, from, to, frames, ready;
 	long long t0, pt0, frame_at, turned_at, anim0;
 } RC;
 
@@ -2835,33 +3412,46 @@ static void rc_stop(void)
 	if (RC.s) wl_surface_destroy(RC.s);
 	if (RC.b) wl_buffer_destroy(RC.b);
 	free(RC.snap);
-	if (debug && RC.on) fprintf(stderr, "milux-home: rotation cover (%s): %d frames, %lld ms, turned after %lld ms\n",
-		RC.flat ? "flat" : "turning", RC.frames, now_ms() - RC.t0, RC.turned_at ? RC.turned_at - RC.t0 : -1);
+	if (debug && RC.on && RC.snap) fprintf(stderr, "milux-home: rotation cover: %d frames, %lld ms, turned after %lld ms, turn began %lld ms later\n",
+		RC.frames, now_ms() - RC.t0, RC.turned_at ? RC.turned_at - RC.t0 : -1, RC.anim0 && RC.turned_at ? RC.anim0 - RC.turned_at : -1);
 	if (!RC.ready && RC.on) rc_ready_flag();
 	memset(&RC, 0, sizeof RC);
 }
+static void rc_frame(void);
 static void rc_configure(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t serial, uint32_t w, uint32_t h)
 {
 	(void)d;
 	zwlr_layer_surface_v1_ack_configure(ls, serial);
+	int resized = RC.w0 && ((int)w != RC.w || (int)h != RC.h);
 	RC.w = w; RC.h = h;
 	if (!RC.w0) { RC.w0 = w; RC.h0 = h; }
 	if (RC.vp) wp_viewport_set_destination(RC.vp, w, h);
+	if (resized && RC.snap && RC.phase == 1) {         /* the output turned: new size + its picture, one commit */
+		if (!RC.turned_at) RC.turned_at = now_ms();
+		rc_frame();
+		return;
+	}
 	wl_surface_commit(RC.s);
 }
 static void rc_closed(void *d, struct zwlr_layer_surface_v1 *ls) { (void)d; (void)ls; rc_stop(); }
 static const struct zwlr_layer_surface_v1_listener rc_ls_l = { rc_configure, rc_closed };
-static void rc_frame_done(void *d, struct wl_callback *cb, uint32_t t) { (void)d; (void)t; wl_callback_destroy(cb); RC.frame_pending = 0; }
+static void rc_frame_done(void *d, struct wl_callback *cb, uint32_t t)
+{
+	(void)d; (void)t;
+	wl_callback_destroy(cb);
+	RC.frame_pending = 0;
+	if (!RC.ready && RC.snap) {                          /* the picture is on screen: the output may turn now */
+		if (debug) fprintf(stderr, "milux-home: rotation cover: shown after %lld ms\n", now_ms() - RC.t0);
+		rc_ready_flag();
+	}
+}
 static const struct wl_callback_listener rc_frame_l = { rc_frame_done };
 
 /* ---- the capture: full panel resolution in, a quarter-size picture out ---- */
-static void rc_go_flat(void)
+static void rc_go_flat(void)                             /* no picture: no cover (and the wrapper turns at once) */
 {
-	if (debug) fprintf(stderr, "milux-home: rotation cover: flat (scm %d, have %d, buffer %d, %lld ms)\n", !!scm, RC.chave, !!RC.cb, now_ms() - RC.t0);
-	rc_cap_free();
-	free(RC.snap); RC.snap = NULL;
-	RC.flat = 1; RC.phase = 1; RC.pt0 = 0;
-	rc_ready_flag();                                     /* the flat cover fades in while the output turns */
+	if (debug) fprintf(stderr, "milux-home: rotation cover: none (scm %d, have %d, buffer %d, %lld ms)\n", !!scm, RC.chave, !!RC.cb, now_ms() - RC.t0);
+	rc_stop();
 }
 static void rc_cap_copy(void)
 {
@@ -2890,11 +3480,10 @@ static void rc_c_failed(void *d, struct zwlr_screencopy_frame_v1 *f) { (void)d; 
 static void rc_c_damage(void *d, struct zwlr_screencopy_frame_v1 *f, uint32_t x, uint32_t y, uint32_t w, uint32_t h) { (void)d; (void)f; (void)x; (void)y; (void)w; (void)h; }
 static void rc_c_dmabuf(void *d, struct zwlr_screencopy_frame_v1 *f, uint32_t fmt, uint32_t w, uint32_t h) { (void)d; (void)f; (void)fmt; (void)w; (void)h; }
 static void rc_c_bdone(void *d, struct zwlr_screencopy_frame_v1 *f) { (void)d; (void)f; if (!RC.chave) rc_go_flat(); else if (!RC.cb) rc_cap_copy(); }
-static void rc_frame(void);
 static void rc_c_ready(void *d, struct zwlr_screencopy_frame_v1 *f, uint32_t a, uint32_t b, uint32_t c)
 {
 	(void)d; (void)f; (void)a; (void)b; (void)c;
-	if (!RC.on || RC.flat) return;
+	if (!RC.on) return;
 	int sw = RC.cw / RC_DIV, sh = RC.ch / RC_DIV, st = RC.cstride / 4;
 	RC.snap = malloc((size_t)sw * sh * 4);
 	if (!RC.snap) { rc_go_flat(); return; }
@@ -2916,8 +3505,7 @@ static void rc_c_ready(void *d, struct zwlr_screencopy_frame_v1 *f, uint32_t a, 
 	rc_cap_free();                                       /* the 12 MB capture goes right away */
 	if (debug) fprintf(stderr, "milux-home: rotation cover: capture %dx%d in %lld ms\n", RC.cw, RC.ch, now_ms() - RC.t0);
 	RC.phase = 1;
-	rc_frame();                                          /* the picture, exactly as on screen */
-	rc_ready_flag();
+	rc_frame();                                          /* the picture, exactly as on screen; ready once shown */
 }
 static const struct zwlr_screencopy_frame_v1_listener rc_c_l = { rc_c_buffer, rc_c_flags, rc_c_ready, rc_c_failed, rc_c_damage, rc_c_dmabuf, rc_c_bdone };
 
@@ -2991,78 +3579,59 @@ static void rc_commit(struct wl_buffer *b, int bw, int bh, int tr, long long t)
 	if (old) wl_buffer_destroy(old);
 }
 
+/* the transform to draw for: the output's, or, when its new geometry has not come yet but the overlay already has
+ * the turned size, the one asked for */
+static int rc_tr(void)
+{
+	int odd = (RC.w > RC.h) != (RC.sw > RC.sh);
+	return (out_transform & 1) == odd ? out_transform : RC.to;
+}
+
 static void rc_frame(void)
 {
 	long long t = now_ms();
-	if (!RC.w || RC.phase == 0) return;                  /* not configured yet, or still capturing */
-	if (!RC.flat) {
-		if (RC.phase == 1) {                             /* before and around the turn: the picture where it was */
-			/* start once the overlay has its new size (a quarter turn swaps it; at most 100 ms of waiting) */
-			int sized = !((RC.from ^ out_transform) & 1) || (RC.w == RC.h0 && RC.h == RC.w0) || t - RC.turned_at > 100;
-			if (RC.turned_at && !RC.anim0) { if (!sized) return; RC.anim0 = t; }
-			float ang = 0, sc = 1;
-			if (RC.anim0) {
-				float k = (t - RC.anim0) / (float)(RC_TURN * slow);
-				if (k >= 1) { k = 1; RC.phase = 2; }
-				int d = rc_deg(RC.from) - rc_deg(out_transform);
-				d = ((d % 360) + 540) % 360 - 180;       /* shortest way, 180 stays 180 */
-				if (d == -180) d = 180;
-				float e = EZ_DECEL(k), fit = (d == 90 || d == -90) ? (float)(RC.sw < RC.sh ? RC.sw : RC.sh) / (RC.sw > RC.sh ? RC.sw : RC.sh) : 1;
-				ang = d * (float)M_PI / 180 * e;
-				sc = 1 + (fit - 1) * e;
-			}
-			struct wl_buffer *b = rc_draw_turned(ang, sc, 1);
-			if (b) rc_commit(b, RC.sw, RC.sh, out_transform, t);
-			return;
+	if (!RC.w || RC.phase == 0 || !RC.snap) return;     /* not configured yet, or still capturing */
+	int tr = rc_tr();
+	if (RC.phase == 1) {                                 /* before and around the turn: the picture where it was */
+		/* start once the overlay has its new size (a quarter turn swaps it; at most 100 ms of waiting) */
+		int sized = !((RC.from ^ tr) & 1) || (RC.w == RC.h0 && RC.h == RC.w0) || t - RC.turned_at > 100;
+		if (RC.turned_at && !RC.anim0) { if (!sized) return; RC.anim0 = t; }
+		float ang = 0, sc = 1;
+		if (RC.anim0) {
+			float k = (t - RC.anim0) / (float)(RC_TURN * slow);
+			if (k >= 1) { k = 1; RC.phase = 2; }
+			int d = rc_deg(RC.from) - rc_deg(tr);
+			d = ((d % 360) + 540) % 360 - 180;           /* shortest way, 180 stays 180 */
+			if (d == -180) d = 180;
+			float e = EZ_DECEL(k), fit = (d == 90 || d == -90) ? (float)(RC.sw < RC.sh ? RC.sw : RC.sh) / (RC.sw > RC.sh ? RC.sw : RC.sh) : 1;
+			ang = d * (float)M_PI / 180 * e;
+			sc = 1 + (fit - 1) * e;
 		}
-		if (RC.phase == 2) {                             /* turned: wait for the apps (and our home) to redraw */
-			int done = t - RC.anim0 > RC_TURN * slow + 60 && !bg_dirty && !dirty_all && !busy;
-			if (!done && t - RC.t0 < RC_MAX) return;
-			RC.phase = 3; RC.pt0 = t - 16;
-			if (!RC.am) { rc_stop(); return; }
-			return;
-		}
-		float k = (t - RC.pt0) / (float)(RC_OUT * slow);
-		if (k >= 1) { rc_stop(); return; }
-		wp_alpha_modifier_surface_v1_set_multiplier(RC.am, (uint32_t)((1 - EZ_STD(k)) * 4294967295.0));
-		struct wl_callback *cb = wl_surface_frame(RC.s);
-		wl_callback_add_listener(cb, &rc_frame_l, NULL);
-		RC.frame_pending = 1; RC.frame_at = t; RC.frames++;
-		wl_surface_commit(RC.s);
+		struct wl_buffer *b = rc_draw_turned(ang, sc, 1);
+		if (b) rc_commit(b, RC.sw, RC.sh, tr, t);
 		return;
 	}
-	/* flat cover: fade to the surface colour, hold while things re-lay out, fade out */
-	float a = 1;
-	if (RC.phase == 1) {
-		if (!RC.pt0) RC.pt0 = t - 16;
-		float k = (t - RC.pt0) / (float)(RC_IN * slow);
-		if (k >= 1) { k = 1; RC.phase = 2; }
-		a = EZ_STD(k);
-	} else if (RC.phase == 2) {
-		int done = RC.turned_at && t - RC.turned_at > 60 && !bg_dirty && !dirty_all && !busy;
+	if (RC.phase == 2) {                                 /* turned: wait for the apps (and our home) to redraw */
+		int done = t - RC.anim0 > RC_TURN * slow + 60 && !bg_dirty && !dirty_all && !busy;
 		if (!done && t - RC.t0 < RC_MAX) return;
 		RC.phase = 3; RC.pt0 = t - 16;
+		if (!RC.am) rc_stop();
 		return;
-	} else {
-		float k = (t - RC.pt0) / (float)(RC_OUT * slow);
-		if (k >= 1) { rc_stop(); return; }
-		a = 1 - EZ_DECEL(k);
 	}
-	uint32_t c = M3.valid ? M3.surface : TH.light ? 0xf2f2f7 : 0x15161a;
-	int A = (int)(a * 255 + 0.5f);
-	uint32_t *px;
-	struct wl_buffer *b;
-	if (memfd_buffer("milux-rotate", 1, 1, WL_SHM_FORMAT_ARGB8888, &px, &b) < 0) return;
-	*px = (uint32_t)A << 24 | mul8(c >> 16 & 255, A) << 16 | mul8(c >> 8 & 255, A) << 8 | mul8(c & 255, A);
-	munmap(px, 4);
-	rc_commit(b, 1, 1, 0, t);
+	float k = (t - RC.pt0) / (float)(RC_OUT * slow);
+	if (k >= 1) { rc_stop(); return; }
+	wp_alpha_modifier_surface_v1_set_multiplier(RC.am, (uint32_t)((1 - EZ_STD(k)) * 4294967295.0));
+	struct wl_callback *cb = wl_surface_frame(RC.s);
+	wl_callback_add_listener(cb, &rc_frame_l, NULL);
+	RC.frame_pending = 1; RC.frame_at = t; RC.frames++;
+	wl_surface_commit(RC.s);
 }
 
 static int rc_timeout(void)
 {
 	if (!RC.on) return -1;
-	if (RC.phase == 0) return 16;
-	if (RC.phase == 2) return 16;
+	if (RC.phase == 0 || RC.phase == 2) return 16;
+	if (RC.phase == 1 && !RC.turned_at && RC.frames) return 50;     /* waiting for the turn (an event) */
 	return RC.frame_pending ? 40 : 0;
 }
 
@@ -3070,10 +3639,16 @@ static void rc_tick(void)
 {
 	if (!RC.on) return;
 	long long t = now_ms();
-	if (RC.phase == 0 && t - RC.t0 > 200) { if (debug) fprintf(stderr, "milux-home: rotation cover: capture late\n"); rc_go_flat(); }
+	if (RC.phase == 0 && t - RC.t0 > 200) { if (debug) fprintf(stderr, "milux-home: rotation cover: capture late\n"); rc_go_flat(); return; }
 	if (RC.frame_pending && t - RC.frame_at > 40) RC.frame_pending = 0;
 	/* the output turned: show the picture with the new buffer transform at once (it stays physically in place) */
-	if (!RC.flat && RC.phase == 1 && RC.turned_at && !RC.anim0) RC.frame_pending = 0;
+	if (RC.phase == 1 && RC.turned_at && !RC.anim0) RC.frame_pending = 0;
+	/* before the turn the picture stands still: one commit is enough (re-drawing it would only cost frames) */
+	if (RC.phase == 1 && !RC.turned_at && RC.frames) {
+		if (t - RC.t0 > RC_MAX && RC.am) { RC.phase = 3; RC.pt0 = t - 16; }   /* it never turned: fade away */
+		else if (t - RC.t0 > RC_MAX) rc_stop();
+		return;
+	}
 	if (!RC.frame_pending || RC.phase == 2) rc_frame();
 }
 
@@ -3126,14 +3701,13 @@ static int hit_grid(int x, int y)
 
 static int hit_dock(int x, int y)
 {
-	for (int k = 0; k < nfav && L.dock.h; k++) {
+	for (int k = 0; k < L.ndk && L.dock.h; k++) {
 		rect r = dock_rect(k);
 		if (x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h) return k;
 	}
 	return -1;
 }
 
-static int in_rect(rect r, int x, int y) { return r.w > 0 && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h; }
 static int in_pane(int x, int y) { return x >= L.pane.x && y >= L.pane.y && x < L.pane.x + L.pane.w && y < L.pane.y + L.pane.h; }
 
 static void press(float lx, float ly)
@@ -3150,7 +3724,8 @@ static void press(float lx, float ly)
 	dock_pressed = pressed < 0 ? hit_dock((int)x, (int)y) : -1;
 	radio_pressed = pressed < 0 && dock_pressed < 0 && in_rect(L.radio, (int)x, (int)y);
 	if (radio_pressed) dirty_clock = 1;
-	if (pressed >= 0) dirty_grid = 1;
+	wid_pressed = pressed < 0 && dock_pressed < 0 && !radio_pressed ? hit_widget((int)x, (int)y) : 0;
+	if (pressed >= 0 || wid_pressed) dirty_grid = 1;
 	if (dock_pressed >= 0) dirty_dock = 1;
 }
 
@@ -3165,6 +3740,7 @@ static void motion(float lx, float ly)
 	if (!dragging && in_pane((int)down_x, (int)down_y) && fabsf(y - down_y) > 10 * S) {
 		dragging = 1;
 		if (pressed >= 0) { pressed = -1; }
+		wid_pressed = 0;
 		dirty_grid = 1;
 	}
 	if (dragging) {
@@ -3180,6 +3756,7 @@ static void motion(float lx, float ly)
 	} else if (pressed >= 0 && hit_grid((int)x, (int)y) != pressed) { pressed = -1; dirty_grid = 1; }
 	else if (dock_pressed >= 0 && hit_dock((int)x, (int)y) != dock_pressed) { dock_pressed = -1; dirty_dock = 1; }
 	else if (radio_pressed && !in_rect(L.radio, (int)x, (int)y)) { radio_pressed = 0; dirty_clock = 1; }
+	else if (wid_pressed && hit_widget((int)x, (int)y) != wid_pressed) { wid_pressed = 0; dirty_grid = 1; }
 	last_y = y; last_t = t;
 }
 
@@ -3194,21 +3771,23 @@ static void release(void)
 		dirty_grid = 1;
 		return;
 	}
-	int target_app = pressed >= 0 ? pressed : dock_pressed >= 0 ? fav[dock_pressed] : -1, was_dock = pressed >= 0 ? -1 : dock_pressed;
+	int target_app = pressed >= 0 ? pressed : dock_pressed >= 0 ? L.dk[dock_pressed] : -1, was_dock = pressed >= 0 ? -1 : dock_pressed;
 	if (pressed >= 0) dirty_grid = 1;
 	if (dock_pressed >= 0) dirty_dock = 1;
-	int radio = radio_pressed;
+	int radio = radio_pressed, wk = wid_pressed;
 	if (radio) { radio_pressed = 0; dirty_clock = 1; }
+	if (wk) { wid_pressed = 0; dirty_grid = 1; }
 	pressed = dock_pressed = -1;
 	/* the finger must still be on the target it went down on (the layout may have been redone meanwhile) */
 	if (target_app >= 0 && (was_dock >= 0 ? hit_dock((int)last_x, (int)last_y) != was_dock : hit_grid((int)last_x, (int)last_y) != target_app)) target_app = -1;
 	if (radio && !in_rect(L.radio, (int)last_x, (int)last_y)) radio = 0;
-	app *a = radio ? find_app("mocha-radio.desktop") : target_app >= 0 && target_app < napps ? &apps[target_app] : NULL;
+	if (wk && hit_widget((int)last_x, (int)last_y) != wk) wk = 0;
+	app *a = radio ? find_app("mocha-radio.desktop") : wk ? widget_app(wk) : target_app >= 0 && target_app < napps ? &apps[target_app] : NULL;
 	if (!a && !radio) return;
 	long long t = now_ms();
 	const char *why = tap_refusal(down_refused, t - down_t, moved, TAP_SLOP, multi, layout_gen != down_gen, t - last_launch);
 	const char *name = a ? a->id : "mocha-radio";
-	const char *from = radio ? "radio card" : was_dock >= 0 ? "dock" : "grid";
+	const char *from = radio ? "radio card" : wk ? "widget" : was_dock >= 0 ? "dock" : "grid";
 	if (why) {
 		fprintf(stderr, "milux-home: tap on %s (%s) ignored: %s [%.0f,%.0f -> %.0f,%.0f, %lld ms, moved %.0f px, event age %d ms]\n",
 			name, from, why, down_x / S, down_y / S, last_x / S, last_y / S, t - down_t, moved / S, down_age);
@@ -3221,14 +3800,17 @@ static void release(void)
 	if (q_dryrun) fprintf(stderr, "milux-home: would launch %s\n", a->path);
 	else launch_app(a);
 	if (radio) { la_start(a, L.radio); return; }
+	if (wk) { la_start(a, wscroll(wk == 1 ? L.wx : wk == 2 ? L.wc : L.wd)); return; }
 	rect ib = was_dock >= 0 ? (rect){ dock_rect(was_dock).x + (L.dcell - icon_px) / 2, dock_rect(was_dock).y + (L.dockbar.h - icon_px) / 2,
 		icon_px, icon_px } : card_icon(cell_rect(target_app));
 	la_start(a, ib);
 	if (!LA.on) { flash = target_app; flash_until = now_ms() + 350; }   /* no animation possible: flash the tile */
+	recent_push(a->id);                  /* after the animation's start: the dock may change */
+	dock_build();
 	dirty_grid = dirty_dock = 1;
 }
 
-static void cancel(void) { down = dragging = 0; pressed = dock_pressed = -1; if (radio_pressed) dirty_clock = 1; radio_pressed = 0; dirty_grid = dirty_dock = 1; }
+static void cancel(void) { down = dragging = 0; pressed = dock_pressed = -1; if (radio_pressed) dirty_clock = 1; radio_pressed = wid_pressed = 0; dirty_grid = dirty_dock = 1; }
 
 static void fling_step(void)
 {
@@ -3482,6 +4064,8 @@ static int snapshot_main(const char *size, const char *out, float sc)
 	if (!(wall_path(ui_bw > ui_bh, p, sizeof p) && paint_image(p, wall, ui_bw, ui_bh))) paint_gradient(wall, ui_bw, ui_bh);
 	make_wall_small(wall, ui_bw, ui_bh);
 	target(ui_pix, ui_bw, ui_bh);
+	wx_place();
+	wx_load_cache();
 	layout();
 	scroll = sc * L.smax;
 	draw_side(); draw_grid(); draw_dock();
@@ -3637,12 +4221,18 @@ int main(int argc, char **argv)
 	if (cfg.edge_gestures && getenv("XDG_RUNTIME_DIR") && (gfd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) >= 0 &&
 		inotify_add_watch(gfd, getenv("XDG_RUNTIME_DIR"), IN_CLOSE_WRITE | IN_MOVED_TO) < 0) { close(gfd); gfd = -1; }
 	preload_at = now_ms() + 20000;           /* background apps once the session has settled */
+	wx_place();
+	wx_load_cache();
+	wx_tick();
 	while (!quit) {
-		if (bg_dirty && bg_w && bg_h) draw_wallpaper();
+		/* while the rotation cover turns, the wallpaper (~450 ms) and home (~140 ms) redraws wait: drawn in this
+		 * same loop they took every frame of the turn (8 frames in ~1.1 s); the cover hides them until they are done */
+		int rc_turning = RC.on && RC.phase <= 1;
+		if (bg_dirty && bg_w && bg_h && !rc_turning) draw_wallpaper();
 		int anim = dragging || flinging;
 		if (frame_pending && now_ms() - frame_at > 500) frame_pending = 0;   /* hidden: callbacks don't come */
 		/* while an app-open animation runs, the home redraw waits (it is covered, and must not steal its frames) */
-		if (ui_w && ui_h && (dirty_all || dirty_clock || dirty_grid || dirty_dock) && !busy && (!anim || !frame_pending) && !LA.on && !ui_hidden)
+		if (ui_w && ui_h && (dirty_all || dirty_clock || dirty_grid || dirty_dock) && !busy && (!anim || !frame_pending) && !LA.on && !ui_hidden && !rc_turning)
 			ui_draw();
 		q_flush();
 		rv_flush();
@@ -3663,7 +4253,8 @@ int main(int argc, char **argv)
 		{ int vt = rv_timeout(); if (vt >= 0 && (timeout < 0 || vt < timeout)) timeout = vt; }
 		if (ui_idle()) { int dt = ui_drop_at > t ? (int)(ui_drop_at - t) : 0; if (timeout < 0 || dt < timeout) timeout = dt; }
 		if (ui_buf && busy) { long long st = ui_commit_at + UI_STUCK_MS + 1 - t; int dt = st > 0 ? (int)st : 0; if (timeout < 0 || dt < timeout) timeout = dt; }
-		struct pollfd p[9 + NJOBS + QJN] = { { wfd, POLLIN, 0 }, { tfd, POLLIN, 0 }, { sfd, POLLIN, 0 }, { ifd, POLLIN, 0 } };
+		struct pollfd p[10 + NJOBS + QJN] = { { wfd, POLLIN, 0 }, { tfd, POLLIN, 0 }, { sfd, POLLIN, 0 }, { ifd, POLLIN, 0 } };
+		p[9 + NJOBS + QJN] = (struct pollfd){ WX.fd, POLLIN, 0 };      /* the weather fetch */
 		p[7 + NJOBS + QJN] = (struct pollfd){ SI.fd, POLLIN, 0 };      /* sway IPC (Recents) */
 		p[8 + NJOBS + QJN] = (struct pollfd){ gfd, POLLIN, 0 };
 		p[6 + NJOBS + QJN] = (struct pollfd){ LA.on ? LA.ipc : -1, POLLIN, 0 };
@@ -3671,7 +4262,7 @@ int main(int argc, char **argv)
 		p[5 + NJOBS + QJN] = (struct pollfd){ O.fd, POLLIN, 0 };
 		for (int i = 0; i < NJOBS; i++) p[4 + i] = (struct pollfd){ job[i].fd, POLLIN, 0 };
 		for (int i = 0; i < QJN; i++) p[4 + NJOBS + i] = (struct pollfd){ qj[i].fd, POLLIN, 0 };
-		int n = poll(p, 9 + NJOBS + QJN, timeout);
+		int n = poll(p, 10 + NJOBS + QJN, timeout);
 		if (n > 0 && (p[0].revents & POLLIN)) {
 			if (wl_display_read_events(dpy) < 0) break;
 		} else wl_display_cancel_read(dpy);
@@ -3684,6 +4275,7 @@ int main(int argc, char **argv)
 			uint64_t v;
 			if (read(tfd, &v, sizeof v) < 0 && errno == ECANCELED) arm_minute(tfd);   /* clock was set */
 			dirty_clock = 1;
+			wx_tick();
 			q_minute();
 			if (th_due()) q_run("milux-theme apply");          /* auto mode: sunrise / sunset */
 			osd_fifo_check();
@@ -3721,7 +4313,9 @@ int main(int argc, char **argv)
 			th_load_mode();
 			if (th_load_scheme()) { bg_dirty = 1; dirty_all = 1; q_theme(); }
 			else q_mode();
+			if (wx_place()) wx_tick();                         /* a new weather place */
 		}
+		if (n > 0 && WX.fd >= 0 && (p[9 + NJOBS + QJN].revents & (POLLIN | POLLHUP | POLLERR))) wx_read();
 		for (int i = 0; i < NJOBS; i++)
 			if (job[i].fd >= 0 && n > 0 && (p[4 + i].revents & (POLLIN | POLLHUP | POLLERR))) svg_done(i);
 		for (int i = 0; i < QJN; i++)
