@@ -876,7 +876,10 @@ static void draw_icon_px(const uint32_t *px, float cx, float cy, float s)
 }
 
 /* ================= apps ================= */
-enum { F_FEAT = 1, F_MIPAD = 2, F_MILUX = 4, F_UNAVAIL = 8, F_CATALOG = 16, F_BUILD = 32 };
+enum { F_FEAT = 1, F_MIPAD = 2, F_MILUX = 4, F_UNAVAIL = 8, F_CATALOG = 16, F_BUILD = 32, F_TOUCH = 64 };
+/* touch friendly: the catalogue's touch flag (declared in AppStream, or built on libadwaita / Kirigami), or tested on the tablet */
+#define TOUCH(a) (((a)->flags & (F_TOUCH | F_MIPAD)) != 0)
+#define CAT_HEADER "#milux-store-catalog 2\n"
 typedef struct {
 	char *pkg, *name, *summary, *cats, *icon, *stock, *origin, *home, *desc, *desk, *id;
 	int flags;
@@ -887,6 +890,7 @@ static int napps, capps;
 static char *cur_buf, *cat_buf;
 static char catalog_path[PATH_MAX];
 static time_t catalog_mtime;
+static int cat_stale;              /* the cache is in an older format (no touch flags): rebuilt on the next check */
 
 /* installed packages: name -> version, from apk's database */
 #define NINST 8192
@@ -958,7 +962,8 @@ static void apps_load(void)
 	cur_buf = slurp(APPS_TSV, NULL);
 	cat_buf = slurp(catalog_path, NULL);
 	catalog_mtime = mtime_of(catalog_path);
-	char *f[10];
+	cat_stale = cat_buf && strncmp(cat_buf, CAT_HEADER, strlen(CAT_HEADER));
+	char *f[11];
 	for (char *l = cur_buf; l && *l; ) {                     /* curated: pkg name summary cats icon flags desktop desc */
 		char *e = strchr(l, '\n');
 		if (e) *e = 0;
@@ -972,14 +977,15 @@ static void apps_load(void)
 		}
 		l = e ? e + 1 : NULL;
 	}
-	for (char *l = cat_buf; l && *l; ) {                     /* catalogue: id pkg name summary cats icon stock origin home desc */
+	for (char *l = cat_buf; l && *l; ) {                     /* catalogue: id pkg name summary cats icon stock origin home desc touch */
 		char *e = strchr(l, '\n');
 		if (e) *e = 0;
-		if (l[0] && split_tabs(l, f, 10) >= 8) {
+		if (l[0] && l[0] != '#' && split_tabs(l, f, 11) >= 8) {
 			for (int i = 0; i < 10; i++) unescape(f[i]);
+			int touch = f[10][0] == '1' ? F_TOUCH : 0;
 			app *a = find_app(f[1]);
 			if (a) {                                         /* curated: fill what the list leaves out */
-				a->flags |= F_CATALOG;
+				a->flags |= F_CATALOG | touch;
 				if (!a->desc[0]) a->desc = f[9];
 				if (!a->home[0]) a->home = f[8];
 				if (!a->icon[0]) a->icon = f[5];
@@ -988,7 +994,7 @@ static void apps_load(void)
 				if (!a->stock[0]) a->stock = f[6];
 			} else if ((a = add_app())) {
 				a->id = f[0]; a->pkg = f[1]; a->name = f[2]; a->summary = f[3]; a->cats = f[4]; a->icon = f[5];
-				a->stock = f[6]; a->origin = f[7]; a->home = f[8]; a->desc = f[9]; a->desk = empty_str; a->flags = F_CATALOG;
+				a->stock = f[6]; a->origin = f[7]; a->home = f[8]; a->desc = f[9]; a->desk = empty_str; a->flags = F_CATALOG | touch;
 			}
 		}
 		l = e ? e + 1 : NULL;
@@ -1298,6 +1304,17 @@ static time_t sw_newest(void)
 		}
 		if (dir) closedir(dir);
 	}
+	/* the touch flags also come from the repository indexes: a refresh that changed them rebuilds the cache */
+	DIR *dir = t ? opendir("/var/cache/apk") : NULL;
+	struct dirent *de;
+	while (dir && (de = readdir(dir))) {
+		if (strncmp(de->d_name, "APKINDEX.", 9)) continue;
+		char p[PATH_MAX];
+		snprintf(p, sizeof p, "/var/cache/apk/%s", de->d_name);
+		time_t m = mtime_of(p);
+		if (m > t) t = m;
+	}
+	if (dir) closedir(dir);
 	return t;
 }
 
@@ -1305,7 +1322,7 @@ static void catalog_check(void)
 {
 	time_t sw = sw_newest();
 	if (!sw || job_running(T_CATALOG)) return;
-	if (catalog_mtime && sw <= catalog_mtime) return;
+	if (catalog_mtime && sw <= catalog_mtime && !cat_stale) return;
 	char *argv[] = { CATALOG_TOOL, catalog_path, user_sw, NULL };
 	spawn(catalog_done, T_CATALOG, 0, argv);
 }
@@ -1338,8 +1355,11 @@ static int rail, CX0, CW, VH, PX0;
 #define RAILW 96
 static struct { int on, push, from; long long t0; } nav;
 
-enum { R_SECTION, R_NOTE, R_BUTTON, R_INFO, R_APP, R_CARDS, R_HERO, R_PROG, R_FIELD, R_CAT, R_UPD, R_DESC, R_MSG };
-enum { A_NONE, A_APP, A_CAT, A_INSTALL, A_REMOVE, A_RMYES, A_RMNO, A_OPEN, A_REFRESH, A_UPALL, A_UPYES, A_UPNO, A_FIELD, A_CLEAR, A_TAB, A_CATALOG };
+enum { R_SECTION, R_NOTE, R_BUTTON, R_INFO, R_APP, R_CARDS, R_HERO, R_PROG, R_FIELD, R_CAT, R_UPD, R_DESC, R_MSG, R_CHIP };
+enum { A_NONE, A_APP, A_CAT, A_INSTALL, A_REMOVE, A_RMYES, A_RMNO, A_OPEN, A_REFRESH, A_UPALL, A_UPYES, A_UPNO, A_FIELD, A_CLEAR, A_TAB, A_CATALOG, A_TOUCH };
+static int touch_only;             /* the "Touch friendly" filter chip of Featured, Categories, a category and Search */
+#define TOUCH_LABEL "Touch friendly"
+#define shown(a) (!touch_only || TOUCH(a))
 typedef struct {
 	int type, act, arg, style, dis, on;
 	app *a;
@@ -1372,14 +1392,17 @@ static void add_msg(const char *t, int err) { if (t && t[0]) { row *r = add(R_MS
 static void add_button(int act, int arg, const char *t, int style, int dis) { row *r = add(R_BUTTON, act, arg, t); r->style = style; r->dis = dis; }
 static void add_info(const char *t, const char *v) { if (v && v[0]) snprintf(add(R_INFO, 0, 0, t)->v, sizeof rows[0].v, "%s", v); }
 static void add_app_row(app *a) { row *r = add(R_APP, A_APP, 0, a->name); r->a = a; }
+static void add_touch_chip(void) { add(R_CHIP, A_TOUCH, 0, TOUCH_LABEL)->on = touch_only; }
+/* the filter chip's width (logical px): label, padding, and the check of the selected state */
+static int chip_w(const char *t) { return text_width_b(t, 15, 1) + 2 * 16 + 22; }
 
 static int is_card(int type) { return type == R_INFO || type == R_APP || type == R_CAT || type == R_UPD || type == R_FIELD || type == R_PROG; }
-static int tappable(const row *r) { return !r->dis && (r->type == R_BUTTON || r->type == R_APP || r->type == R_CAT || r->type == R_FIELD || r->type == R_CARDS); }
+static int tappable(const row *r) { return !r->dis && (r->type == R_BUTTON || r->type == R_APP || r->type == R_CAT || r->type == R_FIELD || r->type == R_CARDS || r->type == R_CHIP); }
 
 static int app_cmp(const void *x, const void *y)
 {
 	const app *a = *(app *const *)x, *b = *(app *const *)y;
-	int fa = (a->flags & F_MIPAD) != 0, fb = (b->flags & F_MIPAD) != 0;
+	int fa = (a->flags & F_MIPAD) ? 2 : TOUCH(a), fb = (b->flags & F_MIPAD) ? 2 : TOUCH(b);    /* Mi Pad 1, then touch friendly */
 	if (fa != fb) return fb - fa;
 	return strcasecmp(a->name, b->name);
 }
@@ -1399,8 +1422,10 @@ static void build_feat(void)
 	for (int i = 0; i < napps; i++) {
 		app *a = &apps[i];
 		int g = (a->flags & F_MILUX) ? 1 : (a->flags & F_FEAT) && (a->flags & F_MIPAD) ? 0 : (a->flags & F_FEAT) ? 2 : -1;
-		if (g >= 0 && ngrp[g] < 48) grp[g][ngrp[g]++] = a;
+		if (g >= 0 && ngrp[g] < 48 && shown(a)) grp[g][ngrp[g]++] = a;
 	}
+	add_section(NULL);
+	add_touch_chip();
 	if (ngrp[0]) { add_section("Works well on the Mi Pad 1"); add(R_CARDS, A_APP, 0, NULL); }
 	if (ngrp[2]) { add_section("More to try"); add(R_CARDS, A_APP, 2, NULL); }
 	if (ngrp[1]) { add_section("MiLux apps"); add(R_CARDS, A_APP, 1, NULL); }
@@ -1410,8 +1435,11 @@ static void build_feat(void)
 		add_button(A_CATALOG, 0, cat_fetching ? "Downloading the catalogue…" : "Download the catalogue", 1, cat_fetching);
 		add_msg(cat_err, 1);
 	} else {
-		char t[160];
-		snprintf(t, sizeof t, "%d apps in the catalogue. \"Works on Mi Pad 1\": tested on the tablet with MiLux.", napps);
+		char t[240];
+		int nt = 0;
+		for (int i = 0; i < napps; i++) nt += TOUCH(&apps[i]);
+		snprintf(t, sizeof t, "%d apps in the catalogue, %d of them touch friendly. \"Works on Mi Pad 1\": tested on the tablet with MiLux. "
+			"\"Touch friendly\": made for touch screens by their developers.", napps, nt);
 		add_note(t);
 	}
 }
@@ -1419,9 +1447,11 @@ static void build_feat(void)
 static void build_cats(void)
 {
 	add_section(NULL);
+	add_touch_chip();
+	add_section(NULL);
 	for (int c = 0; c < NCATS; c++) {
 		int n = 0;
-		for (int i = 0; i < napps; i++) if (in_cat(&apps[i], c) && !(apps[i].flags & F_UNAVAIL)) n++;
+		for (int i = 0; i < napps; i++) if (in_cat(&apps[i], c) && !(apps[i].flags & F_UNAVAIL) && shown(&apps[i])) n++;
 		row *r = add(R_CAT, A_CAT, c, cats[c].label);
 		snprintf(r->v, sizeof r->v, "%d", n);
 	}
@@ -1432,11 +1462,13 @@ static void build_cat(void)
 {
 	static app *lst[2048];
 	int n = 0;
-	for (int i = 0; i < napps && n < 2048; i++) if (in_cat(&apps[i], cur_cat)) lst[n++] = &apps[i];
+	for (int i = 0; i < napps && n < 2048; i++) if (in_cat(&apps[i], cur_cat) && shown(&apps[i])) lst[n++] = &apps[i];
 	qsort(lst, n, sizeof *lst, app_cmp);
 	add_section(NULL);
+	add_touch_chip();
+	add_section(NULL);
 	for (int i = 0; i < n && nrows < MAXROWS - 4; i++) add_app_row(lst[i]);
-	if (!n) add_note("No apps in this category yet.");
+	if (!n) add_note(touch_only ? "No touch-friendly apps in this category yet." : "No apps in this category yet.");
 }
 
 static int score(const app *a, const char *s)
@@ -1453,6 +1485,7 @@ static void build_search(void)
 {
 	add_section(NULL);
 	add(R_FIELD, A_FIELD, 0, NULL);
+	add_touch_chip();
 	if (!q[0]) {
 		add_note("Search by name or what an app does: browser, music, pdf, e-book, camera…");
 		return;
@@ -1461,14 +1494,16 @@ static void build_search(void)
 	static int sc[2048];
 	int n = 0;
 	for (int i = 0; i < napps && n < 2048; i++) {
+		if (!shown(&apps[i])) continue;
 		int s = score(&apps[i], q);
 		if (!s) continue;
 		if (apps[i].flags & F_MIPAD) s += 10;
+		else if (apps[i].flags & F_TOUCH) s += 5;
 		int k = n++;
 		while (k > 0 && sc[k - 1] < s) { lst[k] = lst[k - 1]; sc[k] = sc[k - 1]; k--; }   /* insertion by score */
 		lst[k] = &apps[i]; sc[k] = s;
 	}
-	if (!n) { add_note("Nothing found."); return; }
+	if (!n) { add_note(touch_only ? "No touch-friendly app found. Turn off \"" TOUCH_LABEL "\" to see all apps." : "Nothing found."); return; }
 	add_section(NULL);
 	for (int i = 0; i < n && i < 120; i++) add_app_row(lst[i]);
 	if (n > 120) add_note("More results: type more of the name.");
@@ -1628,11 +1663,12 @@ static void build_rows(void)
 		case R_UPD: r->h = 68; break;
 		case R_PROG: r->h = 72; break;
 		case R_FIELD: r->h = 60; break;
+		case R_CHIP: if (i > 0 && rows[i - 1].type == R_FIELD) y += 8, r->y = y; r->h = 40; break;
 		case R_HERO: {
 			app *a = r->a;
 			note_lines = 0;
 			wrap_text(a->summary, 16, colw - 140, 3, count_line, NULL);
-			int chips = (a->flags & (F_MIPAD | F_MILUX)) || a->ver;
+			int chips = (a->flags & (F_MIPAD | F_MILUX)) || TOUCH(a) || a->ver;
 			r->h = 24 + 40 + note_lines * 23 + (chips ? 44 : 8);
 			if (r->h < 136) r->h = 136;
 			break;
@@ -1770,7 +1806,8 @@ static void draw_row(int idx, int ry)
 		}
 		draw_text_fit(a->name, L(tx), L(mid - 12), L(18), C_TEXT, 0, L(right - tx));
 		char sum[200];
-		snprintf(sum, sizeof sum, "%s%s", (a->flags & F_MIPAD) ? "Works on Mi Pad 1 · " : "", a->summary[0] ? a->summary : a->pkg);
+		snprintf(sum, sizeof sum, "%s%s", (a->flags & F_MIPAD) ? "Works on Mi Pad 1 · " : TOUCH(a) ? TOUCH_LABEL " · " : "",
+			a->summary[0] ? a->summary : a->pkg);
 		draw_text_fit(sum, L(tx), L(mid + 14), L(14), C_DIM, 0, L(right - tx));
 		break;
 	}
@@ -1826,8 +1863,22 @@ static void draw_row(int idx, int ry)
 		int nl = wrap_text(a->summary, 16, w - 140, 3, sum_line, xy);
 		int cy = ry + 70 + nl * 23 + 14, cx = L(tx);
 		if (a->flags & F_MIPAD) cx += draw_chip("Works on Mi Pad 1", cx, L(cy), 0, 1) + L(8);
+		if (TOUCH(a)) cx += draw_chip(TOUCH_LABEL, cx, L(cy), 0, 0) + L(8);
 		if (a->flags & F_MILUX) cx += draw_chip("MiLux", cx, L(cy), 2, 0) + L(8);
 		if (a->ver) cx += draw_chip("Installed", cx, L(cy), 1, 1) + L(8);
+		break;
+	}
+	case R_CHIP: {                                               /* M3 filter chip: outlined, or tonal with a check when selected */
+		int cw = chip_w(r->t), ch = 34, cy = mid;
+		uint32_t fg = r->on ? C_TEXT : C_DIM;
+		if (pr || r->on) round_rect(L(x), L(cy - ch / 2), L(cw), L(ch), L(8), pr ? C_PRESS : th.scont, 255);
+		if (!r->on) sd_rbox_stroke(L(x), L(cy - ch / 2), L(x + cw), L(cy + ch / 2), L(8), S, th.outline, 255);
+		int tx = x + 16;
+		if (r->on) {
+			sd_line(L(tx + 1), L(cy), L(tx + 5), L(cy + 4), L(1.2f), fg, 255);
+			sd_line(L(tx + 5), L(cy + 4), L(tx + 12), L(cy - 4), L(1.2f), fg, 255);
+		}
+		draw_text_b(r->t, L(r->on ? tx + 22 : tx + 11), L(cy), L(15), fg, 1);
 		break;
 	}
 	case R_CARDS: {
@@ -2136,6 +2187,7 @@ static void activate(row *r, float lx, float ly)
 	case A_OPEN: if (a) open_app(a); break;
 	case A_REFRESH: op_start(OP_REFRESH, NULL, PAGE == PG_UPD ? "Refreshing the package lists" : "Downloading the package lists and the catalogue"); break;
 	case A_CATALOG: catalog_fetch(); break;
+	case A_TOUCH: touch_only = !touch_only; scroll_y = 0; break;
 	case A_UPALL: upd_confirm = 1; break;
 	case A_UPNO: upd_confirm = 0; break;
 	case A_UPYES: upd_confirm = 0; op_start(OP_UPGRADE, NULL, "Installing updates"); break;
@@ -2199,6 +2251,7 @@ static void press(float lx, float ly)
 	if (field_focus && r->type != R_FIELD) { field_focus = 0; ti_update(); }
 	if (r->type == R_CARDS) { int k = card_at(r, lx, ly); if (k >= 0) { pressed = i; pressed_sub = k; dirty = 1; } return; }
 	if (r->type == R_BUTTON && (lx < colx || lx > colx + colw)) return;
+	if (r->type == R_CHIP && (lx < colx - 8 || lx > colx + chip_w(r->t) + 8)) return;
 	if (tappable(r)) { pressed = i; dirty = 1; }
 }
 

@@ -10,20 +10,122 @@ stops before that when an index is unchanged, so the Store also runs it as the u
 Store does not read it itself: this script (started by the Store in the background when the data is newer than its
 cache) writes one line per desktop application, English texts only:
 
-  id  pkgname  name  summary  categories(;a;b;)  icon  stock  origin  homepage  description
+  id  pkgname  name  summary  categories(;a;b;)  icon  stock  origin  homepage  description  touch
 
-icon: the absolute path of the cached 64x64 PNG (or empty); stock: the theme icon name (or empty). Tabs, newlines and
-backslashes in fields are escaped as \\t \\n \\\\. Written to OUT.tmp, then renamed.
+icon: the absolute path of the cached 64x64 PNG (or empty); stock: the theme icon name (or empty); touch: 1 when the
+app is touch friendly (or empty): its AppStream data declares touch control (<control>touch</control> under requires,
+recommends or supports), or its package is built on an adaptive toolkit (it depends on libadwaita or KDE Kirigami,
+directly or through a package of the same origin; from the repository indexes apk keeps in /var/cache/apk). Tabs,
+newlines and backslashes in fields are escaped as \\t \\n \\\\. The first line is the format header
+"#milux-store-catalog 2" (the Store rebuilds caches without it). Written to OUT.tmp, then renamed.
 """
 import glob
 import gzip
+import hashlib
 import os
+import re
 import sys
+import tarfile
 import xml.etree.ElementTree as ET
 
 ROOTS = ["/var/lib/swcatalog", "/usr/share/swcatalog", "/var/cache/swcatalog"]
 LANG = "{http://www.w3.org/XML/1998/namespace}lang"
 APP_TYPES = ("desktop-application", "desktop", "web-application")
+HEADER = "#milux-store-catalog 2"
+APK_CACHES = ["/var/cache/apk", "/etc/apk/cache"]
+VERSPEC = re.compile(r"[<>=~].*")
+
+
+def adaptive_dep(d):
+    """a dependency on libadwaita or KDE Kirigami (Qt 5 or 6)"""
+    return (d in ("libadwaita", "kirigami", "kirigami2", "kirigami-addons") or d.startswith("so:libadwaita-1.so")
+            or d.startswith("so:libKF6Kirigami") or d.startswith("so:libKF5Kirigami") or d.startswith("so:libKirigami"))
+
+
+def apk_indexes():
+    """the cached APKINDEX of every configured repository (apk names them after the first 8 hex digits of the SHA-1
+    of <repository>/<arch>/APKINDEX.tar.gz); all cached ones when none matches"""
+    try:
+        arch = open("/etc/apk/arch").read().strip()
+    except OSError:
+        arch = os.uname().machine
+    repos = []
+    for rf in ["/etc/apk/repositories"] + sorted(glob.glob("/etc/apk/repositories.d/*.list")):
+        try:
+            for line in open(rf):
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    repos.append(line.split()[-1].rstrip("/"))
+        except OSError:
+            pass
+    found = []
+    for r in repos:
+        h = hashlib.sha1(f"{r}/{arch}/APKINDEX.tar.gz".encode()).hexdigest()[:8]
+        for d in APK_CACHES:
+            p = os.path.join(d, f"APKINDEX.{h}.tar.gz")
+            if os.path.exists(p):
+                found.append(p)
+                break
+    if not found:
+        for d in APK_CACHES:
+            found += sorted(glob.glob(os.path.join(d, "APKINDEX.*.tar.gz")))
+    return found
+
+
+def toolkit_touch(pkgs):
+    """the packages of pkgs built on libadwaita or Kirigami: an adaptive dependency of their own, or a dependency
+    (by name or by a so: it provides) on an adaptive package of the same origin (an app's -libs subpackage)"""
+    if not pkgs:
+        return set()
+    adaptive = {}            # adaptive package names and what they provide -> origin
+    deps = {}                # app package -> (origin, its dependencies)
+    out = set()
+    for path in apk_indexes():
+        try:
+            with tarfile.open(path, "r:gz") as t:
+                data = t.extractfile("APKINDEX").read().decode("utf-8", "replace")
+        except (OSError, KeyError, tarfile.TarError, AttributeError) as e:
+            print(f"milux-store-catalog: {path}: {e}", file=sys.stderr)
+            continue
+        for rec in data.split("\n\n"):
+            i = rec.find("P:")
+            if i < 0:
+                continue
+            j = rec.find("\n", i)
+            if rec[i + 2:j if j >= 0 else None] not in pkgs and "adwaita" not in rec and "irigami" not in rec:
+                continue                         # most of the ~30000 records: neither an app nor adaptive
+            name = origin = ""
+            dl = pl = ()
+            for line in rec.split("\n"):
+                k = line[:2]
+                if k == "P:":
+                    name = line[2:]
+                elif k == "o:":
+                    origin = line[2:]
+                elif k == "D:":
+                    dl = line[2:].split()
+                elif k == "p:":
+                    pl = line[2:].split()
+            if not name:
+                continue
+            dl = [VERSPEC.sub("", d) for d in dl if d[0] != "!"]
+            if any(adaptive_dep(d) for d in dl):
+                adaptive[name] = origin
+                for p in pl:
+                    adaptive[VERSPEC.sub("", p)] = origin
+                if name in pkgs:
+                    out.add(name)
+            elif name in pkgs:
+                deps[name] = (origin, dl)
+    for name, (origin, dl) in deps.items():
+        if name not in out and origin and any(adaptive.get(d) == origin for d in dl):
+            out.add(name)
+    return out
+
+
+def declares_touch(el):
+    """<requires>/<recommends>/<supports> with <control>touch</control>"""
+    return any(x.tag == "control" and (x.text or "").strip() == "touch" for x in el)
 
 
 def esc(s):
@@ -54,7 +156,7 @@ def description(el):
 def component(c, root, origin):
     if c.get("type") not in APP_TYPES:
         return None
-    d = {"id": "", "pkg": "", "name": "", "summary": "", "cats": [], "icon": "", "home": "", "desc": ""}
+    d = {"id": "", "pkg": "", "name": "", "summary": "", "cats": [], "icon": "", "home": "", "desc": "", "touch": False}
     stock = ""
     for el in c:
         tag, lang = el.tag, el.get(LANG)
@@ -70,6 +172,8 @@ def component(c, root, origin):
             d["desc"] = description(el)
         elif tag == "categories":
             d["cats"] = [(x.text or "").strip() for x in el if x.tag == "category"]
+        elif tag in ("requires", "recommends", "supports"):
+            d["touch"] = d["touch"] or declares_touch(el)
         elif tag == "url" and el.get("type") == "homepage":
             d["home"] = (el.text or "").strip()
         elif tag == "icon":
@@ -114,18 +218,30 @@ def main():
                         old = best.get(d["pkg"])
                         # several components per package (Papers' document types...): the main one has the shortest id
                         if old is None or (not old["icon"] and d["icon"]) or len(d["id"]) < len(old["id"]):
+                            if old is not None and old["touch"]:
+                                d["touch"] = True
                             best[d["pkg"]] = d
+                        elif d["touch"]:
+                            old["touch"] = True
             except (OSError, ET.ParseError) as e:
                 print(f"milux-store-catalog: {path}: {e}", file=sys.stderr)
+    declared = sum(1 for d in best.values() if d["touch"])
+    tk = toolkit_touch(set(best))
+    for p in tk:
+        best[p]["touch"] = True
     out = sys.argv[1]
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with open(out + ".tmp", "w", encoding="utf-8") as f:
+        f.write(HEADER + "\n")
         for d in sorted(best.values(), key=lambda x: x["name"].lower()):
             cats = ";" + ";".join(c for c in d["cats"] if c) + ";" if d["cats"] else ""
             f.write("\t".join(esc(x) for x in (d["id"], d["pkg"], d["name"], d["summary"], cats, d["icon"],
-                                                d["stock"], d["origin"], d["home"], d["desc"])) + "\n")
+                                                d["stock"], d["origin"], d["home"], d["desc"],
+                                                "1" if d["touch"] else "")) + "\n")
     os.replace(out + ".tmp", out)
-    print(f"milux-store-catalog: {len(best)} apps")
+    touch = sum(1 for d in best.values() if d["touch"])
+    print(f"milux-store-catalog: {len(best)} apps, {touch} touch friendly ({declared} declared, {len(tk)} on "
+          f"libadwaita/Kirigami, {touch - declared} only from the toolkit)")
     return 0
 
 

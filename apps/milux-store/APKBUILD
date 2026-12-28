@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-store
 pkgver=0.1
-pkgrel=2
+pkgrel=3
 pkgdesc="MiLux Store: browse, search, install, remove and update apps (Alpine, postmarketOS, MiLux) through apk-polkit-rs"
 url="https://github.com/wh1ter0z3/milux-shell"
 arch="all"
@@ -22,9 +22,9 @@ package() {
 }
 
 sha512sums="
-f2aafac7a638b2251fecb5bf75e8641dfdf6a317846a544e1dc17864154f00aab1ae9ee3b8164caebcc489acaac635c44707b85f251875ec0afc4a3305bdfb56  milux-store.c
+6f9d6107ea4411c27951e1076f26b746187187bff516e4fea8dc60ee70156c2377e69ff3b89fb4d11545fecfe5b00932eb58e364cf94931ac244b30022c35919  milux-store.c
 8e621ea6739ce7c4307b841fe8ca4ded19d9a440b585b6883678bf6b50034d9f1bd08a4ea766ddfe786679ab77d3ad44e0d6a40bdf844d83924c472b279b846a  Makefile
-02b3bca8eba37913e78e432419f8a2efecbc3b2dc41ea3eeb737f427fa4cd3ac37f606382e8e8e8b807c12e6b28f8080eb8c8f649345b3258a1d5b7bc3310ee4  milux-store-catalog
+5446579db7bbeaf3a2830468cdba5d50118119e621270de1a362262498c4e4132554ec6407a3e178d0bbc20e6ad32f5c652ba275458e28a79cf94953f464f5fe  milux-store-catalog
 cba2cd79eeb2a8fef3568269126093356f16b885118cb253faad61b80aed752cf9c3f559b61a6a746d63fd17c000c919cf3cb0169c98a2f5edcd7ab001a98e3e  apps.tsv
 9dab398c47c544ae06a0681e5250b7c098d381d6b7d446eda7540f841458c58be3ba0c6f565bde9231386d1f0d89b94300cf3b47d8b0bed339d4e22f7d73f74d  milux-store.desktop
 a6a7c25290d1f31781a5e722b895ad643877e2b79fbbc2e2e7085321c2f954ea0fe5781e86542eb01e19ecfb04e9640d4f2498fb4d140ec913eac4982b7d8400  milux-store.svg
