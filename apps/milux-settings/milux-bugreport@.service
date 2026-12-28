@@ -1,0 +1,8 @@
+[Unit]
+Description=MiLux: bug report for %i (versions, logs, crash records)
+
+[Service]
+Type=oneshot
+Environment=SUDO_USER=%i
+ExecStart=/usr/bin/milux-bugreport
+Nice=10

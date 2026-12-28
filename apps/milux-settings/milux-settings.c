@@ -947,7 +947,7 @@ static struct { int want, sent, busy; } co[CO_N] = { { -1, -1, 0 }, { -1, -1, 0 
 /* job tags */
 enum { T_BL, T_ROT, T_ROTSET, T_WRADIO, T_WLIST, T_WSAVED, T_WDEV, T_WSCAN, T_WACT, T_BTSHOW, T_BTDEV, T_BTPAIRED, T_BTCONN,
 	T_BTSCAN, T_BTACT, T_SVOL, T_SMUTE, T_SINKS, T_SRC, T_SSET, T_PROF, T_THUMBS, T_RELOAD, T_PINST, T_PINREQ, T_LOCKSET, T_PICON,
-	T_GEO, T_LOCSET, T_TZ, T_AIR, T_RA, T_SSHSET, T_REACH, T_DAQ, T_DASET, T_DND, T_DNDSET, T_DU, T_CLEAR, T_KBD, T_UPD, T_DEVMODE,
+	T_GEO, T_LOCSET, T_TZ, T_AIR, T_RA, T_SSHSET, T_REACH, T_DAQ, T_DASET, T_DND, T_DNDSET, T_DU, T_CLEAR, T_KBD, T_UPD, T_BUGREP, T_DEVMODE,
 	T_LOG, T_MIC, T_SSHPW, T_SSHKEY, T_USBNET, T_SENS };
 
 static void refresh_page(int pg);
@@ -3023,7 +3023,7 @@ enum { A_NONE, A_PAGE, A_WALL, A_BL, A_ROT, A_NOIDLE, A_NOSUSP, A_WRADIO, A_WSCA
 	A_PWCONNECT, A_FIELD, A_BTPOWER, A_BTSCAN, A_BTDEV, A_BTCONNECT, A_BTDISC, A_BTREMOVE, A_BTPAIR, A_VOL, A_MUTE, A_MIC, A_MICMUTE, A_PROF,
 	A_PINCHANGE, A_PINSETUP, A_LOCK, A_LOCKAFTER, A_PINKEY, A_THEME, A_LOC, A_GEOFIND, A_WXCLEAR, A_AUTOBL, A_WZNEXT, A_WZDONE, A_TZREG, A_TZ,
 	A_AIR, A_SENS, A_SENSFULL, A_SSH, A_REACH, A_DACAT, A_DAPP, A_DND, A_NTCLEAR, A_STCLEAR, A_STYES, A_STNO, A_KBH, A_KBLAY, A_UPCHECK, A_UPAPPLY, A_UPYES, A_UPNO,
-	A_VERTAP, A_DEVOPTS, A_DEVMODE, A_DEVLOG, A_PININIT, A_SSHPW, A_SSHKEY, A_USBNET, A_FILESON, A_RECDONE, A_PINOK };
+	A_VERTAP, A_BUGREP, A_DEVOPTS, A_DEVMODE, A_DEVLOG, A_PININIT, A_SSHPW, A_SSHKEY, A_USBNET, A_FILESON, A_RECDONE, A_PINOK };
 typedef struct {
 	int type, act, arg, icon, on, val, dis, style, sig, lock;
 	char t[128], s[480], v[200];
@@ -3899,6 +3899,21 @@ static void build_dev(void)
 	for (int i = 0; i < ndevlog; i++) add_note(devlog[i]);
 }
 
+/* About > Create bug report: milux-bugreport@USER.service runs /usr/bin/milux-bugreport as root (kernel log, journal,
+ * crash records; Wi-Fi names removed) and leaves milux-bugreport-DATE.tar.gz in the user's home (polkit:
+ * 50-milux-settings.rules lets a user start it only for their own name) */
+static struct { int busy; char status[300]; } bugrep;
+static void bugrep_done(int tag, int arg, int status, char *out)
+{
+	(void)tag; (void)arg;
+	char l[240];
+	last_line(out, l, sizeof l);
+	bugrep.busy = 0;
+	const char *b = strrchr(l, '/');
+	if (status || !strstr(l, "milux-bugreport-")) snprintf(bugrep.status, sizeof bugrep.status, "Could not create the report%s%s", l[0] ? ": " : ".", l);
+	else snprintf(bugrep.status, sizeof bugrep.status, "Saved in your home folder: %s. Attach it to your report.", b ? b + 1 : l);
+}
+
 static void build_about(void)
 {
 	char s[256], os[128] = "MiLux", ver[64] = "", build[64] = "";
@@ -3928,6 +3943,9 @@ static void build_about(void)
 	struct utsname u;
 	if (!uname(&u)) { add_info("Kernel", u.release); add_info("Kernel build", u.version); }
 	add_info("Settings app", "milux-settings " VERSION);
+	add_section("Help");
+	add_button(A_BUGREP, 0, bugrep.busy ? "Collecting the report…" : "Create bug report", 0, bugrep.busy);
+	add_note(bugrep.status[0] ? bugrep.status : "Collects versions, logs and crash records (no Wi-Fi names, passwords or your files) into one file in your home folder.");
 	add_section("Hardware");
 	char model[128] = "";
 	read_small("/proc/device-tree/model", model, sizeof model);
@@ -5597,6 +5615,13 @@ static void activate(row *r, float lx, float ly)
 	case A_KBH: if (r->arg >= 0 && r->arg < 3 && r->arg != kb.height) { kb.height = r->arg; kb_write(); } break;
 	case A_KBLAY: if (r->arg >= 0 && r->arg < KB_NLAY) { kb.extra ^= 1 << r->arg; kb_write(); } break;
 	case A_UPCHECK: up.confirm = 0; up_start(0); break;
+	case A_BUGREP:
+		if (!bugrep.busy) {
+			bugrep.busy = 1; bugrep.status[0] = 0;
+			run_sh(bugrep_done, T_BUGREP, 0, J_ERR, "systemctl start milux-bugreport@\"$(id -un)\".service && "
+				"ls -t \"$HOME\"/milux-bugreport-*.tar.gz | head -n 1", NULL);
+		}
+		break;
 	case A_UPAPPLY: if (!up_running()) up.confirm = 1; break;
 	case A_UPYES: up.confirm = 0; up_start(1); break;
 	case A_UPNO: up.confirm = 0; break;
