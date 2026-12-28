@@ -18,7 +18,12 @@
 # right and "variable" icons (that come and go) on the left.
 
 set_time() {
-	if pidof peanutbutter > /dev/null; then
+	# MiLux: milux-home draws the clock on the left of the bar while milux-clock-left names a running
+	# milux-home; otherwise (not installed, stopped, crashed) the clock stays here on the right
+	if read -r clkpid < "$XDG_RUNTIME_DIR/milux-clock-left" 2>/dev/null &&
+		[ "$(cat "/proc/$clkpid/comm" 2>/dev/null)" = milux-home ]; then
+		sxmobar -d time
+	elif pidof peanutbutter > /dev/null; then
 		#peanutbutter already features a clock, no need for one in the icon bar
 		sxmobar -d time
 	else

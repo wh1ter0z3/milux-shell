@@ -234,6 +234,7 @@ static void rv_thumbs_clear(void);
 static void rv_thumb_del(long id);
 static void mn_got_tree(const rwin *w, int n);   /* menu.c: the app menu's window */
 static void mn_tree_failed(void);
+static int bc_ipc(uint32_t type, int root);        /* barclock.c: the bar's config, the workspace area */
 
 /* ---------- sway IPC ---------- */
 enum { TQ_SEED, TQ_OPEN, TQ_REFRESH, TQ_MENU };
@@ -343,7 +344,8 @@ static void si_connect(void)
 	fcntl(fd, F_SETFL, O_NONBLOCK);
 	SI.fd = fd; SI.len = 0; SI.qn = 0;
 	rv_thumbs_clear();                                        /* (another) sway session: old ids mean nothing */
-	if (si_send(2, "[\"window\"]") && si_tree(TQ_SEED)) SI.backoff = 0;
+	if (si_send(2, "[\"window\",\"barconfig_update\",\"workspace\",\"output\"]") && si_tree(TQ_SEED) &&
+		si_send(6, "bar-0")) SI.backoff = 0;                  /* the bar clock: the bar's look (barclock.c) */
 	if (debug && SI.fd >= 0) fprintf(stderr, "milux-home: recents: sway IPC connected (%s)\n", p);
 }
 
@@ -403,6 +405,7 @@ static void si_message(uint32_t type, char *payload)
 {
 	int root = j_parse(payload);
 	if (root < 0) { j_free(); return; }
+	if (bc_ipc(type, root)) { j_free(); return; }
 	if (type == 0x80000003u) {                                /* window event */
 		const char *ch = j_s(root, "change");
 		int con = j_get(root, "container");

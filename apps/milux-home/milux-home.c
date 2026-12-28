@@ -3666,6 +3666,7 @@ static int mn_key(uint32_t key);
 #include "recents.c"
 #include "menu.c"
 #include "gesture.c"
+#include "barclock.c"
 
 /* ================= input ================= */
 static float down_x, down_y, last_x, last_y;
@@ -4252,6 +4253,7 @@ int main(int argc, char **argv)
 		rv_flush();
 		osd_flush();
 		mn_flush();
+		bc_flush();
 		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
 		if (wl_display_flush(dpy) < 0 && errno != EAGAIN) { wl_display_cancel_read(dpy); break; }
 
@@ -4267,6 +4269,7 @@ int main(int argc, char **argv)
 		{ int rt = rc_timeout(); if (rt >= 0 && (timeout < 0 || rt < timeout)) timeout = rt; }
 		{ int vt = rv_timeout(); if (vt >= 0 && (timeout < 0 || vt < timeout)) timeout = vt; }
 		{ int mt = mn_timeout(); if (mt >= 0 && (timeout < 0 || mt < timeout)) timeout = mt; }
+		{ int bt = bc_timeout(); if (bt >= 0 && (timeout < 0 || bt < timeout)) timeout = bt; }
 		if (ui_idle()) { int dt = ui_drop_at > t ? (int)(ui_drop_at - t) : 0; if (timeout < 0 || dt < timeout) timeout = dt; }
 		if (ui_buf && busy) { long long st = ui_commit_at + UI_STUCK_MS + 1 - t; int dt = st > 0 ? (int)st : 0; if (timeout < 0 || dt < timeout) timeout = dt; }
 		struct pollfd p[10 + NJOBS + QJN] = { { wfd, POLLIN, 0 }, { tfd, POLLIN, 0 }, { sfd, POLLIN, 0 }, { ifd, POLLIN, 0 } };
@@ -4293,6 +4296,7 @@ int main(int argc, char **argv)
 			dirty_clock = 1;
 			wx_tick();
 			q_minute();
+			bc_minute();
 			if (th_due()) q_run("milux-theme apply");          /* auto mode: sunrise / sunset */
 			osd_fifo_check();
 		}
@@ -4351,6 +4355,7 @@ int main(int argc, char **argv)
 		q_tick();
 		rv_tick();
 		mn_tick();
+		bc_tick();
 		la_tick();
 		if (preload_at && now_ms() >= preload_at) preload_apps();
 		rc_tick();
@@ -4371,5 +4376,6 @@ int main(int argc, char **argv)
 	rv_flag(0);
 	mn_flag(0);
 	g_flag(0);
+	bc_exit();
 	return exit_code;
 }
