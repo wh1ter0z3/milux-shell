@@ -88,6 +88,14 @@ playing_audio() {
 	command -v pactl && pactl list short sinks 2>/dev/null | grep -q "RUNNING"
 }
 
+# MiLux: a connected Bluetooth device (headset, speaker, keyboard): deep sleep powers Bluetooth down, so the device
+# dropped and reconnected at every wake. It stays connected now; disconnecting it lets the tablet sleep again.
+# (Bluetooth that survives LP0 needs the controller's host-wake line: later work.)
+bt_connected() {
+	set -- /sys/class/bluetooth/hci0:*
+	[ -e "$1" ]
+}
+
 photos_processing() {
 	pgrep -f postprocess
 }
@@ -106,5 +114,6 @@ while [ "$waited" != "0" ]; do
 	wait_item active_mpc
 	wait_item playing_mpris
 	wait_item playing_audio
+	wait_item bt_connected
 	wait_item photos_processing
 done
