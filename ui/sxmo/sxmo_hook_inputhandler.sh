@@ -422,24 +422,19 @@ case "$ACTION" in
 		;;
 	"rightleftedge")
 		# MiLux edge gestures (home.conf edge_gestures=1, milux-home keeps the flag): side edges = Back
+		# without them nothing: a side swipe must not jump to another workspace (an app or an empty home)
 		[ -e "$XDG_RUNTIME_DIR/milux-gestures" ] && exec "$HOME"/.local/bin/mocha_back.sh back
-		sxmo_wm.sh previousworkspace
 		exit 0
 		;;
 	"leftrightedge")
 		[ -e "$XDG_RUNTIME_DIR/milux-gestures" ] && exec "$HOME"/.local/bin/mocha_back.sh back
-		sxmo_wm.sh nextworkspace
 		exit 0
 		;;
-	"twoleft")
-		sxmo_wm.sh movepreviousworkspace
+	"twoleft"|"tworight")
+		# MiLux: no moving the app to another workspace (it seemed to vanish); Recents moves between apps
 		exit 0
 		;;
-	"tworight")
-		sxmo_wm.sh movenextworkspace
-		exit 0
-		;;
-	# mocha: laptop-touchpad style three-finger swipes (lisgd already reports them)
+	# mocha: three-finger swipes = previous/next app (every app has its own workspace; sway skips empty ones)
 	"threeleft")
 		sxmo_wm.sh nextworkspace
 		exit 0

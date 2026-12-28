@@ -160,6 +160,11 @@ fi
 
 # mocha: the MiLux home screen (milux-home: wallpaper + clock + app grid on the layer shell) replaces
 # swaybg and the conky clock; fall back to Sxmo's own when it isn't installed
+# MiLux: no workspace numbers or sway mode name in the status bar (apps are switched with Recents); set at runtime
+# because sxmo_migrate rewrites ~/.config/sxmo/sway from Sxmo's template
+swaymsg -q bar bar-0 workspace_buttons no
+swaymsg -q bar bar-0 binding_mode_indicator no
+
 if command -v milux-home >/dev/null; then
 	superctl start milux_home
 	# first login on a fresh image: the setup steps (Wi-Fi, PIN, look, wallpaper)
