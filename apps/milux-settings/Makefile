@@ -40,9 +40,10 @@ install: milux-settings
 	install -Dm644 50-milux-timezone.rules $(DESTDIR)$(PREFIX)/share/polkit-1/rules.d/50-milux-timezone.rules
 	install -Dm644 50-milux-settings.rules $(DESTDIR)$(PREFIX)/share/polkit-1/rules.d/50-milux-settings.rules
 	install -Dm755 milux-update $(DESTDIR)$(PREFIX)/libexec/milux-update
+	install -Dm644 90-milux-settings.preset $(DESTDIR)$(PREFIX)/lib/systemd/system-preset/90-milux-settings.preset
 	install -Dm755 milux-sensors-root $(DESTDIR)$(PREFIX)/libexec/milux-sensors-root
 	install -Dm755 milux-sensors $(DESTDIR)$(PREFIX)/bin/milux-sensors
-	install -Dm644 milux-ssh-on.service milux-ssh-off.service milux-update-check.service milux-update-apply.service \
+	install -Dm644 milux-ssh-on.service milux-ssh-off.service milux-update-check.service milux-update-apply.service milux-update-auto.service milux-update-auto.timer \
 		milux-sensors-off.service milux-sensors-full.service milux-sensors-on.service milux-sensors-guard.service \
 		-t $(DESTDIR)$(PREFIX)/lib/systemd/system/
 

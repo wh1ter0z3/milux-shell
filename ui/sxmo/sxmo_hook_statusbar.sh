@@ -492,6 +492,24 @@ set_volume() {
 	sxmobar -a volume 50 "$VOLCMP "
 }
 
+# MiLux: software updates found by milux-update-auto.timer (/run/milux-update, written by milux-update): one
+# notification per finished check that found some; tapping it opens Settings > Software update
+set_updates() {
+	[ "$(cat /run/milux-update/state 2>/dev/null)" = available ] || return 0
+	checked=$(cat /run/milux-update/checked 2>/dev/null)
+	seen="$XDG_RUNTIME_DIR/milux-update.notified"
+	[ -n "$checked" ] && [ "$(cat "$seen" 2>/dev/null)" != "$checked" ] || return 0
+	echo "$checked" > "$seen"
+	n=$(cat /run/milux-update/count 2>/dev/null || echo 0)
+	[ "$n" -gt 0 ] 2>/dev/null || return 0
+	what="$n updates"; [ "$n" = 1 ] && what="1 update"
+	(
+		a=$(notify-send -a "Software update" -i system-software-update -A default=Open \
+			"$what available" "Tap to see them and install") || exit 0
+		[ "$a" = default ] && exec milux-settings update
+	) >/dev/null 2>&1 &
+}
+
 set_notch() {
 	if [ -n "$SXMO_NOTCH" ] && ! pidof peanutbutter > /dev/null; then
 		sxmobar -a notch "${SXMO_NOTCH_PRIO:-29}" "$SXMO_NOTCH"
@@ -518,6 +536,7 @@ case "$1" in
 		set_modem
 		set_notch
 		set_state
+		set_updates
 		;;
 	all)
 		sxmobar -r

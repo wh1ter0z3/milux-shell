@@ -6,6 +6,9 @@
 #   check: apk update, then the upgrades apk would make (apk upgrade --simulate, so pinned and held packages are
 #          left out the same way a real upgrade leaves them out)
 #   apply: apk upgrade
+#   auto:  milux-update-auto.timer (every 6 h): asks the MiLux repository only whether its index changed (a HEAD
+#          request, a few hundred bytes) and runs the full check when it did or the last full check is a day old
+#          (Alpine's own updates); on a phone hotspot a full apk update fetches several MB of indexes each time.
 # Status for the app in /run/milux-update/: state (checking, available, uptodate, installing, done, failed), count,
 # list ("pkg (old -> new)" per line), checked (epoch s), log (apk's output; its last line is the progress).
 # MILUX_UPDATE_SIMULATE=1 (a drop-in on the apply unit) makes apply a dry run, for testing.
@@ -46,5 +49,20 @@ apply)
 		exit 1
 	fi
 	;;
-*) echo "usage: milux-update check|apply" >&2; exit 2 ;;
+auto)
+	S=/var/lib/milux-update; mkdir -p $S
+	# the MiLux mirror as milux.list sets it (a 00-milux-mirror.list override first)
+	m=$(sed -n 's/^set \(-default \)\{0,1\}milux_mirror=//p' /etc/apk/repositories.d/00-milux-mirror.list \
+		/lib/apk/repositories.d/milux.list 2>/dev/null | head -n 1)
+	new=""
+	[ -n "$m" ] && new=$(wget -q -S --spider -T 15 "$m/edge/$(apk --print-arch)/APKINDEX.tar.gz" 2>&1 |
+		sed -n 's/^ *\(etag\|last-modified\): *//Ip' | tr -d '\r' | tr '\n' ' ')
+	old=$(cat $S/milux-index 2>/dev/null); last=$(cat $S/full 2>/dev/null || echo 0)
+	if [ $(( $(date +%s) - last )) -lt 86400 ] && { [ -z "$new" ] || [ "$new" = "$old" ]; }; then
+		echo "milux-update: nothing new"; exit 0
+	fi
+	exec 9>&-                                            # the lock is the check's
+	"$0" check && { [ -n "$new" ] && echo "$new" > $S/milux-index; date +%s > $S/full; }
+	;;
+*) echo "usage: milux-update check|apply|auto" >&2; exit 2 ;;
 esac
