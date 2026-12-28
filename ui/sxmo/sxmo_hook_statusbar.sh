@@ -245,7 +245,10 @@ set_wifi() {
 		wifivpn=0
 	fi
 
-	wifi_signal="$(nmcli -f IN-USE,SIGNAL,SSID device wifi | awk '/^\*/{if (NR!=1) {print $2}}')"
+	# MiLux: bars from the link's dBm like phones do (>= -67 dBm full: the link is excellent there),
+	# not NetworkManager's scan percentage in 20 % steps, which showed 3 bars next to the hotspot
+	wifi_signal="$(iw dev "${2:-wlan0}" link 2>/dev/null | awk '/signal:/ { d = $2
+		print (d >= -67) ? 90 : (d >= -75) ? 70 : (d >= -82) ? 50 : (d >= -88) ? 30 : 10 }')"
 	if [ -z "$wifi_signal" ]; then
 		icon_wif="$icon_wifi_signal_exclam"
 	elif [ "$wifi_signal" -lt 20 ]; then
