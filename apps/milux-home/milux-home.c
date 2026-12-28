@@ -3641,6 +3641,9 @@ static void rc_tick(void)
 	long long t = now_ms();
 	if (RC.phase == 0 && t - RC.t0 > 200) { if (debug) fprintf(stderr, "milux-home: rotation cover: capture late\n"); rc_go_flat(); return; }
 	if (RC.frame_pending && t - RC.frame_at > 40) RC.frame_pending = 0;
+	/* the picture was committed but no frame callback came (seen once on the tablet): let the output turn anyway,
+	 * rather than have the wrapper wait out its 230 ms */
+	if (!RC.ready && RC.frames && t - RC.frame_at > 40) { if (debug) fprintf(stderr, "milux-home: rotation cover: no frame callback, ready anyway\n"); rc_ready_flag(); }
 	/* the output turned: show the picture with the new buffer transform at once (it stays physically in place) */
 	if (RC.phase == 1 && RC.turned_at && !RC.anim0) RC.frame_pending = 0;
 	/* before the turn the picture stands still: one commit is enough (re-drawing it would only cost frames) */
