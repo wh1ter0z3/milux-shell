@@ -1315,6 +1315,7 @@ static void rv_close(void)
 
 static void rv_open(void)
 {
+	launch_boost();   /* same for Recents (also when opened from the edge gesture, not a key) */
 	if (RV.want) return;
 	RV.want = 1; RV.waiting = 1;
 	RV.req_at = now_ms();

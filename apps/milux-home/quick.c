@@ -830,6 +830,7 @@ static void q_scrim_create(void)
 
 static void q_open_at(int pull)
 {
+	launch_boost();   /* CPU and memory clocks up before the first frame: at the idle clock a finger pull ran at ~30 fps */
 	if (Q.open) {
 		if (pull) { Q.closing = 0; Q.anim = 0; Q.pulling = 1; }
 		else if (Q.closing) { Q.closing = 0; q_animate(0, 280, QZ_DECEL); }
