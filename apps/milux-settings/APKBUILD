@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-settings
 pkgver=0.1
-pkgrel=26
+pkgrel=27
 pkgdesc="MiLux settings app: connections, remote access, display, sound, apps, security, storage, updates, developer options"
 url="https://postmarketos.org"
 arch="all"
@@ -25,7 +25,7 @@ package() {
 }
 
 sha512sums="
-7c34723283fe3f0b22f31d322ff6bb81c5199b87a2fa2b0396382cc6228690f1962f46e3cf13be5d66a8662eeb31f48fbdc7d76cf201d965dac0b6de5a2dc69c  milux-settings.c
+42a2ad148ac93b1cac8e3b884bbf0fd61d8d3e83d8d53dbd6d52a181f0af6cbb6af987b0fd3d3f8d70efe1a8a6c4e3e4ee3b938c117503239f400d22ae0fc96b  milux-settings.c
 a8abd32227e2cea0ddb490f049c51861f914e604beca0075632812c5f0999974b749a819451e9ae62362d6412dea8a206164ec6795d07ac9ff6e588b9f8de757  milux-device.h
 9e8d1826772a2d843419dbdc9d9534adbc9825aadf1e8907a7390b623248bee5fc2def07fd6a2850480b10dd2e462588605dfeb9e7ff78699d2d49b4dc8cbd25  Makefile
 00a75edae4a45bcf0db085f625ee5232340504444ae451257f172fed28e3c3307fc8eee27e2f923ce03b7457b144addb8c546d981936a30024b8351ce3213e2d  milux-settings.desktop

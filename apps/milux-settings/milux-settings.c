@@ -4297,9 +4297,11 @@ static void picon_done(int tag, int arg, int status, char *out) { (void)tag; (vo
 
 static void picon_load(void)
 {
+	static int passes;                              /* an icon rsvg-convert can't render would be queued forever */
 	char png[PATH_MAX], svg[PATH_MAX], script[4096] = "";
 	size_t len = 0;
-	for (int i = 1; i < IC_N; i++) {
+	int full = 0;                                   /* the batch is full: picon_done renders the rest in the next one */
+	for (int i = 1; i < IC_N && !full; i++) {
 		if (picon[i] || !ic_name[i]) continue;          /* no Papirus icon: the drawn glyph */
 		snprintf(png, sizeof png, "%s/pi-%s-%d.png", cachedir, ic_name[i], PIC);
 		int w, h, n;
@@ -4310,12 +4312,17 @@ static void picon_load(void)
 		for (int d = 0; d < 3; d++) {
 			snprintf(svg, sizeof svg, "/usr/share/icons/Papirus/64x64/%s/%s.svg", dirs[d], ic_name[i]);
 			if (access(svg, R_OK)) continue;
-			len += snprintf(script + len, sizeof script - len, "rsvg-convert -w %d -h %d -o '%s.tmp' '%s' && mv '%s.tmp' '%s'; ",
+			/* a fresh image has no cached icon at all: ~16 commands of ~280 bytes don't fit in one script, and
+			 * len past the end made sizeof script - len wrap (the fortified snprintf trapped: SIGILL at start) */
+			size_t room = sizeof script - len;
+			int k = snprintf(script + len, room, "rsvg-convert -w %d -h %d -o '%s.tmp' '%s' && mv '%s.tmp' '%s'; ",
 				PIC, PIC, png, svg, png, png);
+			if (k < 0 || (size_t)k >= room) { script[len] = 0; full = 1; }
+			else len += (size_t)k;
 			break;
 		}
 	}
-	if (len && !job_running(T_PICON) && len < sizeof script) run_sh(picon_done, T_PICON, 0, 0, script, NULL);
+	if (len && !job_running(T_PICON) && passes < 8) { passes++; run_sh(picon_done, T_PICON, 0, 0, script, NULL); }
 }
 
 /* the page's Papirus icon centred at (cx, cy), s device px square; 0 if not loaded */
