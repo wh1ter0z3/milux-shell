@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-security
 pkgver=0.1
-pkgrel=0
+pkgrel=1
 pkgdesc="MiLux network defaults: SSH key-only and firewalled unless Remote access is on, USB networking only in developer mode"
 url="https://postmarketos.org"
 arch="noarch"
@@ -18,7 +18,7 @@ package() {
 	make DESTDIR="$pkgdir" PREFIX=/usr install
 }
 sha512sums="
-c470e6462fdd986d0b456bbf6f2df556abcd10aa23fa860ed9fd92b105015958c9e4fe7a9966246f5b1e1afb3a44ebcf5f6fbb903f9b98a30737f99250217d49  milux-security
+7b20fd1ce1b1f3efd4b65afb8d1770fd1d84aef5f0d0f68ab5d565c43b313214133c10c1c07040ed5f8d7c5fe1fed5fbdf4801b3849b46f69c07acc23f4fb27f  milux-security
 d79e649c0ec40ce4393cea51bc4b15ff9685ec9b300c36ad59bd2a79a69a4e42c7971d78209eaeb3c2f7900a1ed9d2460f9c194543354777be0d5bd00a14a81c  Makefile
 2910920d65b8ab0bb034d4bbb6eb16c87d8be460709713819319ca42639545fc8781c2ac918e7319acdf060436dd0fb8745b1604cf90c54128d0134f6bb0453d  05_milux.nft
 50d860f9c7cb5872ea1d839e50f4e81ff7d9cb6fbe30070b10a0596fc48077176ac3c4feb2f9d9c094d1467e16eb81a27a8762a7984522f78419aa6845bc3f8f  40-milux.conf

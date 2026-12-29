@@ -75,7 +75,7 @@ usbnet() {
 		usb_if off
 		systemctl stop unudhcpd@usb0.service 2>/dev/null || true
 		gadget_bind off
-		[ "$1" = off ] && log "USB networking off"
+		if [ "$1" = off ]; then log "USB networking off"; fi    # an && here made "boot" exit 1 (unit failed)
 		;;
 	status) if [ -e "$USBFLAG" ]; then echo on; else echo off; fi ;;
 	*) exit 2 ;;
