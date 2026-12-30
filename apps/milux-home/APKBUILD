@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-home
 pkgver=0.1
-pkgrel=49
+pkgrel=50
 pkgdesc="MiLux home screen for Sxmo/sway: wallpaper, clock, widgets, app grid, quick settings"
 url="https://postmarketos.org"
 arch="all"

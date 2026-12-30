@@ -406,7 +406,8 @@ static void mn_tick(void)
 
 /* ---------- actions ---------- */
 /* the reboot reason through logind (polkit: yes for the active session); `systemctl reboot --reboot-argument` as a
- * user writes /run/systemd/reboot-param itself and fails with EACCES (systemd 263) */
+ * user writes /run/systemd/reboot-param itself and fails with EACCES (systemd 263). The reason stays until the next
+ * reboot, so Restart MiLux clears it: a recovery/fastboot restart that did not happen must not take a later one there */
 #define MN_REASON(r) "busctl call org.freedesktop.login1 /org/freedesktop/login1 " \
 	"org.freedesktop.login1.Manager SetRebootParameter s " r
 
@@ -437,7 +438,7 @@ static void mn_activate(int i)
 		MN.busy = i; MN.busy_until = now_ms() + 15000;
 		MN.rendered = 0; MN.dirty = 1;
 		q_run(a == MA_OFF ? "sleep 0.2; systemctl poweroff || sudo -n systemctl poweroff" :
-			a == MA_REBOOT ? "sleep 0.2; systemctl reboot || sudo -n systemctl reboot" :
+			a == MA_REBOOT ? "sleep 0.2; " MN_REASON("''") "; systemctl reboot || sudo -n systemctl reboot" :
 			a == MA_RECOVERY ? "sleep 0.2; " MN_REASON("recovery") " && systemctl reboot || "
 				"sudo -n systemctl reboot --reboot-argument=recovery" :
 			"sleep 0.2; " MN_REASON("bootloader") " && systemctl reboot || "
