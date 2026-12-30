@@ -2844,7 +2844,15 @@ static void ui_make_buffer(void)
 	dirty_all = 1;
 }
 
-static void frame_done(void *d, struct wl_callback *cb, uint32_t t) { (void)d; (void)t; wl_callback_destroy(cb); frame_pending = 0; }
+static void frame_done(void *d, struct wl_callback *cb, uint32_t t)
+{
+	static int first = 1;
+	(void)d; (void)t;
+	wl_callback_destroy(cb);
+	frame_pending = 0;
+	/* the home screen is up: the boot logo background (swaybg, 90-milux-boot.conf) is not needed any more */
+	if (first) { first = 0; q_run("pkill -x swaybg"); }
+}
 static const struct wl_callback_listener frame_l = { frame_done };
 
 static int down, dragging, flinging;

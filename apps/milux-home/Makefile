@@ -60,6 +60,7 @@ install: milux-home milux-easyeye
 	install -Dm755 milux-easyeye $(DESTDIR)$(PREFIX)/bin/milux-easyeye
 	install -Dm644 milux_home.service $(DESTDIR)$(PREFIX)/share/superd/services/milux_home.service
 	install -Dm644 50-milux-home.conf $(DESTDIR)/etc/sway/config.d/50-milux-home.conf
+	install -Dm644 90-milux-boot.conf $(DESTDIR)/etc/sway/config.d/90-milux-boot.conf
 	install -Dm644 home.conf.example $(DESTDIR)$(PREFIX)/share/milux/home.conf.example
 	for f in wallpapers/*.jpg; do install -Dm644 $$f $(DESTDIR)$(PREFIX)/share/milux/$$f; done
 

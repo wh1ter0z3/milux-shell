@@ -7,13 +7,16 @@
 # Same mapping as sxmo_autorotate.sh + sxmo_rotate.sh on sway: right-up = 90, left-up = 270, bottom-up = 180.
 out=/run/milux/sway-output.conf
 mkdir -p /run/milux
-# monitor-sensor never exits: run it in the background, take the first reading (at most 6 s), then stop it
+# monitor-sensor never exits: run it in the background, take the first reading, then stop it. At most 1 s: the
+# sensor hub answers only after its firmware is loaded (~5 s into the boot), and this runs before the session
+# starts, so a longer wait delays the desktop. Without a reading the last boot's orientation is used, and the
+# session's auto-rotation corrects it once the sensor answers.
 log=/run/milux/accel.log
 monitor-sensor --accel > "$log" 2>/dev/null &
 pid=$!
 o=
 # the first reading is often "undefined" (before the sensor hub's first sample): wait for a real one
-for _ in $(seq 60); do
+for _ in $(seq 10); do
 	o=$(sed -n 's/.*orientation: *\([a-z-]*\).*/\1/p' "$log" | grep -v undefined | head -n1)
 	[ -n "$o" ] && break
 	sleep 0.1

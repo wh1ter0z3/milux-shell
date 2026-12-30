@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-home
 pkgver=0.1
-pkgrel=50
+pkgrel=52
 pkgdesc="MiLux home screen for Sxmo/sway: wallpaper, clock, widgets, app grid, quick settings"
 url="https://postmarketos.org"
 arch="all"
@@ -12,7 +12,7 @@ install="$pkgname.post-install $pkgname.post-upgrade $pkgname.pre-deinstall"
 triggers="$pkgname.trigger=/usr/share/icons/Papirus*"
 makedepends="wayland-dev wayland-protocols wlr-protocols stb"
 options="!check"
-source="milux-home.c quick.c osd.c recents.c menu.c gesture.c barclock.c milux-easyeye.c milux-device.h milux-theme milux-icon-trim Makefile milux_home.service home.conf.example 50-milux-home.conf
+source="milux-home.c quick.c osd.c recents.c menu.c gesture.c barclock.c milux-easyeye.c milux-device.h milux-theme milux-icon-trim Makefile milux_home.service home.conf.example 50-milux-home.conf 90-milux-boot.conf
 	wallpapers/aurora-portrait.jpg wallpapers/aurora-landscape.jpg wallpapers/aurora-light-portrait.jpg
 	wallpapers/aurora-light-landscape.jpg wallpapers/dunes-portrait.jpg wallpapers/dunes-landscape.jpg
 	wallpapers/orbs-portrait.jpg wallpapers/orbs-landscape.jpg"
@@ -33,7 +33,7 @@ package() {
 }
 
 sha512sums="
-e8d406ad0f11b7a6458170e23449f203f66b1a0d2aca7747ca7003d733efee4f2f82dbbd5870a5cf363f408061ee91663b653ec1a8d42180afd18b55420402ad  milux-home.c
+df1e1c1e9b14a7a3d7bd892d5f8d70cfbc328fac7a3db58e8e88f0b32ebec51d5ef79d7a65812aeecf128765f09753b0f33eb3b1ac8d12e4ac5db90ea1dce4bb  milux-home.c
 d8f339a23fba0c79453aae51e60f60bfdc249fe8bd4c6149a84b45362323131756130b9f780273e6eefa4c2fcddb52e1041d0ebe31064ad6de0b3b2e5efaf3e2  quick.c
 2bada85c3c1006ca184ea0b1ee70a35de3f7404fa6d948674c2de6fed0b0f6be9c052282e244b666c9ba30287503883113ec15ed89d7fe54eccbef8f80ca0593  osd.c
 dc04dd26bd1b6c52aacf66ce26e9ed75b0641c01c057c488e9fd1c2540eda5c2b69a5b03ee799e3d7ba6168a08c6c1dd65312d7594c3a88f9b222e1b723abc87  recents.c
@@ -44,10 +44,11 @@ f5415b29f1e913e42598a35e5215bbe3180fb758ebd87c657d856c8afeeef362c547bba4b99be543
 a8abd32227e2cea0ddb490f049c51861f914e604beca0075632812c5f0999974b749a819451e9ae62362d6412dea8a206164ec6795d07ac9ff6e588b9f8de757  milux-device.h
 33c700495d5127763134559241b0e4cc2610c55b3eda7746e63a7fe09fa1307d6678a78687441c1883de4637f26589cd7944bf4ad0316274642f1a5c87b95c91  milux-theme
 2c7e511750d78034cde5965c422a8f8616d0b4c76e1185f6a5875bc7118bc13fd9f14d1b816fe2eb9b77bfeb4f3319486a65d7502c52a425d06790432618badd  milux-icon-trim
-30ab09850ad43481f6e12d809be8b0ed0c45c60176f2405e0cb6e5c1dbf69fa3570a2c0dfc1b3ebed62b9ff02e8f9d005c52714349e65d83a9e230d0e87506e3  Makefile
+2e0191da3a7245f9252d2c95bfc75c784ddca4d1519f936c5193d4a3942e89d6ba3f21be5a0c303210dcb3ee8ed8f0cfff2bedc5fdefe50a6e35bf789960dd95  Makefile
 27682f9bbc66d4d7c0e9a270e8ad06a329c9de771c55f4ad8ee37c5d7e9235dc1769570b723c8aa51736285e403ca3afe816375132ee913e9314848a24de0551  milux_home.service
 2bcd1699c9bcfda7ee185fd180a0f1a99cc8b06486b99bce412376cc501408a5d1a4781488536d12d246fe5b83130c83a62ec9540dd5a28cb900fce45219f277  home.conf.example
 f316780b7051c7c89bb4de5657c34f0f30c2289625c98e899121601f6b97af6b8b45a94d36361586888be9454447b8d5864a16531147c79bb03bb6fd60596274  50-milux-home.conf
+db1c419d958afd5e746ef55db8ce05cb36f97c55d906be1f8068d8a4047380a003b68d546b599c258822849b2b69bd1e9c7a014f705f13b9b1c9b02eb7b8e2b5  90-milux-boot.conf
 d541a4419085846ef9ad6646f1ae8cdf847407d82cfa2acaada6dacfb685f242b246fa569dbc2b98665d1e498a8c63d99c90e6b7d541256218ec742124371ee3  aurora-portrait.jpg
 060d088b28f5e5b680a72faf48f45339b83b7d2ce7c866b2734502d7f4aec8b61955c0caae88f0991b98f5f390b4cf9aeb62bc2fb7efdc14ebcc30300a257874  aurora-landscape.jpg
 106f8eea70064c61262b0763fc23296617ccf1d94e739cbfb86f46679d9dda926534dc6c05ea0fbbd5b27eb709ecee9bdff8c4c49fe1fa57a99d9e7338373836  aurora-light-portrait.jpg
