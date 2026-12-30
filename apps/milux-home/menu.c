@@ -15,9 +15,10 @@
  * nothing is redrawn per frame. Open: MN_IN_MS, M3 emphasized decelerate; close: MN_OUT_MS, emphasized accelerate.
  * Everything is destroyed when it has closed: no RAM, no wakeups while closed.
  *
- * Power: Power off, Restart, Lock; Restart to bootloader only with developer options on (~/.config/milux/devopts,
- * milux-settings). The first tap on Power off / Restart / bootloader turns that row into "Tap again to ..." (MN_CONFIRM_MS),
- * the second runs it and the row says "Powering off…" until the system goes down.
+ * Power: Power off, Restart, Lock. Restart opens the restart card: Restart MiLux, Restart to recovery (MiLux Recovery),
+ * Restart to fastboot, Back. The first tap on Power off or a restart row turns that row into "Tap again ..."
+ * (MN_CONFIRM_MS), the second runs it and the row says "Powering off…" until the system goes down. The reboot reason
+ * (recovery / bootloader) is set through logind (polkit allows the active user), sudo -n as a fallback.
  * App: the focused window's icon and name (one GET_TREE on Recents' sway connection, asked before anything is
  * drawn), Full screen / Exit full screen, Keyboard, Close app. Nothing focused (the home screen): no menu.
  * MILUX_QUICK_DRYRUN=1 prints the commands instead of running them; MILUX_DEBUG=1 logs request -> first frame.
@@ -34,8 +35,8 @@
 #define MN_CONFIRM_MS 4000
 #define MN_DIM 0x5c                  /* the dim behind, alpha /255 */
 
-enum { MN_POWER, MN_APP };
-enum { MA_OFF, MA_RESTART, MA_LOCK, MA_BOOT, MA_FULL, MA_KBD, MA_CLOSE };
+enum { MN_POWER, MN_APP, MN_RESTART };                /* MN_RESTART: the power menu's restart card */
+enum { MA_OFF, MA_RESTART, MA_LOCK, MA_BOOT, MA_FULL, MA_KBD, MA_CLOSE, MA_REBOOT, MA_RECOVERY, MA_BACK };
 
 static struct {
 	int open, closing, configured, kind, w, h, frame_pending, frames, dirty, rendered, want_app;
@@ -87,15 +88,6 @@ static void mn_destroy(void)
 	wl_display_flush(dpy);
 }
 
-static int devopts_on(void)
-{
-	char p[PATH_MAX], b[8];
-	const char *x = getenv("XDG_CONFIG_HOME");
-	if (x && *x) snprintf(p, sizeof p, "%s/milux/devopts", x);
-	else snprintf(p, sizeof p, "%s/.config/milux/devopts", homedir);
-	return read_small(p, b, sizeof b) > 0 && !strncmp(b, "on", 2);
-}
-
 /* ---------- layout (logical px) and rendering ---------- */
 static void mn_layout(void)
 {
@@ -110,9 +102,11 @@ static int mn_icon_of(int a)
 {
 	switch (a) {
 	case MA_OFF: return I_OFF;
-	case MA_RESTART: return I_REBOOT;
+	case MA_RESTART: case MA_REBOOT: return I_REBOOT;
 	case MA_LOCK: return I_LOCK;
-	case MA_BOOT: return I_SETTINGS;
+	case MA_RECOVERY: return I_RECOVERY;
+	case MA_BOOT: return I_FASTBOOT;
+	case MA_BACK: return I_BACK;
 	case MA_FULL: return MN.fs ? I_UNFULL : I_FULL;
 	case MA_KBD: return I_KBD;
 	default: return I_CLOSE;
@@ -123,12 +117,15 @@ static const char *mn_label(int a, int state)    /* state: 0 normal, 1 confirm, 
 {
 	static const char *const l[][3] = {
 		{ "Power off", "Tap again to power off", "Powering off…" },
-		{ "Restart", "Tap again to restart", "Restarting…" },
+		{ "Restart…", "Restart…", "Restart…" },
 		{ "Lock", "Lock", "Lock" },
-		{ "Restart to bootloader", "Tap again for bootloader", "Restarting…" },
+		{ "Restart to fastboot", "Tap again for fastboot", "Restarting…" },
 		{ "Full screen", "Full screen", "Full screen" },
 		{ "Keyboard", "Keyboard", "Keyboard" },
-		{ "Close app", "Close app", "Close app" } };
+		{ "Close app", "Close app", "Close app" },
+		{ "Restart MiLux", "Tap again to restart", "Restarting…" },
+		{ "Restart to recovery", "Tap again for recovery", "Restarting…" },
+		{ "Back", "Back", "Back" } };
 	if (a == MA_FULL && MN.fs) return "Exit full screen";
 	return l[a][state];
 }
@@ -251,7 +248,11 @@ static void mn_show(int kind)
 		MN.item[MN.n++] = MA_OFF;
 		MN.item[MN.n++] = MA_RESTART;
 		MN.item[MN.n++] = MA_LOCK;
-		if (devopts_on()) MN.item[MN.n++] = MA_BOOT;
+	} else if (kind == MN_RESTART) {
+		MN.item[MN.n++] = MA_REBOOT;
+		MN.item[MN.n++] = MA_RECOVERY;
+		MN.item[MN.n++] = MA_BOOT;
+		MN.item[MN.n++] = MA_BACK;
 	} else {
 		MN.item[MN.n++] = MA_FULL;
 		MN.item[MN.n++] = MA_KBD;
@@ -287,7 +288,7 @@ static void mn_show(int kind)
 	ranim_go(&MN.k, 1, MN_IN_MS, RE_DECEL, 0);
 	mn_flag(1);
 	wl_display_flush(dpy);
-	if (debug) fprintf(stderr, "milux-home: menu: %s, surfaces asked %lld ms after the request\n", kind == MN_POWER ? "power" : "app", now_ms() - MN.req_at);
+	if (debug) fprintf(stderr, "milux-home: menu: %s, surfaces asked %lld ms after the request\n", kind == MN_APP ? "app" : kind == MN_RESTART ? "restart" : "power", now_ms() - MN.req_at);
 }
 
 static void mn_close(void)
@@ -325,10 +326,11 @@ static void mn_tree_failed(void) { if (MN.want_app && debug) fprintf(stderr, "mi
 /* `action`: 0 toggle, 1 open, 2 close */
 static void mn_toggle(int kind, int action)
 {
-	int shown = MN.open && !MN.closing && MN.kind == kind;
+	int cur = MN.kind == MN_RESTART ? MN_POWER : MN.kind;      /* the restart card is part of the power menu */
+	int shown = MN.open && !MN.closing && cur == kind;
 	if (action == 2 || (action == 0 && (shown || (kind == MN_APP && MN.want_app)))) {
 		if (kind == MN_APP) MN.want_app = 0;
-		if (MN.open && MN.kind == kind) mn_close();
+		if (MN.open && cur == kind) mn_close();
 		return;
 	}
 	if (shown) return;
@@ -402,12 +404,22 @@ static void mn_tick(void)
 }
 
 /* ---------- actions ---------- */
+static void mn_switch(int kind)                  /* power menu <-> restart card: a new card, opened like the first */
+{
+	long long req = now_ms();
+	mn_destroy();
+	MN.req_at = req;
+	mn_show(kind);
+}
+
 static void mn_activate(int i)
 {
 	if (i < 0 || i >= MN.n || MN.busy >= 0) return;
 	int a = MN.item[i];
 	char c[160];
-	if ((a == MA_OFF || a == MA_RESTART || a == MA_BOOT) && MN.confirm != i) {
+	if (a == MA_RESTART) { mn_switch(MN_RESTART); return; }
+	if (a == MA_BACK) { mn_switch(MN_POWER); return; }
+	if ((a == MA_OFF || a == MA_REBOOT || a == MA_RECOVERY || a == MA_BOOT) && MN.confirm != i) {
 		MN.confirm = i; MN.confirm_until = now_ms() + MN_CONFIRM_MS;
 		MN.rendered = 0; MN.dirty = 1;
 		return;
@@ -415,12 +427,15 @@ static void mn_activate(int i)
 	MN.confirm = -1;
 	fprintf(stderr, "milux-home: menu: %s\n", mn_label(a, 0));
 	switch (a) {
-	case MA_OFF: case MA_RESTART: case MA_BOOT:
+	case MA_OFF: case MA_REBOOT: case MA_RECOVERY: case MA_BOOT:
 		MN.busy = i; MN.busy_until = now_ms() + 15000;
 		MN.rendered = 0; MN.dirty = 1;
 		q_run(a == MA_OFF ? "sleep 0.2; systemctl poweroff || sudo -n systemctl poweroff" :
-			a == MA_RESTART ? "sleep 0.2; systemctl reboot || sudo -n systemctl reboot" :
-			"sleep 0.2; sudo -n systemctl reboot --reboot-argument=bootloader");
+			a == MA_REBOOT ? "sleep 0.2; systemctl reboot || sudo -n systemctl reboot" :
+			a == MA_RECOVERY ? "sleep 0.2; systemctl reboot --reboot-argument=recovery || "
+				"sudo -n systemctl reboot --reboot-argument=recovery" :
+			"sleep 0.2; systemctl reboot --reboot-argument=bootloader || "
+				"sudo -n systemctl reboot --reboot-argument=bootloader");
 		break;
 	case MA_LOCK: mn_close(); q_run(MN_LOCK_CMD); break;
 	case MA_FULL: mn_close(); snprintf(c, sizeof c, "[con_id=%ld] fullscreen toggle", MN.win); si_cmd(c); break;

@@ -38,14 +38,14 @@ enum { T_WIFI, T_BT, T_ROT, T_KBD, T_RADIO, T_SHOT, T_THEME, T_SETTINGS, T_EYE, 
 enum { P_LOCK, P_SLEEP, P_REBOOT, P_OFF };
 enum { I_BRIGHT, I_VOL, I_MUTE, I_WIFI, I_WIFI_OFF, I_BT, I_BT_OFF, I_ROTLOCK, I_ROT, I_KBD, I_RADIO, I_SHOT,
 	I_LOCK, I_SLEEP, I_REBOOT, I_OFF, I_SUN, I_AUTO, I_SETTINGS, I_VOL_LO, I_VOL_MID, I_READ, I_SENS,
-	I_FULL, I_UNFULL, I_CLOSE, I_N };              /* the last three: the app menu (menu.c) */
+	I_FULL, I_UNFULL, I_CLOSE, I_RECOVERY, I_FASTBOOT, I_BACK, I_N };   /* the last six: the menus (menu.c) */
 static const char *const q_icon_name[I_N] = {
 	"display-brightness", "audio-volume-high", "audio-volume-muted", "network-wireless-signal-excellent",
 	"network-wireless-disabled", "bluetooth-active", "bluetooth-disabled", "rotation-locked", "rotation-allowed",
 	"input-keyboard", "audio-x-generic", "applets-screenshooter", "system-lock-screen", "weather-clear-night",
 	"system-reboot", "system-shutdown", "weather-clear", "night-light", "emblem-system",
 	"audio-volume-low", "audio-volume-medium", "accessories-dictionary", "camera-disabled",
-	"view-fullscreen", "view-restore", "window-close" };
+	"view-fullscreen", "view-restore", "window-close", "system-software-install", "computer", "go-previous" };
 /* Lock (here and in the power menu, menu.c): the PIN lock at once when it is set up (milux-lockctl), screen off */
 #define MN_LOCK_CMD "sleep 0.25; command -v milux-lockctl >/dev/null && milux-lockctl lock; sxmo_state.sh set screenoff"
 
