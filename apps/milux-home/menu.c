@@ -18,7 +18,8 @@
  * Power: Power off, Restart, Lock. Restart opens the restart card: Restart MiLux, Restart to recovery (MiLux Recovery),
  * Restart to fastboot, Back. The first tap on Power off or a restart row turns that row into "Tap again ..."
  * (MN_CONFIRM_MS), the second runs it and the row says "Powering off…" until the system goes down. The reboot reason
- * (recovery / bootloader) is set through logind (polkit allows the active user), sudo -n as a fallback.
+ * (recovery / bootloader) is set through logind's SetRebootParameter (polkit allows the active user), sudo -n as a
+ * fallback.
  * App: the focused window's icon and name (one GET_TREE on Recents' sway connection, asked before anything is
  * drawn), Full screen / Exit full screen, Keyboard, Close app. Nothing focused (the home screen): no menu.
  * MILUX_QUICK_DRYRUN=1 prints the commands instead of running them; MILUX_DEBUG=1 logs request -> first frame.
@@ -404,6 +405,11 @@ static void mn_tick(void)
 }
 
 /* ---------- actions ---------- */
+/* the reboot reason through logind (polkit: yes for the active session); `systemctl reboot --reboot-argument` as a
+ * user writes /run/systemd/reboot-param itself and fails with EACCES (systemd 263) */
+#define MN_REASON(r) "busctl call org.freedesktop.login1 /org/freedesktop/login1 " \
+	"org.freedesktop.login1.Manager SetRebootParameter s " r
+
 static void mn_switch(int kind)                  /* power menu <-> restart card: a new card, opened like the first */
 {
 	long long req = now_ms();
@@ -432,9 +438,9 @@ static void mn_activate(int i)
 		MN.rendered = 0; MN.dirty = 1;
 		q_run(a == MA_OFF ? "sleep 0.2; systemctl poweroff || sudo -n systemctl poweroff" :
 			a == MA_REBOOT ? "sleep 0.2; systemctl reboot || sudo -n systemctl reboot" :
-			a == MA_RECOVERY ? "sleep 0.2; systemctl reboot --reboot-argument=recovery || "
+			a == MA_RECOVERY ? "sleep 0.2; " MN_REASON("recovery") " && systemctl reboot || "
 				"sudo -n systemctl reboot --reboot-argument=recovery" :
-			"sleep 0.2; systemctl reboot --reboot-argument=bootloader || "
+			"sleep 0.2; " MN_REASON("bootloader") " && systemctl reboot || "
 				"sudo -n systemctl reboot --reboot-argument=bootloader");
 		break;
 	case MA_LOCK: mn_close(); q_run(MN_LOCK_CMD); break;
